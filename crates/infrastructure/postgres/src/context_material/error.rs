@@ -32,6 +32,10 @@ pub enum PostgresContextMaterialError {
     },
     #[error("Context material numeric value exceeds the supported range")]
     Numeric(#[from] std::num::TryFromIntError),
+    /// Context Core's own decision failed while this source asked it which
+    /// history a request seeded by the selected baseline uses.
+    #[error("Context Core rejected the compaction baseline decision")]
+    Planning(musteragent_context::ContextPlanError),
 }
 
 impl PostgresContextMaterialError {
@@ -51,6 +55,9 @@ impl PostgresContextMaterialError {
 
     pub(super) fn plan_error(&self) -> musteragent_context::ContextPlanError {
         use musteragent_runtime_session::DialogueStoreError;
+        if let Self::Planning(error) = self {
+            return error.clone();
+        }
         if matches!(
             self,
             Self::DialogueAuthority {
@@ -112,6 +119,7 @@ impl PostgresContextMaterialError {
                 _ => "dialogue_source_rejected",
             },
             Self::Numeric(_) => "numeric",
+            Self::Planning(_) => "context_planning",
         }
     }
 
@@ -143,6 +151,7 @@ impl PostgresContextMaterialError {
                 error,
                 musteragent_runtime_session::DialogueStoreError::Infrastructure
             ),
+            Self::Planning(error) => error.retryable,
             Self::Content(_)
             | Self::CorruptState
             | Self::CorruptStateAt(_)

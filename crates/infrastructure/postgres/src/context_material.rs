@@ -9,6 +9,7 @@ mod dialogue_history;
 mod dialogue_material;
 mod dialogue_preview;
 mod error;
+mod history_selection;
 mod instructions;
 mod interrupted_exchange;
 mod material_codec;
@@ -116,40 +117,79 @@ impl PostgresContextMaterialSource {
         }
     }
 
+    /// Complete material: every visible entry hydrated.
     pub async fn load_inner(
         &self,
         input: &ContextPlanInput,
+    ) -> Result<ContextMaterial, PostgresContextMaterialError> {
+        self.load_recorded(input, None).await
+    }
+
+    /// Material for one physical model request: when Context Core admits the
+    /// selected compaction baseline, only the history that request can use is
+    /// hydrated, and only that is fenced at commit.
+    pub async fn load_for_request_inner(
+        &self,
+        input: &ContextPlanInput,
+        admission: &dyn musteragent_context::ContextBaselineAdmission,
+    ) -> Result<ContextMaterial, PostgresContextMaterialError> {
+        self.load_recorded(input, Some(admission)).await
+    }
+
+    async fn load_recorded(
+        &self,
+        input: &ContextPlanInput,
+        admission: Option<&dyn musteragent_context::ContextBaselineAdmission>,
     ) -> Result<ContextMaterial, PostgresContextMaterialError> {
         let recorded = Arc::new(musteragent_runtime_content::RecordingContentStore::new(
             self.content.clone(),
         ));
         let mut source = self.clone();
         source.content = recorded.clone();
-        let mut material = source.load_material_inner(input).await?;
-        material.source_content_refs = recorded.references()?;
+        let mut material = source.load_material_inner(input, admission).await?;
+        // Every reference read, plus those the load proved current without
+        // reading their bytes (Provider replay closures).
+        let mut references = recorded.references()?;
+        references.append(&mut material.source_content_refs);
+        references.sort_by(|left, right| {
+            left.content_id
+                .cmp(&right.content_id)
+                .then_with(|| left.media_type.as_str().cmp(right.media_type.as_str()))
+                .then_with(|| left.byte_length.cmp(&right.byte_length))
+                .then_with(|| left.sha256.cmp(&right.sha256))
+        });
+        references.dedup();
+        material.source_content_refs = references;
         Ok(material)
     }
 
     async fn load_material_inner(
         &self,
         input: &ContextPlanInput,
+        admission: Option<&dyn musteragent_context::ContextBaselineAdmission>,
     ) -> Result<ContextMaterial, PostgresContextMaterialError> {
         let run_id = input.attempt.run_id;
         let (source, dialogue_window) =
             slow_stage(run_id, "material_run_source", self.load_run_source(input)).await?;
-        // These readers retain independent fresh authority checks. Current
-        // Dialogue instructions/approvals need not wait for immutable content
-        // and Ledger material; commit and dispatch retain their original fences.
+        // Current Dialogue instructions/approvals need not wait for immutable
+        // content and Ledger material. They are read under the Dialogue cut
+        // this plan resolved with its window (read once per plan); the plan
+        // commit re-reads that cut under lock and dispatch checks it again.
+        let cut = Some(
+            dialogue_window
+                .as_ref()
+                .map(|window| window.frozen_cut.clone()),
+        );
         let (mut material, dialogue) = tokio::try_join!(
             slow_stage(
                 run_id,
                 "material_history",
-                self.load_material_for_source(input, source, dialogue_window),
+                self.load_material_for_source(input, source, dialogue_window, admission),
             ),
             slow_stage(
                 run_id,
                 "material_dialogue_context",
-                self.current_dialogue_context(input),
+                self.current_dialogue_context(input, cut),
             ),
         )?;
         material.agent_instructions = dialogue.instructions;
@@ -332,7 +372,6 @@ impl PostgresContextMaterialSource {
             Some(preparation) => preparation.snapshot(content_hash, sealed)?,
             None => sealed,
         };
-        let snapshot = RuntimeSnapshotContent::clone(&snapshot);
         let mut source = RunSource {
             observed_ledger_head: ledger_head,
             superseding_control_id: None,
@@ -349,9 +388,25 @@ impl PostgresContextMaterialSource {
         // The compaction boundary and the materialized history must describe
         // the same governed read. Do not reload a potentially different window
         // later in this materialization. Commit/dispatch still fence currentness.
-        let dialogue_window = self
-            .dialogue_window_for_source(&source, input.next_iteration)
-            .await?;
+        // A window fixed for the whole plan is resolved once per plan.
+        let retained = self
+            .preparation
+            .as_ref()
+            .map(|preparation| preparation.stable_window())
+            .transpose()?
+            .flatten();
+        let dialogue_window = match retained {
+            Some(window) => window,
+            None => {
+                let window = self
+                    .dialogue_window_for_source(&source, input.next_iteration)
+                    .await?;
+                if let Some(preparation) = &self.preparation {
+                    preparation.retain_window(&window)?;
+                }
+                window
+            }
+        };
         let logical_source = dialogue_window
             .as_ref()
             .map(|window| window.compaction_source())
@@ -667,6 +722,19 @@ impl PostgresContextMaterialSource {
         tenant_id: TenantId,
         facts: &LedgerFacts,
     ) -> Result<Option<ContextUsageAnchor>, PostgresContextMaterialError> {
+        // The latest Assistant message carrying each response, in one pass
+        // over the history instead of one pass per completion.
+        let mut latest_message = std::collections::HashMap::<&ContentRef, ConversationSeq>::new();
+        for message in facts
+            .messages
+            .values()
+            .filter(|message| message.role == CanonicalRole::Assistant)
+        {
+            let latest = latest_message
+                .entry(&message.content_ref)
+                .or_insert(message.sequence);
+            *latest = (*latest).max(message.sequence);
+        }
         let candidates = facts
             .model_completions
             .iter()
@@ -676,15 +744,9 @@ impl PostgresContextMaterialSource {
                     .is_none_or(|run_id| !facts.retracted_runs.contains(&run_id))
             })
             .map(|(invocation_id, completion)| {
-                let sequence = facts
-                    .messages
-                    .values()
-                    .filter(|message| {
-                        message.role == CanonicalRole::Assistant
-                            && message.content_ref == completion.response_ref
-                    })
-                    .map(|message| message.sequence)
-                    .max()
+                let sequence = latest_message
+                    .get(&completion.response_ref)
+                    .copied()
                     .unwrap_or(completion.sequence)
                     .max(completion.sequence);
                 (invocation_id.into_uuid(), sequence)

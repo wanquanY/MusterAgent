@@ -34,26 +34,38 @@ pub fn materialize_tool_turn_assistant_from_batch(
     calls: Vec<CanonicalToolCall>,
     reasoning: Option<ReasoningReplay>,
 ) -> Result<CanonicalMessage, ContentStoreError> {
+    // Verify the private closure as current content; never turn its bytes
+    // into public Assistant prose or manufacture missing provider state.
+    for replay in reasoning.iter().map(|replay| &replay.content_ref).chain(
+        calls
+            .iter()
+            .filter_map(|call| call.provider_replay_ref.as_ref()),
+    ) {
+        batch.bytes(replay)?;
+    }
+    materialize_tool_turn_assistant_with_current_closure(batch, response_ref, calls, reasoning)
+}
+
+/// [`materialize_tool_turn_assistant_from_batch`] for a source whose own
+/// authoritative read already proved every reasoning and provider replay
+/// reference current, and which fences those references at plan commit. The
+/// replay bytes are needed only by the Provider adapter that sends them.
+pub fn materialize_tool_turn_assistant_with_current_closure(
+    batch: &ContentBatch,
+    response_ref: &ContentRef,
+    calls: Vec<CanonicalToolCall>,
+    reasoning: Option<ReasoningReplay>,
+) -> Result<CanonicalMessage, ContentStoreError> {
     let mut ids = BTreeSet::new();
     if calls.is_empty() || calls.iter().any(|call| !ids.insert(&call.call_id)) {
         return Err(ContentStoreError::Invariant);
     }
-    if let Some(replay) = &reasoning {
-        if replay.content_ref.media_type.as_str()
+    if let Some(replay) = &reasoning
+        && (replay.content_ref.media_type.as_str()
             != "text/vnd.musteragent.legacy.provider-reasoning-replay;charset=utf-8"
-            || replay.content_ref.byte_length == 0
-        {
-            return Err(ContentStoreError::Invariant);
-        }
-        // Verify the private closure as current content; never turn its bytes
-        // into public Assistant prose or manufacture missing provider state.
-        batch.bytes(&replay.content_ref)?;
-    }
-    for replay in calls
-        .iter()
-        .filter_map(|call| call.provider_replay_ref.as_ref())
+            || replay.content_ref.byte_length == 0)
     {
-        batch.bytes(replay)?;
+        return Err(ContentStoreError::Invariant);
     }
     let message = CanonicalMessage {
         role: CanonicalRole::Assistant,

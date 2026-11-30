@@ -64,8 +64,13 @@ impl DurableContextPlanner {
         shared_prefix_compacted: bool,
     ) -> Result<ModelIteration, ContextPlanError> {
         let run_id = input.attempt.run_id;
-        let mut material =
-            observe_context_plan_future(run_id, "material_load", self.source.load(&input)).await?;
+        let baseline_admission = source_baseline::ContextBaselineDecision::new(self.codec.clone());
+        let mut material = observe_context_plan_future(
+            run_id,
+            "material_load",
+            self.source.load_for_request(&input, &baseline_admission),
+        )
+        .await?;
         observe_context_plan_stage(run_id, "material_validation", || {
             validate_material(&input, &material)
         })?;
@@ -242,8 +247,16 @@ impl DurableContextPlanner {
                 .transpose()
         })?;
         let previous_context = if source_baseline::can_reuse(&material, previous_summary.as_ref()) {
+            if let Some(summary) = previous_summary.as_ref() {
+                source_baseline::validate_omitted(&material, summary)?;
+            }
             material.previous_context.as_ref()
         } else {
+            // A bounded source hydrates selectively only for a baseline that
+            // seeds the request; complete material is required otherwise.
+            if !material.omitted_entries.is_empty() {
+                return Err(ContextPlanError::invariant());
+            }
             previous_summary = None;
             None
         };

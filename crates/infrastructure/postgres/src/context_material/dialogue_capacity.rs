@@ -13,7 +13,7 @@ impl PostgresContextMaterialSource {
         // connection while awaiting the other, including on a one-slot pool.
         let ((source, window), current) = tokio::try_join!(
             self.load_run_source(input),
-            self.current_dialogue_context(input),
+            self.current_dialogue_context(input, None),
         )?;
         let Some(window) = window else {
             return Ok(None);

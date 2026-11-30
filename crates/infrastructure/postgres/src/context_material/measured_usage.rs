@@ -1,25 +1,45 @@
 //! Same-Run physical input usage; an installed summary invalidates older facts.
 use super::*;
 use musteragent_context::MeasuredContextUsage;
-impl PostgresContextMaterialSource {
-    pub(super) async fn load_measured_usage(
-        &self,
-        context: &RunContext,
-        entries: &[ContextEntry],
-        baseline: Option<&MaterializedContextBaseline>,
-        recovery: Option<&AssistantOrigin>,
-    ) -> Result<Option<MeasuredContextUsage>, PostgresContextMaterialError> {
-        let entry = entries
+
+/// The latest current-Run Assistant entry with a proven physical origin.
+pub(super) struct MeasuredUsageSource {
+    origin: AssistantOrigin,
+    source_sequence: ConversationSeq,
+}
+
+impl MeasuredUsageSource {
+    pub(super) fn latest(context: &RunContext, entries: &[ContextEntry]) -> Option<Self> {
+        entries
             .iter()
             .filter(|entry| {
                 entry.source_run_id == Some(context.run_id)
                     && entry.message.role == CanonicalRole::Assistant
                     && entry.assistant_origin.is_some()
             })
-            .max_by_key(|entry| entry.source_sequence);
-        let Some(origin) =
-            recovery.or_else(|| entry.and_then(|entry| entry.assistant_origin.as_ref()))
-        else {
+            .max_by_key(|entry| entry.source_sequence)
+            .and_then(|entry| {
+                Some(Self {
+                    origin: entry.assistant_origin.clone()?,
+                    source_sequence: entry.source_sequence,
+                })
+            })
+    }
+}
+
+impl PostgresContextMaterialSource {
+    /// A bounded load may leave out a current-Run Assistant entry at or before
+    /// the baseline's cut; its usage is already invalidated by that checkpoint
+    /// (the plan committed after every record it covers), so the result is
+    /// the one complete material gives.
+    pub(super) async fn load_measured_usage(
+        &self,
+        context: &RunContext,
+        latest: Option<MeasuredUsageSource>,
+        baseline: Option<&MaterializedContextBaseline>,
+        recovery: Option<&AssistantOrigin>,
+    ) -> Result<Option<MeasuredContextUsage>, PostgresContextMaterialError> {
+        let Some(origin) = recovery.or_else(|| latest.as_ref().map(|latest| &latest.origin)) else {
             return Ok(None);
         };
         let row = sqlx::query(
@@ -38,7 +58,8 @@ impl PostgresContextMaterialSource {
             ConversationSeq::new(parse_u64(row.try_get("source_sequence")?)?)
                 .map_err(|_| PostgresContextMaterialError::CorruptState)?
         } else {
-            entry
+            latest
+                .as_ref()
                 .ok_or(PostgresContextMaterialError::CorruptState)?
                 .source_sequence
         };

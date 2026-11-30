@@ -4,6 +4,7 @@ pub(in crate::agent_context_codec) fn decode(
 ) -> Result<ContextMaterial> {
     let snapshot = required(v.runtime_snapshot)?.encode_to_vec();
     let material = ContextMaterial {
+        omitted_entries: Vec::new(),
         derived_source_run_id: v
             .derived_source_run_id
             .map(|v| id(Some(v.value)))

@@ -384,6 +384,11 @@ pub struct ContextMaterial {
     /// Exact persisted canonical bytes of the last rejected primary request.
     pub rejected_request_bytes: Option<u64>,
     pub entries: Vec<ContextEntry>,
+    /// Entries complete material would carry but this source did not hydrate,
+    /// in presentation order. Non-empty only when `previous_context` seeds the
+    /// request and Context Core's baseline admission found that no part of the
+    /// request can use them (`crate::ContextBaselineAdmission`).
+    pub omitted_entries: Vec<crate::ContextEntryOutline>,
     /// One-based identity of the next product-visible Assistant response
     /// owned by this Run. Physical model iterations within one response turn
     /// share the same ordinal; a follow-up/control or another durable wake-up

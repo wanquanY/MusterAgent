@@ -2,6 +2,7 @@
 //! Admission snapshots and already committed canonical requests remain immutable.
 use super::*;
 use musteragent_context::AgentInstructionMaterial;
+use musteragent_execution_context::DialogueContextCut;
 use std::num::NonZeroU64;
 
 #[derive(Default)]
@@ -12,9 +13,12 @@ pub(super) struct CurrentDialogueContext {
 }
 
 impl PostgresContextMaterialSource {
+    /// `resolved` is the Run's Dialogue cut when this material read already
+    /// resolved it (its window); `None` reads it fresh in this transaction.
     pub(super) fn current_dialogue_context<'a>(
         &'a self,
         input: &'a ContextPlanInput,
+        resolved: Option<Option<DialogueContextCut>>,
     ) -> musteragent_runtime_contract::ApplicationFuture<
         'a,
         Result<CurrentDialogueContext, PostgresContextMaterialError>,
@@ -28,16 +32,18 @@ impl PostgresContextMaterialSource {
                 )
                 .await?;
             // Original Run/task ownership binds agent+account; never accept an Agent ID from a prompt.
-            let Some(cut) =
-                crate::dialogue_context::run::run_cut(&mut tx, input.attempt.run_id, false)
+            let cut = match resolved {
+                Some(cut) => cut,
+                None => crate::dialogue_context::run::run_cut(&mut tx, input.attempt.run_id, false)
                     .await
                     .map_err(|error| {
                         PostgresContextMaterialError::dialogue_authority(
                             "dialogue_instruction_authority",
                             error,
                         )
-                    })?
-            else {
+                    })?,
+            };
+            let Some(cut) = cut else {
                 return Ok(CurrentDialogueContext::default());
             };
             let row = sqlx::query("SELECT c.instructions_revision,c.instructions_content_ref FROM agent.owned_agent_configurations c JOIN agent.owned_agents a USING(agent_id) JOIN agent.owner_spaces s USING(space_id) WHERE c.agent_id=$1 AND s.tenant_id=$2 AND s.owner_id=$3 AND a.status='active'")

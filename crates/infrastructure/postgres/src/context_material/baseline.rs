@@ -21,75 +21,99 @@ impl PostgresContextMaterialSource {
         }: PlanPredecessor,
         branch_facts: &LedgerFacts,
     ) -> Result<Option<PreviousContextPlan>, PostgresContextMaterialError> {
-        let rows = sqlx::query(
-            "SELECT plan.snapshot_id,
-                    plan.source_sequence_to::text AS source_sequence_to,
-                    plan.retained_record_ids,
-                    plan.summary_content_id,
-                    plan.summary_content_hash,
-                    plan.summary_content_bytes::text AS summary_content_bytes,
-                    checkpoint.context_branch_id AS checkpoint_branch_id,
-                    checkpoint.conversation_seq::text AS checkpoint_sequence
-             FROM runtime.context_plans AS plan
-             JOIN artifact.content_refs AS content
-               ON content.tenant_id = $1
-              AND content.content_id = plan.summary_content_id
-              AND content.content_hash = plan.summary_content_hash
-              AND content.byte_length = plan.summary_content_bytes
-              AND content.state = 2
-             JOIN runtime.context_compaction_slots AS slot
-               ON slot.tenant_id = plan.tenant_id
-              AND slot.run_id = plan.run_id
-              AND slot.loop_iteration = plan.iteration
-             JOIN runtime.model_invocations AS invocation
-               ON invocation.invocation_id = slot.invocation_id
-              AND invocation.status = 2
-             JOIN event_store.ledger_records AS checkpoint
-               ON checkpoint.record_id = plan.ledger_record_id
-              AND checkpoint.tenant_id = plan.tenant_id
-              AND checkpoint.conversation_id = plan.conversation_id
-             WHERE plan.tenant_id = $1
-               AND plan.conversation_id = $2
-               AND plan.source_sequence_to <= $5::bigint
-               AND plan.input_tokens_after < plan.input_tokens_before
-               AND (
-                    (plan.run_id = $3 AND plan.iteration < $4)
-                    OR (plan.run_id = $3 AND plan.iteration = $4 AND
-                        COALESCE(plan.lineage_generation,1) <= (
-                            SELECT COALESCE(parent.lineage_generation,1)
-                            FROM runtime.context_plans parent
-                            WHERE parent.tenant_id=$1 AND parent.run_id=$3
-                              AND parent.iteration=$4 AND parent.snapshot_id=$6
-                        ))
-                    OR plan.run_id <> $3
-               )
-             ORDER BY plan.source_sequence_to DESC,
-                      plan.created_at_ms DESC,
-                      plan.snapshot_id DESC",
-        )
-        .bind(tenant_id.into_uuid())
-        .bind(conversation_id.into_uuid())
-        .bind(run_id.into_uuid())
-        .bind(i32::try_from(next_iteration)?)
-        .bind(source_seq_to.get().to_string())
-        .bind(same_iteration_predecessor.map(|id| id.into_uuid()))
-        .fetch_all(&self.pool)
-        .await?;
-        let mut selected = None;
-        for row in rows {
-            let checkpoint_branch_id = row
-                .try_get::<Option<uuid::Uuid>, _>("checkpoint_branch_id")?
-                .map(ContextBranchId::from_uuid)
-                .transpose()
-                .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-            let checkpoint_sequence =
-                ConversationSeq::new(parse_u64(row.try_get("checkpoint_sequence")?)?)
+        // Candidates in selection order, a page at a time: the newest
+        // applicable checkpoint is almost always the first one, so a long
+        // conversation's older checkpoints are never read.
+        let mut after: Option<(String, i64, uuid::Uuid)> = None;
+        let selected = loop {
+            let rows = sqlx::query(
+                "SELECT plan.snapshot_id,
+                        plan.source_sequence_to::text AS source_sequence_to,
+                        plan.created_at_ms,
+                        plan.retained_record_ids,
+                        plan.summary_content_id,
+                        plan.summary_content_hash,
+                        plan.summary_content_bytes::text AS summary_content_bytes,
+                        checkpoint.context_branch_id AS checkpoint_branch_id,
+                        checkpoint.conversation_seq::text AS checkpoint_sequence
+                 FROM runtime.context_plans AS plan
+                 JOIN artifact.content_refs AS content
+                   ON content.tenant_id = $1
+                  AND content.content_id = plan.summary_content_id
+                  AND content.content_hash = plan.summary_content_hash
+                  AND content.byte_length = plan.summary_content_bytes
+                  AND content.state = 2
+                 JOIN runtime.context_compaction_slots AS slot
+                   ON slot.tenant_id = plan.tenant_id
+                  AND slot.run_id = plan.run_id
+                  AND slot.loop_iteration = plan.iteration
+                 JOIN runtime.model_invocations AS invocation
+                   ON invocation.invocation_id = slot.invocation_id
+                  AND invocation.status = 2
+                 JOIN event_store.ledger_records AS checkpoint
+                   ON checkpoint.record_id = plan.ledger_record_id
+                  AND checkpoint.tenant_id = plan.tenant_id
+                  AND checkpoint.conversation_id = plan.conversation_id
+                 WHERE plan.tenant_id = $1
+                   AND plan.conversation_id = $2
+                   AND plan.source_sequence_to <= $5::bigint
+                   AND plan.input_tokens_after < plan.input_tokens_before
+                   AND (
+                        (plan.run_id = $3 AND plan.iteration < $4)
+                        OR (plan.run_id = $3 AND plan.iteration = $4 AND
+                            COALESCE(plan.lineage_generation,1) <= (
+                                SELECT COALESCE(parent.lineage_generation,1)
+                                FROM runtime.context_plans parent
+                                WHERE parent.tenant_id=$1 AND parent.run_id=$3
+                                  AND parent.iteration=$4 AND parent.snapshot_id=$6
+                            ))
+                        OR plan.run_id <> $3
+                   )
+                   AND ($7::bigint IS NULL
+                        OR (plan.source_sequence_to, plan.created_at_ms, plan.snapshot_id)
+                           < ($7::bigint, $8::bigint, $9::uuid))
+                 ORDER BY plan.source_sequence_to DESC,
+                          plan.created_at_ms DESC,
+                          plan.snapshot_id DESC
+                 LIMIT $10",
+            )
+            .bind(tenant_id.into_uuid())
+            .bind(conversation_id.into_uuid())
+            .bind(run_id.into_uuid())
+            .bind(i32::try_from(next_iteration)?)
+            .bind(source_seq_to.get().to_string())
+            .bind(same_iteration_predecessor.map(|id| id.into_uuid()))
+            .bind(after.as_ref().map(|(sequence, _, _)| sequence.clone()))
+            .bind(after.as_ref().map(|(_, created, _)| *created))
+            .bind(after.as_ref().map(|(_, _, snapshot)| *snapshot))
+            .bind(PREVIOUS_PLAN_PAGE)
+            .fetch_all(&self.pool)
+            .await?;
+            let exhausted = rows.len() < usize::try_from(PREVIOUS_PLAN_PAGE)?;
+            let mut found = None;
+            for row in rows {
+                after = Some((
+                    row.try_get::<String, _>("source_sequence_to")?,
+                    row.try_get::<i64, _>("created_at_ms")?,
+                    row.try_get::<uuid::Uuid, _>("snapshot_id")?,
+                ));
+                let checkpoint_branch_id = row
+                    .try_get::<Option<uuid::Uuid>, _>("checkpoint_branch_id")?
+                    .map(ContextBranchId::from_uuid)
+                    .transpose()
                     .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-            if branch_facts.active_branch_includes(checkpoint_branch_id, checkpoint_sequence)? {
-                selected = Some(row);
-                break;
+                let checkpoint_sequence =
+                    ConversationSeq::new(parse_u64(row.try_get("checkpoint_sequence")?)?)
+                        .map_err(|_| PostgresContextMaterialError::CorruptState)?;
+                if branch_facts.active_branch_includes(checkpoint_branch_id, checkpoint_sequence)? {
+                    found = Some(row);
+                    break;
+                }
             }
-        }
+            if found.is_some() || exhausted {
+                break found;
+            }
+        };
         let Some(row) = selected else {
             return Ok(None);
         };
@@ -124,6 +148,9 @@ impl PostgresContextMaterialSource {
         }))
     }
 }
+
+/// Checkpoint candidates read per round trip, newest first.
+const PREVIOUS_PLAN_PAGE: i64 = 8;
 
 pub(super) struct PreviousContextPlan {
     pub(super) snapshot_id: ContextSnapshotId,

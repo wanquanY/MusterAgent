@@ -5,7 +5,11 @@ mod model_field_views;
 
 mod approval_observation;
 mod attachment;
+mod bounded_material;
 pub use approval_observation::ApprovalContextCollector;
+pub use bounded_material::{
+    ContextBaselineAdmission, ContextBaselineCandidate, ContextEntryOutline,
+};
 mod compaction_persistence;
 mod compaction_slot;
 mod compaction_source;
@@ -95,7 +99,9 @@ pub use plan_lifecycle::{
     ContextPlanControlCut, ContextPlanHead, ContextPlanHeadRef, ContextPlanLineage,
     ContextPlanSelection, select_context_plan_for_sealed_input, select_context_plan_generation,
 };
-pub use planner::{DurableContextPlanner, present_file_read_parts_for_route};
+pub use planner::{
+    ContextBaselineDecision, DurableContextPlanner, present_file_read_parts_for_route,
+};
 pub use port::{
     COMPACTION_HISTORY_CODEC_SCHEMA, COMPACTION_PROMPT_SCHEMA, CONTEXT_PLAN_GENERATION,
     ContextCodec, ContextCompactionFailureCommit, ContextCompactionRequest,
@@ -108,7 +114,10 @@ pub use port::{
 };
 pub use provider_context::{HandoffProjection, ProviderContextCompilation};
 pub use tool_message::materialize_tool_message_from_batch;
-pub use tool_turn::{contiguous_model_turns, materialize_tool_turn_assistant_from_batch};
+pub use tool_turn::{
+    contiguous_model_turns, materialize_tool_turn_assistant_from_batch,
+    materialize_tool_turn_assistant_with_current_closure,
+};
 pub use visibility::{ContextSourceOwner, ContextSourceSelector, ConversationVisibilityBoundary};
 
 /// Lossy model-input projection. It never replaces the canonical Ledger.

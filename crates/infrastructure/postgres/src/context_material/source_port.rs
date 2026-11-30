@@ -68,29 +68,51 @@ impl ContextMaterialSource for PostgresContextMaterialSource {
     > {
         let input = input.clone();
         Box::pin(async move {
-            self.load_inner(&input).await.map_err(|error| {
-                if let Some(sqlstate) = error.database_sqlstate() {
-                    tracing::warn!(
-                        run_id = %input.attempt.run_id,
-                        attempt_id = %input.attempt.attempt_id,
-                        attempt_number = input.attempt.attempt_number.get(),
-                        material.error = error.kind(),
-                        material.stage = error.stage().unwrap_or("unspecified"),
-                        database.sqlstate = sqlstate.as_str(),
-                        "context material load failed"
-                    );
-                } else {
-                    tracing::warn!(
-                        run_id = %input.attempt.run_id,
-                        attempt_id = %input.attempt.attempt_id,
-                        attempt_number = input.attempt.attempt_number.get(),
-                        material.error = error.kind(),
-                        material.stage = error.stage().unwrap_or("unspecified"),
-                        "context material load failed"
-                    );
-                }
-                error.plan_error()
-            })
+            self.load_inner(&input)
+                .await
+                .map_err(|error| material_error(&input, error))
         })
     }
+
+    fn load_for_request<'a>(
+        &'a self,
+        input: &'a ContextPlanInput,
+        baseline: &'a dyn musteragent_context::ContextBaselineAdmission,
+    ) -> musteragent_runtime_contract::ApplicationFuture<
+        'a,
+        Result<ContextMaterial, ContextPlanError>,
+    > {
+        Box::pin(async move {
+            self.load_for_request_inner(input, baseline)
+                .await
+                .map_err(|error| material_error(input, error))
+        })
+    }
+}
+
+fn material_error(
+    input: &ContextPlanInput,
+    error: PostgresContextMaterialError,
+) -> ContextPlanError {
+    if let Some(sqlstate) = error.database_sqlstate() {
+        tracing::warn!(
+            run_id = %input.attempt.run_id,
+            attempt_id = %input.attempt.attempt_id,
+            attempt_number = input.attempt.attempt_number.get(),
+            material.error = error.kind(),
+            material.stage = error.stage().unwrap_or("unspecified"),
+            database.sqlstate = sqlstate.as_str(),
+            "context material load failed"
+        );
+    } else {
+        tracing::warn!(
+            run_id = %input.attempt.run_id,
+            attempt_id = %input.attempt.attempt_id,
+            attempt_number = input.attempt.attempt_number.get(),
+            material.error = error.kind(),
+            material.stage = error.stage().unwrap_or("unspecified"),
+            "context material load failed"
+        );
+    }
+    error.plan_error()
 }
