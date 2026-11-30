@@ -209,6 +209,23 @@ impl PostgresAgentLoopJournal {
         constraints: ModelRecoveryConstraints,
         provider: Option<&dyn musteragent_runtime_model::ModelProvider>,
     ) -> Result<RecoveredLoopState, PostgresAgentLoopJournalError> {
+        // A Run's first Attempt that has not begun any model call has nothing
+        // to recover: no abandoned invocation, liveness scope, committed
+        // completion or pending Tool can exist before iteration 1. The
+        // checkpoint was loaded under this Attempt's fence just before; every
+        // later commit is fenced again. This is every new message's path.
+        if attempt.attempt_number.get() == 1
+            && checkpoint.iteration == 0
+            && checkpoint.phase == LoopPhase::ReadyForModel
+        {
+            return Ok(RecoveredLoopState {
+                pending_model_recovery: None,
+                checkpoint,
+                pending_tool_calls: Vec::new(),
+                recovered_model_completion: None,
+                replacement_attempt_scheduled: false,
+            });
+        }
         let mut state = self.load_state(attempt).await?;
         if state.checkpoint != checkpoint {
             return Err(PostgresAgentLoopJournalError::CheckpointConflict);

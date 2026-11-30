@@ -200,18 +200,20 @@ impl DirectModelProvider {
     ) -> Result<PreparedDirectRequest, ProviderError> {
         let timing = crate::response_timing::ResponseTiming::new(request);
         preflight_request(request).map_err(request_mapping_error)?;
-        let (mut endpoint, provider_revision) = self
-            .endpoints
-            .resolve_versioned(&request.route)
-            .await
-            .map_err(|_| {
-                provider_error(
-                    ProviderErrorKind::InvalidRequest,
-                    ProviderErrorCode::RouteConfigurationInvalid,
-                    false,
-                    None,
-                )
-            })?;
+        // Neither the endpoint nor the referenced bytes carry execution
+        // permission, so they are read together; credentials still follow.
+        let (endpoint, contents) = futures_util::join!(
+            self.endpoints.resolve_versioned(&request.route),
+            resolve_contents(self.contents.as_ref(), request),
+        );
+        let (mut endpoint, provider_revision) = endpoint.map_err(|_| {
+            provider_error(
+                ProviderErrorKind::InvalidRequest,
+                ProviderErrorCode::RouteConfigurationInvalid,
+                false,
+                None,
+            )
+        })?;
         if endpoint.model_provider_id != request.route.model_provider_id
             || endpoint.model_entry_id != request.route.model_entry_id
             || endpoint.api_format != request.route.api_format
@@ -232,7 +234,7 @@ impl DirectModelProvider {
             endpoint.read_timeout = endpoint.read_timeout.max(Duration::from_secs(1200));
             endpoint.total_timeout = endpoint.total_timeout.max(Duration::from_secs(1200));
         }
-        let contents = resolve_contents(self.contents.as_ref(), request).await?;
+        let contents = contents?;
         let mapped = map_request(request, &contents).map_err(request_mapping_error)?;
         let (body_capacity, wire_credit) =
             if endpoint.origin.forwards_route_identity() && self.first_party_transport.is_some() {
