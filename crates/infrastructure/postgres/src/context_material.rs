@@ -134,13 +134,23 @@ impl PostgresContextMaterialSource {
         &self,
         input: &ContextPlanInput,
     ) -> Result<ContextMaterial, PostgresContextMaterialError> {
-        let (source, dialogue_window) = self.load_run_source(input).await?;
+        let run_id = input.attempt.run_id;
+        let (source, dialogue_window) =
+            slow_stage(run_id, "material_run_source", self.load_run_source(input)).await?;
         // These readers retain independent fresh authority checks. Current
         // Dialogue instructions/approvals need not wait for immutable content
         // and Ledger material; commit and dispatch retain their original fences.
         let (mut material, dialogue) = tokio::try_join!(
-            self.load_material_for_source(input, source, dialogue_window),
-            self.current_dialogue_context(input),
+            slow_stage(
+                run_id,
+                "material_history",
+                self.load_material_for_source(input, source, dialogue_window),
+            ),
+            slow_stage(
+                run_id,
+                "material_dialogue_context",
+                self.current_dialogue_context(input),
+            ),
         )?;
         material.agent_instructions = dialogue.instructions;
         material.dialogue_approval_context = dialogue.approvals;
@@ -1561,4 +1571,25 @@ fn application_material_error(
         musteragent_runtime_snapshot::application_catalog::ApplicationCatalogMaterialError::Unavailable => PostgresContextMaterialError::Content(musteragent_runtime_content::ContentStoreError::Unavailable),
         _ => PostgresContextMaterialError::CorruptState,
     }
+}
+
+/// Logs a Context material stage in production when it is slow enough to
+/// explain a slow plan; no material, only the stage name and its duration.
+async fn slow_stage<T>(
+    run_id: RunId,
+    stage: &'static str,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let started = std::time::Instant::now();
+    let value = operation.await;
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if elapsed_us >= 20_000 {
+        tracing::info!(
+            run_id = run_id.to_string().as_str(),
+            context.plan.stage = stage,
+            context.plan.duration_us = elapsed_us,
+            "Context material stage completed"
+        );
+    }
+    value
 }

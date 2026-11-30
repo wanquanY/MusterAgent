@@ -234,23 +234,25 @@ impl PostgresContentStore {
         for (index, bytes) in materialized {
             payloads[index] = Some(bytes);
         }
-        // Readers share this tiny lock. A deletion updates the same revision
-        // in its own commit, so late reads cannot republish across it.
-        let mut transaction = self
-            .database
-            .write_unit_of_work(musteragent_telemetry::DbCommitKind::Content)
-            .await?;
+        // Prove that no deletion committed after the metadata view without
+        // taking a write transaction or FOR SHARE lock against deletions.
         let current: i64 = sqlx::query_scalar(
-            "SELECT revision FROM artifact.content_cache_revision WHERE singleton FOR SHARE",
+            "SELECT revision FROM artifact.content_cache_revision WHERE singleton",
         )
-        .fetch_one(&mut *transaction)
+        .fetch_one(&self.pool)
         .await?;
         if cache_hint(self.content_cache.observe(current))?.is_none() {
             token = None;
         }
         if current != revision {
-            validate_read_versions(&mut transaction, release, &persisted).await?;
+            let mut connection = self.pool.acquire().await?;
+            validate_read_versions(&mut connection, release, &persisted).await?;
         }
+        // Publication needs no lock against deletions. The token was taken
+        // before the metadata view, so it only survives if no clear happened
+        // since; a deletion that commits after this check and before its
+        // clear is removed by that clear, like every entry published before
+        // it; and every lookup reauthorizes the full reference first.
         if let Some(token) = &token {
             for (index, (reference, body)) in unique.iter().zip(&payloads).enumerate() {
                 if publish_miss[index] {
@@ -262,7 +264,6 @@ impl PostgresContentStore {
                 }
             }
         }
-        transaction.commit().await?;
         order
             .into_iter()
             .map(|index| payloads[index].clone().ok_or(PostgresContentError::Corrupt))

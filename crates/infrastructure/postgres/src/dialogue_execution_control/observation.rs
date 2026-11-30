@@ -16,9 +16,40 @@ pub(crate) struct ControlObservation {
     pub observed_cancellation_sequence: u64,
     pub changed: bool,
 }
+/// A statement over the candidate set ([`candidates`] followed by `tail`).
+///
+/// Postgres must plan it with its parameters. A cached generic plan nests
+/// loops over every dialogue entry of the owner (measured 3.6 s against 61 ms
+/// for a custom plan on a long conversation), and stop and activity
+/// publication run these statements under the account lock that every new
+/// message's admission also takes. Every statement is therefore sent unnamed,
+/// so it is planned for the values it is bound with.
+pub(crate) struct CandidateStatement(String);
+
+impl CandidateStatement {
+    pub(crate) fn new(tail: &str) -> Self {
+        Self(format!("{}{tail}", candidates()))
+    }
+
+    pub(crate) fn query(
+        &self,
+    ) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
+        sqlx::query(&self.0).persistent(false)
+    }
+
+    pub(crate) fn query_scalar<O>(
+        &self,
+    ) -> sqlx::query::QueryScalar<'_, sqlx::Postgres, O, sqlx::postgres::PgArguments>
+    where
+        (O,): for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow>,
+    {
+        sqlx::query_scalar(&self.0).persistent(false)
+    }
+}
+
 /// $1/$2/$3 are the authenticated tenant/owner/Agent. Native custody uses its
 /// original owner's relation, including custody without a grant or admission ACK.
-pub(super) fn candidates() -> String {
+fn candidates() -> String {
     let cloud = include_str!("foreground_targets.sql")
         .trim()
         .trim_end_matches("ORDER BY r.run_id");
@@ -36,11 +67,11 @@ pub(crate) async fn current(
     revision: Option<u64>,
 ) -> Result<ControlObservation, DialogueStoreError> {
     source::retain_missing(tx, actor, agent).await?;
-    let query = format!(
-        "{}, previous AS (SELECT target_id,intent_id,run_id,conversation_id,native_target FROM agent.dialogue_execution_control_targets WHERE agent_id=$3 AND activity_revision=$4) SELECT count(*) AS count,count(DISTINCT target_id) AS identities,count(*) FILTER(WHERE EXISTS(SELECT 1 FROM agent.dialogue_execution_cancellation_targets t JOIN agent.dialogue_execution_cancellations c ON c.command_id=t.cancellation_id WHERE c.agent_id=$3 AND t.intent_id=candidates.intent_id)) AS pending, (SELECT count(*) FROM native_locally_completed) AS locally_completed_unconfirmed, (SELECT count(*) FROM native_locally_completed f WHERE EXISTS(SELECT 1 FROM agent.dialogue_execution_cancellation_targets t JOIN agent.dialogue_execution_cancellations c ON c.command_id=t.cancellation_id WHERE c.tenant_id=$1 AND c.owner_id=$2 AND c.agent_id=$3 AND t.intent_id=f.intent_id AND t.run_id=f.run_id)) AS unconfirmed_cancellations, (SELECT coalesce(max(c.cancellation_sequence),0) FROM agent.dialogue_execution_cancellations c WHERE c.agent_id=$3 AND c.tenant_id=$1 AND c.owner_id=$2) AS observed_cancellation_sequence, NOT EXISTS(SELECT 1 FROM agent.dialogue_execution_control_snapshots WHERE agent_id=$3 AND activity_revision=$4) OR EXISTS((SELECT * FROM candidates EXCEPT SELECT * FROM previous) UNION ALL (SELECT * FROM previous EXCEPT SELECT * FROM candidates)) AS changed FROM candidates",
-        candidates()
+    let statement = CandidateStatement::new(
+        ", previous AS (SELECT target_id,intent_id,run_id,conversation_id,native_target FROM agent.dialogue_execution_control_targets WHERE agent_id=$3 AND activity_revision=$4) SELECT count(*) AS count,count(DISTINCT target_id) AS identities,count(*) FILTER(WHERE EXISTS(SELECT 1 FROM agent.dialogue_execution_cancellation_targets t JOIN agent.dialogue_execution_cancellations c ON c.command_id=t.cancellation_id WHERE c.agent_id=$3 AND t.intent_id=candidates.intent_id)) AS pending, (SELECT count(*) FROM native_locally_completed) AS locally_completed_unconfirmed, (SELECT count(*) FROM native_locally_completed f WHERE EXISTS(SELECT 1 FROM agent.dialogue_execution_cancellation_targets t JOIN agent.dialogue_execution_cancellations c ON c.command_id=t.cancellation_id WHERE c.tenant_id=$1 AND c.owner_id=$2 AND c.agent_id=$3 AND t.intent_id=f.intent_id AND t.run_id=f.run_id)) AS unconfirmed_cancellations, (SELECT coalesce(max(c.cancellation_sequence),0) FROM agent.dialogue_execution_cancellations c WHERE c.agent_id=$3 AND c.tenant_id=$1 AND c.owner_id=$2) AS observed_cancellation_sequence, NOT EXISTS(SELECT 1 FROM agent.dialogue_execution_control_snapshots WHERE agent_id=$3 AND activity_revision=$4) OR EXISTS((SELECT * FROM candidates EXCEPT SELECT * FROM previous) UNION ALL (SELECT * FROM previous EXCEPT SELECT * FROM candidates)) AS changed FROM candidates",
     );
-    let row = sqlx::query(&query)
+    let row = statement
+        .query()
         .bind(actor.tenant_id.into_uuid())
         .bind(actor.principal_id.into_uuid())
         .bind(agent.into_uuid())
@@ -97,11 +128,11 @@ pub(crate) async fn retain(
     expected_count: u32,
 ) -> Result<(), DialogueStoreError> {
     // One statement materializes a coherent set and retains its exact count.
-    let query = format!(
-        "{}, snapshot AS (INSERT INTO agent.dialogue_execution_control_snapshots(agent_id,activity_revision,tenant_id,owner_id,dialogue_id,target_count,observed_at_ms) SELECT $3,$4,$1,$2,$5,count(*),$6 FROM candidates RETURNING agent_id,activity_revision), inserted AS (INSERT INTO agent.dialogue_execution_control_targets(agent_id,activity_revision,target_id,intent_id,run_id,conversation_id,native_target) SELECT snapshot.agent_id,snapshot.activity_revision,c.target_id,c.intent_id,c.run_id,c.conversation_id,c.native_target FROM candidates c CROSS JOIN snapshot RETURNING target_id) SELECT count(*) FROM inserted",
-        candidates()
+    let statement = CandidateStatement::new(
+        ", snapshot AS (INSERT INTO agent.dialogue_execution_control_snapshots(agent_id,activity_revision,tenant_id,owner_id,dialogue_id,target_count,observed_at_ms) SELECT $3,$4,$1,$2,$5,count(*),$6 FROM candidates RETURNING agent_id,activity_revision), inserted AS (INSERT INTO agent.dialogue_execution_control_targets(agent_id,activity_revision,target_id,intent_id,run_id,conversation_id,native_target) SELECT snapshot.agent_id,snapshot.activity_revision,c.target_id,c.intent_id,c.run_id,c.conversation_id,c.native_target FROM candidates c CROSS JOIN snapshot RETURNING target_id) SELECT count(*) FROM inserted",
     );
-    let count: i64 = sqlx::query_scalar(&query)
+    let count: i64 = statement
+        .query_scalar()
         .bind(actor.tenant_id.into_uuid())
         .bind(actor.principal_id.into_uuid())
         .bind(agent.into_uuid())
@@ -115,4 +146,16 @@ pub(crate) async fn retain(
         return Err(DialogueStoreError::RevisionConflict);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::Execute;
+
+    #[test]
+    fn candidate_statements_are_planned_with_their_parameters() {
+        let statement = super::CandidateStatement::new(" SELECT count(*) FROM candidates");
+        assert!(!Execute::persistent(&statement.query()));
+        assert!(!Execute::persistent(&statement.query_scalar::<i64>()));
+    }
 }
