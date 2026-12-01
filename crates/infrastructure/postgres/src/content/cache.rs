@@ -136,7 +136,7 @@ impl PostgresContentStore {
     pub async fn connect_cache_watch(
         &self,
     ) -> Result<PostgresContentCacheWatch, PostgresContentError> {
-        let mut listener = PgListener::connect_with(&self.pool).await?;
+        let mut listener = crate::connect_listener(&self.pool).await?;
         listener.listen(INVALIDATION_CHANNEL).await?;
         self.content_cache.bytes.resume_retention()?;
         Ok(PostgresContentCacheWatch {

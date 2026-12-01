@@ -150,8 +150,9 @@ pub use conversation_catalog::{
 pub use database_runtime::{
     DEFAULT_ACQUIRE_TIMEOUT, DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT, DEFAULT_IDLE_TIMEOUT,
     DEFAULT_LOCK_TIMEOUT, DEFAULT_MAX_LIFETIME, DEFAULT_POOL_OBSERVATION_INTERVAL,
-    DEFAULT_STATEMENT_TIMEOUT, PostgresDatabaseRuntime, PostgresPoolConfig,
-    PostgresPoolConfigError, PostgresPoolSnapshot, PostgresTimeouts, observe_postgres_pool,
+    DEFAULT_STATEMENT_TIMEOUT, LIVENESS_PROBE_AFTER_IDLE, PREPARED_STATEMENT_CACHE_CAPACITY,
+    PostgresDatabaseRuntime, PostgresPoolConfig, PostgresPoolConfigError, PostgresPoolSnapshot,
+    PostgresTimeouts, observe_postgres_pool,
 };
 pub use discovery::PostgresFencedDiscoveryToolCommitter;
 pub use dream_evidence::{PostgresDreamEvidenceError, PostgresDreamEvidenceMaterialSource};
@@ -299,6 +300,9 @@ pub use sandbox_routing::PostgresSandboxRoutingStore;
 
 mod media_generation;
 pub use media_generation::PostgresMediaGenerationJournal;
+
+mod listener;
+pub use listener::connect_listener;
 
 mod notification;
 pub use notification::{PostgresWakeChannel, PostgresWakeSignal, PostgresWakeSignalError};
