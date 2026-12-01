@@ -781,10 +781,9 @@ impl ContentStore for PostgresContentStore {
         })
     }
     fn material_cache(&self) -> Option<Arc<musteragent_runtime_content::VerifiedContentCache>> {
-        self.content_cache
-            .online
-            .load(std::sync::atomic::Ordering::Acquire)
-            .then(|| self.content_cache.bytes.clone())
+        // Always the same handle. It retains only while the invalidation
+        // watch is connected, so a consumer may take it before that.
+        Some(self.content_cache.bytes.clone())
     }
     fn put(
         &self,

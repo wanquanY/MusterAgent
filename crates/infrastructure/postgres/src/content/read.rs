@@ -17,7 +17,6 @@ use musteragent_runtime_content::{
 use musteragent_storage_protection::ProtectedOpaqueRef;
 use sqlx::Row as _;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
 
 const METADATA_BATCH_SIZE: usize = 128;
 
@@ -44,7 +43,7 @@ impl PostgresContentStore {
         if references.is_empty() {
             return Ok(Vec::new());
         }
-        let mut token = if use_cache && self.content_cache.online.load(Ordering::Acquire) {
+        let mut token = if use_cache && self.content_cache.bytes.is_retaining() {
             cache_hint(self.content_cache.bytes.begin_read(tenant))?
         } else {
             None

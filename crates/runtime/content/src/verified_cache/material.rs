@@ -71,7 +71,7 @@ impl VerifiedContentCache {
         let mut state = self.lock()?;
         state.check_read(read)?;
         let key = material_key::<T>(read, purpose, digest)?;
-        if self.max_entries == 0 || weight > self.max_bytes {
+        if !self.admits(&state, weight) {
             return Ok(value);
         }
         let retained = state.publish(
