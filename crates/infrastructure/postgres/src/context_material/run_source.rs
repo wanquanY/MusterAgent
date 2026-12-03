@@ -5,7 +5,9 @@ use musteragent_run::RunContext;
 
 pub(super) struct RunSource {
     pub(super) run_context: RunContext,
-    pub(super) snapshot: musteragent_runtime_snapshot::RuntimeSnapshotContent,
+    /// Shared with the process-wide sealed Snapshot cache; material that owns
+    /// a copy takes it once, when the plan's material is assembled.
+    pub(super) snapshot: std::sync::Arc<musteragent_runtime_snapshot::RuntimeSnapshotContent>,
     pub(super) visibility: ConversationVisibilityBoundary,
     /// Stream watermark read with this execution fence. A plan can be committed
     /// after its compaction input was sealed at the older ledger cutoff.

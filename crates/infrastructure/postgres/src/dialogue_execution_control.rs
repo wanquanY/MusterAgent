@@ -73,12 +73,12 @@ impl PostgresDialogueExecutionCancellationStore {
             let now = crate::ledger::database_now_ms(&mut tx)
                 .await
                 .map_err(|_| DialogueStoreError::Infrastructure)?;
-            let query = format!(
-                "{} {}",
-                observation::candidates(),
+            let statement = observation::CandidateStatement::new(concat!(
+                " ",
                 include_str!("dialogue_execution_control/freeze.sql")
-            );
-            let frozen: i64 = sqlx::query_scalar(&query)
+            ));
+            let frozen: i64 = statement
+                .query_scalar()
                 .bind(request.actor.tenant_id.into_uuid())
                 .bind(request.actor.principal_id.into_uuid())
                 .bind(request.agent_id.into_uuid())

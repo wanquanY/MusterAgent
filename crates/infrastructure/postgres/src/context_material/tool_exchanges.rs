@@ -1,8 +1,98 @@
-//! Reconstruction of complete, branch-authorized Tool exchanges.
+//! Reconstruction of complete, branch-authorized Tool exchanges. The exchange
+//! structure (calls, results, provenance and replay references) is read from
+//! durable rows without content; only the parts a request uses are hydrated.
 
 use super::*;
+use musteragent_context::ContextEntryOutline;
+
+/// Every branch-authorized Tool exchange and output-limit continuation of the
+/// material, without content.
+#[derive(Default)]
+pub(super) struct ToolExchangeSources {
+    exchanges: Vec<(InvocationId, ToolExchangeSource)>,
+    continuations: Vec<ContinuationSource>,
+    /// Assistant responses owned by an exchange or continuation; their public
+    /// message rows are not separate history.
+    pub(super) assistant_content_ids: BTreeSet<ContentId>,
+}
+
+struct ContinuationSource {
+    invocation_id: InvocationId,
+    completion: ModelCompletionSource,
+    response_ref: ContentRef,
+    reasoning: Option<ReasoningReplay>,
+    /// A token-limit terminal (stop 3 or 7) whose next segment continues it.
+    output_limited: bool,
+}
+
+/// Hydrated exchange entries and the replay references whose currentness the
+/// structure read proved; the plan commit fences them with the content read.
+#[derive(Default)]
+pub(super) struct HydratedToolExchanges {
+    pub(super) entries: Vec<ContextEntry>,
+    pub(super) current_replay_refs: Vec<ContentRef>,
+}
+
+impl ToolExchangeSources {
+    /// One outline per entry, in the order `hydrate_tool_exchanges` reads its flags:
+    /// each exchange's Assistant turn then its results, then continuations.
+    pub(super) fn outlines(
+        &self,
+        assistant_origins: &BTreeMap<InvocationId, AssistantOrigin>,
+    ) -> Vec<ContextEntryOutline> {
+        let origin = |invocation_id: &InvocationId| {
+            assistant_origins
+                .get(invocation_id)
+                .map(|origin| origin.invocation_id)
+        };
+        let mut outlines = Vec::new();
+        for (invocation_id, exchange) in &self.exchanges {
+            let completion = &exchange.completion;
+            outlines.push(ContextEntryOutline {
+                source_sequence: completion.sequence,
+                presentation_order: ContextPresentationOrder::ledger(completion.sequence),
+                source_record_ids: vec![completion.record_id],
+                source_run_id: completion.run_id,
+                opens_turn: false,
+                continuation_delta_for: None,
+                assistant_invocation_id: origin(invocation_id),
+            });
+            outlines.extend(exchange.results.iter().map(|result| ContextEntryOutline {
+                source_sequence: result.sequence,
+                presentation_order: ContextPresentationOrder::tool_result(
+                    completion.sequence,
+                    result.source_ordinal,
+                ),
+                source_record_ids: vec![result.record_id],
+                source_run_id: completion.run_id,
+                opens_turn: false,
+                continuation_delta_for: Some(*invocation_id),
+                assistant_invocation_id: None,
+            }));
+        }
+        outlines.extend(self.continuations.iter().map(|continuation| {
+            ContextEntryOutline {
+                source_sequence: continuation.completion.sequence,
+                presentation_order: ContextPresentationOrder::ledger(
+                    continuation.completion.sequence,
+                ),
+                source_record_ids: vec![continuation.completion.record_id],
+                source_run_id: continuation.completion.run_id,
+                opens_turn: false,
+                continuation_delta_for: continuation
+                    .output_limited
+                    .then_some(continuation.invocation_id),
+                assistant_invocation_id: origin(&continuation.invocation_id),
+            }
+        }));
+        outlines
+    }
+}
 
 impl PostgresContextMaterialSource {
+    /// Every exchange of `facts`, hydrated together with its reconstructed
+    /// interrupted batches, for a transcript that reads them all. Its replay
+    /// references are read like the rest of its content.
     pub(super) async fn materialize_tool_exchanges(
         &self,
         tenant_id: TenantId,
@@ -11,6 +101,39 @@ impl PostgresContextMaterialSource {
         assistant_origins: &BTreeMap<InvocationId, AssistantOrigin>,
         pending_native_reply: Option<InvocationId>,
     ) -> Result<MaterializedToolExchanges, PostgresContextMaterialError> {
+        let sources = self
+            .load_tool_exchange_sources(tenant_id, conversation_id, facts, pending_native_reply)
+            .await?;
+        let mut assistant_content_ids = sources.assistant_content_ids.clone();
+        let flags = vec![true; sources.outlines(assistant_origins).len()];
+        let hydrated = self
+            .hydrate_tool_exchanges(tenant_id, sources, &flags, assistant_origins)
+            .await?;
+        ContentBatch::load(
+            self.content.as_ref(),
+            tenant_id,
+            &hydrated.current_replay_refs,
+        )
+        .await?;
+        let mut entries = hydrated.entries;
+        let recovered = self
+            .materialize_interrupted_exchanges(tenant_id, facts)
+            .await?;
+        entries.extend(recovered.entries);
+        assistant_content_ids.extend(recovered.assistant_content_ids);
+        Ok(MaterializedToolExchanges {
+            entries,
+            assistant_content_ids,
+        })
+    }
+
+    pub(super) async fn load_tool_exchange_sources(
+        &self,
+        tenant_id: TenantId,
+        conversation_id: ConversationId,
+        facts: &LedgerFacts,
+        pending_native_reply: Option<InvocationId>,
+    ) -> Result<ToolExchangeSources, PostgresContextMaterialError> {
         let completed_invocation_ids = facts
             .model_completions
             .iter()
@@ -22,7 +145,7 @@ impl PostgresContextMaterialSource {
             .map(|(invocation_id, _)| invocation_id.into_uuid())
             .collect::<Vec<_>>();
         if completed_invocation_ids.is_empty() {
-            return Ok(MaterializedToolExchanges::default());
+            return Ok(ToolExchangeSources::default());
         }
         let rows = sqlx::query(
             "SELECT invocation.invocation_id, invocation.terminal_stop_reason,
@@ -71,9 +194,11 @@ impl PostgresContextMaterialSource {
              LEFT JOIN artifact.content_refs AS provider_replay
                ON provider_replay.tenant_id = invocation.tenant_id
               AND provider_replay.content_id = pending.provider_replay_content_id
+              AND provider_replay.state = 2
              LEFT JOIN artifact.content_refs AS reasoning_replay
                ON reasoning_replay.tenant_id = invocation.tenant_id
               AND reasoning_replay.content_id = invocation.reasoning_replay_content_id
+              AND reasoning_replay.state = 2
              LEFT JOIN artifact.content_refs AS result
                ON result.content_id = pending.result_content_id
              LEFT JOIN tool.tool_invocations AS tool_invocation
@@ -237,7 +362,6 @@ impl PostgresContextMaterialSource {
             exchange.calls.push(call);
             exchange.results.push(result);
         }
-        let mut entries = Vec::new();
         let mut assistant_content_ids = BTreeSet::new();
         let continuation_rows = sqlx::query(
             "SELECT invocation.invocation_id, invocation.terminal_stop_reason,
@@ -301,41 +425,141 @@ impl PostgresContextMaterialSource {
                 return Err(PostgresContextMaterialError::CorruptState);
             }
             let reasoning = continuation_reasoning(row)?;
-            continuations.push((row, invocation_id, completion, response_ref, reasoning));
-        }
-        // One verified owner read for every continuation response and replay
-        // instead of a store round trip per row.
-        let continuation_references = continuations
-            .iter()
-            .flat_map(|(_, _, _, response_ref, reasoning)| {
-                std::iter::once(response_ref)
-                    .chain(reasoning.iter().map(|replay| &replay.content_ref))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let continuation_batch =
-            ContentBatch::load(self.content.as_ref(), tenant_id, &continuation_references).await?;
-        for (row, invocation_id, completion, response_ref, reasoning) in continuations {
             assistant_content_ids.insert(response_ref.content_id);
-            let response_bytes = continuation_batch
-                .bytes(&response_ref)
-                .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-            let text = std::str::from_utf8(response_bytes)
-                .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-            if text.is_empty() && reasoning.is_none() {
+            // An empty response is empty bytes: its length decides this
+            // without reading it.
+            if response_ref.byte_length == 0 && reasoning.is_none() {
                 if row.try_get::<bool, _>("context_erased")? {
                     continue;
                 }
                 return Err(PostgresContextMaterialError::CorruptState);
             }
+            continuations.push(ContinuationSource {
+                invocation_id,
+                completion: completion.clone(),
+                response_ref,
+                reasoning,
+                output_limited: matches!(
+                    row.try_get::<Option<i16>, _>("terminal_stop_reason")?,
+                    Some(3 | 7)
+                ),
+            });
+        }
+        let mut exchanges = Vec::with_capacity(grouped.len());
+        for (invocation_id, mut exchange) in grouped {
+            // Runtime progress narration is public dialogue, never model history:
+            // its text is already the assistant content of this turn.
+            exchange.calls.retain(|call| {
+                !musteragent_execution_context::is_runtime_progress_call(call.call_id.as_str())
+            });
+            exchange.results.retain(|result| {
+                !musteragent_execution_context::is_runtime_progress_call(
+                    result.expected_call_id.as_str(),
+                )
+            });
+            assistant_content_ids.insert(exchange.response_ref.content_id);
+            exchanges.push((invocation_id, exchange));
+        }
+        Ok(ToolExchangeSources {
+            exchanges,
+            continuations,
+            assistant_content_ids,
+        })
+    }
+
+    /// Reads content for the flagged entries only, in `ToolExchangeSources::
+    /// outlines` order. Replay references are proven current by the structure
+    /// read and fenced at commit; their bytes stay with the Provider adapter.
+    pub(super) async fn hydrate_tool_exchanges(
+        &self,
+        tenant_id: TenantId,
+        sources: ToolExchangeSources,
+        hydrate: &[bool],
+        assistant_origins: &BTreeMap<InvocationId, AssistantOrigin>,
+    ) -> Result<HydratedToolExchanges, PostgresContextMaterialError> {
+        let mut flags = hydrate.iter().copied();
+        let mut next = || {
+            flags
+                .next()
+                .ok_or(PostgresContextMaterialError::CorruptState)
+        };
+        let mut exchanges = Vec::new();
+        for (invocation_id, exchange) in sources.exchanges {
+            let assistant = next()?;
+            let results = exchange
+                .results
+                .iter()
+                .map(|_| next())
+                .collect::<Result<Vec<_>, _>>()?;
+            if assistant || results.contains(&true) {
+                exchanges.push((invocation_id, exchange, assistant, results));
+            }
+        }
+        let mut continuations = Vec::new();
+        for continuation in sources.continuations {
+            if next()? {
+                continuations.push(continuation);
+            }
+        }
+        if flags.next().is_some() {
+            return Err(PostgresContextMaterialError::CorruptState);
+        }
+        let mut references = Vec::new();
+        let mut current_replay_refs = Vec::new();
+        for continuation in &continuations {
+            references.push(continuation.response_ref.clone());
+            current_replay_refs.extend(
+                continuation
+                    .reasoning
+                    .iter()
+                    .map(|replay| replay.content_ref.clone()),
+            );
+        }
+        for (_, exchange, assistant, results) in &exchanges {
+            if *assistant {
+                references.push(exchange.response_ref.clone());
+                current_replay_refs.extend(
+                    exchange
+                        .reasoning
+                        .iter()
+                        .map(|replay| replay.content_ref.clone())
+                        .chain(
+                            exchange
+                                .calls
+                                .iter()
+                                .filter_map(|call| call.provider_replay_ref.clone()),
+                        ),
+                );
+            }
+            references.extend(
+                exchange
+                    .results
+                    .iter()
+                    .zip(results)
+                    .filter(|(_, hydrate)| **hydrate)
+                    .map(|(result, _)| result.content_ref.clone()),
+            );
+        }
+        // One verified owner read for every hydrated response and result
+        // instead of a store round trip per row.
+        let batch = ContentBatch::load(self.content.as_ref(), tenant_id, &references).await?;
+        let mut entries = Vec::new();
+        for continuation in continuations {
+            let response_bytes = batch
+                .bytes(&continuation.response_ref)
+                .map_err(|_| PostgresContextMaterialError::CorruptState)?;
+            let text = std::str::from_utf8(response_bytes)
+                .map_err(|_| PostgresContextMaterialError::CorruptState)?;
             entries.push(ContextEntry {
                 history_page: None,
                 runtime_events: Vec::new(),
-                source_sequence: completion.sequence,
-                presentation_order: ContextPresentationOrder::ledger(completion.sequence),
-                source_record_ids: vec![completion.record_id],
-                source_run_id: completion.run_id,
-                assistant_origin: assistant_origins.get(&invocation_id).cloned(),
+                source_sequence: continuation.completion.sequence,
+                presentation_order: ContextPresentationOrder::ledger(
+                    continuation.completion.sequence,
+                ),
+                source_record_ids: vec![continuation.completion.record_id],
+                source_run_id: continuation.completion.run_id,
+                assistant_origin: assistant_origins.get(&continuation.invocation_id).cloned(),
                 message: CanonicalMessage {
                     role: CanonicalRole::Assistant,
                     content: if text.is_empty() {
@@ -350,62 +574,43 @@ impl PostgresContextMaterialSource {
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     tool_name: None,
-                    reasoning,
+                    reasoning: continuation.reasoning,
                 },
-                continuation_delta_for: (matches!(
-                    row.try_get::<Option<i16>, _>("terminal_stop_reason")?,
-                    Some(3 | 7)
-                ))
-                .then_some(invocation_id),
+                continuation_delta_for: continuation
+                    .output_limited
+                    .then_some(continuation.invocation_id),
             });
         }
-        let references = grouped
-            .values()
-            .flat_map(|exchange| {
-                std::iter::once(&exchange.response_ref)
-                    .chain(exchange.reasoning.iter().map(|replay| &replay.content_ref))
-                    .chain(
-                        exchange
-                            .calls
-                            .iter()
-                            .filter_map(|call| call.provider_replay_ref.as_ref()),
+        for (invocation_id, exchange, assistant, hydrate_results) in exchanges {
+            if assistant {
+                let message =
+                    musteragent_context::materialize_tool_turn_assistant_with_current_closure(
+                        &batch,
+                        &exchange.response_ref,
+                        exchange.calls,
+                        exchange.reasoning,
                     )
-                    .chain(exchange.results.iter().map(|result| &result.content_ref))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let batch = ContentBatch::load(self.content.as_ref(), tenant_id, &references).await?;
-        for (invocation_id, mut exchange) in grouped {
-            // Runtime progress narration is public dialogue, never model history:
-            // its text is already the assistant content of this turn.
-            exchange.calls.retain(|call| {
-                !musteragent_execution_context::is_runtime_progress_call(call.call_id.as_str())
-            });
-            exchange.results.retain(|result| {
-                !musteragent_execution_context::is_runtime_progress_call(
-                    result.expected_call_id.as_str(),
-                )
-            });
-            assistant_content_ids.insert(exchange.response_ref.content_id);
-            let assistant = musteragent_context::materialize_tool_turn_assistant_from_batch(
-                &batch,
-                &exchange.response_ref,
-                exchange.calls,
-                exchange.reasoning,
-            )
-            .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-            entries.push(ContextEntry {
-                history_page: None,
-                runtime_events: Vec::new(),
-                source_sequence: exchange.completion.sequence,
-                presentation_order: ContextPresentationOrder::ledger(exchange.completion.sequence),
-                source_record_ids: vec![exchange.completion.record_id],
-                source_run_id: exchange.completion.run_id,
-                assistant_origin: assistant_origins.get(&invocation_id).cloned(),
-                message: assistant,
-                continuation_delta_for: None,
-            });
-            for result in exchange.results {
+                    .map_err(|_| PostgresContextMaterialError::CorruptState)?;
+                entries.push(ContextEntry {
+                    history_page: None,
+                    runtime_events: Vec::new(),
+                    source_sequence: exchange.completion.sequence,
+                    presentation_order: ContextPresentationOrder::ledger(
+                        exchange.completion.sequence,
+                    ),
+                    source_record_ids: vec![exchange.completion.record_id],
+                    source_run_id: exchange.completion.run_id,
+                    assistant_origin: assistant_origins.get(&invocation_id).cloned(),
+                    message,
+                    continuation_delta_for: None,
+                });
+            }
+            for (result, _) in exchange
+                .results
+                .into_iter()
+                .zip(hydrate_results)
+                .filter(|(_, hydrate)| *hydrate)
+            {
                 let mut message = musteragent_context::materialize_tool_message_from_batch(
                     &batch,
                     &result.content_ref,
@@ -436,14 +641,9 @@ impl PostgresContextMaterialSource {
                 });
             }
         }
-        let recovered = self
-            .materialize_interrupted_exchanges(tenant_id, facts)
-            .await?;
-        entries.extend(recovered.entries);
-        assistant_content_ids.extend(recovered.assistant_content_ids);
-        Ok(MaterializedToolExchanges {
+        Ok(HydratedToolExchanges {
             entries,
-            assistant_content_ids,
+            current_replay_refs,
         })
     }
 }

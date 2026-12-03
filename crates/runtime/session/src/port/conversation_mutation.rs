@@ -33,6 +33,25 @@ pub struct ArchiveConversationCommit {
     pub append: AppendRequest,
 }
 
+/// Authority to return an archived Conversation to the active catalog. Same
+/// tenant and participant authorization as archive.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct UnarchiveConversationAuthority {
+    pub tenant_id: TenantId,
+    pub conversation_id: ConversationId,
+    pub home_epoch: HomeEpoch,
+    pub current_offset: LedgerOffset,
+    pub lifecycle: ConversationLifecycle,
+    pub requested_by_participant_id: ParticipantId,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct UnarchiveConversationCommit {
+    pub actor: Actor,
+    pub unarchived_at: UtcTimestamp,
+    pub append: AppendRequest,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SetConversationTitleAuthority {
     pub tenant_id: TenantId,
@@ -152,6 +171,12 @@ pub struct EditAndResubmitCommit {
     pub created_at: UtcTimestamp,
     pub admission: AdmissionBatch,
     pub append: AppendRequest,
+    /// Admission surface of the replacement Run. API admissions always route
+    /// as the API surface, exactly as on submit.
+    pub surface: musteragent_scheduler::AdmissionSurface,
+    /// Trusted host routing context persisted with the replacement Run in the
+    /// edit transaction. Validated exactly like a submit context.
+    pub sandbox_routing: Option<musteragent_sandbox::SandboxRoutingContext>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

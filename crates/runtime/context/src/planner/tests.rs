@@ -1,3 +1,4 @@
+mod bounded_order;
 mod dialogue_input;
 mod projection;
 use std::collections::{BTreeMap, BTreeSet};

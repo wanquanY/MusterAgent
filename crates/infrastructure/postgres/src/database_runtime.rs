@@ -7,7 +7,7 @@ use musteragent_telemetry::{
 };
 use sha2::{Digest as _, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, Row as _};
+use sqlx::{Connection as _, PgPool, Row as _};
 use thiserror::Error;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +19,22 @@ pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_POOL_OBSERVATION_INTERVAL: Duration = Duration::from_secs(15);
+/// A connection that answered this recently is lent without a liveness probe.
+///
+/// SQLx probes every idle connection it lends, and the probe is a full round
+/// trip. One model step borrows the pool hundreds of times, so it paid
+/// hundreds of round trips to learn that a connection that answered a moment
+/// ago still answers. Only a connection idle for at least this long is probed.
+/// One that dies inside the window fails its borrower's first statement, the
+/// same way a connection that dies right after a probe always has.
+pub const LIVENESS_PROBE_AFTER_IDLE: Duration = Duration::from_secs(1);
+/// Prepared statements kept per pooled connection.
+///
+/// SQLx defaults to 100, while one Runtime process issues ~250 distinct
+/// statements (up to ~175 on a single connection), causing constant eviction
+/// and extra round trips to re-prepare statements. 384 holds the full working
+/// set with headroom.
+pub const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 384;
 const POSTGRES_APPLICATION_NAME_MAX_BYTES: usize = 63;
 const POSTGRES_APPLICATION_NAME_HASH_BYTES: usize = 16;
 
@@ -318,8 +334,9 @@ impl PostgresPoolConfig {
     }
 
     async fn connect_pool(&self, database_url: &str) -> Result<PgPool, sqlx::Error> {
-        let options =
-            PgConnectOptions::from_str(database_url)?.application_name(&self.application_name);
+        let options = PgConnectOptions::from_str(database_url)?
+            .application_name(&self.application_name)
+            .statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
         let statement_timeout = postgres_duration(self.statement_timeout);
         let lock_timeout = postgres_duration(self.lock_timeout);
         let idle_in_transaction_timeout = postgres_duration(self.idle_in_transaction_timeout);
@@ -330,6 +347,16 @@ impl PostgresPoolConfig {
             .acquire_timeout(self.acquire_timeout)
             .idle_timeout(Some(self.idle_timeout))
             .max_lifetime(Some(self.max_lifetime))
+            .test_before_acquire(false)
+            .before_acquire(|connection, metadata| {
+                Box::pin(async move {
+                    if metadata.idle_for >= LIVENESS_PROBE_AFTER_IDLE {
+                        // An error closes this connection and lends another.
+                        connection.ping().await?;
+                    }
+                    Ok(true)
+                })
+            })
             .after_connect(move |connection, _metadata| {
                 let statement_timeout = statement_timeout.clone();
                 let lock_timeout = lock_timeout.clone();

@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 const CHANNEL: &str = "musteragent_terminal_delivery";
 impl PostgresPublicTerminalDeliveryStore {
     pub async fn connect(&self) -> Result<PgListener, DialoguePublicationError> {
-        let mut listener = PgListener::connect_with(&self.pool).await.map_err(db)?;
+        let mut listener = crate::connect_listener(&self.pool).await.map_err(db)?;
         listener.listen(CHANNEL).await.map_err(db)?;
         Ok(listener)
     }

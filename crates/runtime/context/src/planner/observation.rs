@@ -8,6 +8,9 @@ use tracing::{Instrument as _, Span};
 
 use crate::ContextPlanError;
 
+/// A planning stage this slow is logged in production, not only at debug.
+const SLOW_STAGE_US: u64 = 20_000;
+
 struct StageObservation {
     span: Span,
     run_id: RunId,
@@ -51,16 +54,28 @@ impl Drop for StageObservation {
         let elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.span.record("context.plan.duration_us", elapsed_us);
         self.span.record("context.plan.outcome", self.outcome);
-        // Keep routine timing in spans. Local diagnostic detail is opt-in so
-        // ordinary planning does not turn per-stage latency into log traffic.
-        tracing::debug!(
-            parent: &self.span,
-            run_id = self.run_id.to_string().as_str(),
-            context.plan.stage = self.stage,
-            context.plan.duration_us = elapsed_us,
-            context.plan.outcome = self.outcome,
-            "Context planning stage completed",
-        );
+        // Keep routine timing in spans. Per-stage detail is opt-in so ordinary
+        // planning does not turn into log traffic; the whole plan and any
+        // slow stage are logged at info so production shows where time went.
+        if self.stage == "total" || elapsed_us >= SLOW_STAGE_US {
+            tracing::info!(
+                parent: &self.span,
+                run_id = self.run_id.to_string().as_str(),
+                context.plan.stage = self.stage,
+                context.plan.duration_us = elapsed_us,
+                context.plan.outcome = self.outcome,
+                "Context planning stage completed",
+            );
+        } else {
+            tracing::debug!(
+                parent: &self.span,
+                run_id = self.run_id.to_string().as_str(),
+                context.plan.stage = self.stage,
+                context.plan.duration_us = elapsed_us,
+                context.plan.outcome = self.outcome,
+                "Context planning stage completed",
+            );
+        }
     }
 }
 

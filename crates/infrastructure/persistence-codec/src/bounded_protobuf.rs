@@ -13,6 +13,20 @@ pub enum BudgetError {
 type Result<T> = std::result::Result<T, BudgetError>;
 static SCHEMA: OnceLock<Result<DescriptorPool>> = OnceLock::new();
 
+fn schema() -> &'static Result<DescriptorPool> {
+    SCHEMA.get_or_init(|| {
+        DescriptorPool::decode(crate::FILE_DESCRIPTOR_SET).map_err(|_| BudgetError::Schema)
+    })
+}
+
+/// Decodes the descriptor schema every bounded walk reads (Ledger content
+/// roots, Journal and snapshot preflights) once, at process start: its first
+/// decode takes about 100 ms in a debug build, which the first request of a
+/// process to walk a payload otherwise pays.
+pub fn prewarm_descriptor_schema() {
+    let _ = schema();
+}
+
 #[derive(Clone, Copy)]
 pub enum Profile {
     Erasure,
@@ -73,10 +87,7 @@ pub(crate) fn visit_messages(
     {
         return Err(BudgetError::Bounds);
     }
-    let pool = SCHEMA.get_or_init(|| {
-        DescriptorPool::decode(crate::FILE_DESCRIPTOR_SET).map_err(|_| BudgetError::Schema)
-    });
-    let descriptor = pool
+    let descriptor = schema()
         .as_ref()
         .map_err(|e| *e)?
         .get_message_by_name(message)

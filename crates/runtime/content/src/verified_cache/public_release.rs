@@ -41,7 +41,7 @@ impl VerifiedContentCache {
         if !Arc::ptr_eq(&state.generation, &generation.0) {
             return Err(ContentCacheError::Invalidated);
         }
-        if self.max_entries == 0 || weight > self.max_bytes {
+        if !self.admits(&state, weight) {
             return Ok(value);
         }
         let retained = state.publish(

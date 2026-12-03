@@ -25,6 +25,55 @@ fn assigned_input(material: &ContextMaterial, entry: &ContextEntry) -> bool {
     )
 }
 
+/// [`protected`] over a baseline candidate's entries, hydrated or not.
+#[derive(Clone, Copy)]
+pub(super) struct ProtectionScope<'a> {
+    pub(super) run_id: musteragent_identity::RunId,
+    pub(super) admitted_sequence: musteragent_identity::ConversationSeq,
+    pub(super) retry_stimulus_record_id: Option<musteragent_identity::LedgerRecordId>,
+    pub(super) consumed_stimulus_cuts: &'a [crate::ConsumedStimulusCut],
+}
+
+impl<'a> ProtectionScope<'a> {
+    pub(super) fn of(candidate: &crate::ContextBaselineCandidate<'a>) -> Self {
+        Self {
+            run_id: candidate.run_id,
+            admitted_sequence: candidate.admitted_sequence,
+            retry_stimulus_record_id: candidate.retry_stimulus_record_id,
+            consumed_stimulus_cuts: candidate.consumed_stimulus_cuts,
+        }
+    }
+
+    pub(super) fn entry(&self, entry: &ContextEntry) -> bool {
+        entry
+            .runtime_events
+            .iter()
+            .any(|event| matches!(event, CanonicalRuntimeEvent::ToolApprovalResolved(_)))
+            || assigned(
+                entry,
+                self.run_id,
+                self.admitted_sequence,
+                self.retry_stimulus_record_id,
+                self.consumed_stimulus_cuts,
+            )
+    }
+
+    /// An entry left unhydrated by a bounded source is never a Runtime
+    /// observation or a history page.
+    pub(super) fn outline(&self, outline: &crate::ContextEntryOutline) -> bool {
+        outline.opens_turn
+            && assigned_source(
+                outline.source_run_id,
+                &outline.source_record_ids,
+                outline.source_sequence,
+                self.run_id,
+                self.admitted_sequence,
+                self.retry_stimulus_record_id,
+                self.consumed_stimulus_cuts,
+            )
+    }
+}
+
 fn assigned(
     entry: &ContextEntry,
     run: musteragent_identity::RunId,
@@ -41,12 +90,31 @@ fn assigned(
     {
         return false;
     }
-    ((entry.source_run_id == Some(run)
-        || retry.is_some_and(|id| entry.source_record_ids.contains(&id)))
-        && entry.source_sequence <= admitted)
+    assigned_source(
+        entry.source_run_id,
+        &entry.source_record_ids,
+        entry.source_sequence,
+        run,
+        admitted,
+        retry,
+        controls,
+    )
+}
+
+fn assigned_source(
+    source_run_id: Option<musteragent_identity::RunId>,
+    source_record_ids: &[musteragent_identity::LedgerRecordId],
+    source_sequence: musteragent_identity::ConversationSeq,
+    run: musteragent_identity::RunId,
+    admitted: musteragent_identity::ConversationSeq,
+    retry: Option<musteragent_identity::LedgerRecordId>,
+    controls: &[crate::ConsumedStimulusCut],
+) -> bool {
+    ((source_run_id == Some(run) || retry.is_some_and(|id| source_record_ids.contains(&id)))
+        && source_sequence <= admitted)
         || controls
             .iter()
-            .any(|cut| entry.source_record_ids.contains(&cut.stimulus_record_id))
+            .any(|cut| source_record_ids.contains(&cut.stimulus_record_id))
 }
 
 /// Bind an explicit selection to the original accepted input. A later steering

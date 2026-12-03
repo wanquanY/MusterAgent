@@ -24,11 +24,10 @@ impl AgentLoopJournal for PostgresAgentLoopJournal {
     ) -> ApplicationFuture<'_, Result<ModelInvocationObservation, LoopPortError>> {
         let attempt = attempt.clone();
         Box::pin(async move {
-            // Use the original Conversation lane to get a single fenced prefix.
-            let (_transaction, state) = self
-                .load_state_in_commit_lane(&attempt)
-                .await
-                .map_err(loop_error)?;
+            // One fenced read is one consistent prefix; whoever commits from
+            // it compares it with the durable prefix (`validate_observation`),
+            // so the read takes no lane lock.
+            let state = self.load_state(&attempt).await.map_err(loop_error)?;
             if !matches!(state.checkpoint.phase, LoopPhase::ModelInFlight { invocation_id: current } if current == invocation_id)
             {
                 return Err(loop_error(

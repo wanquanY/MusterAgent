@@ -126,6 +126,17 @@ impl PostgresContentStore {
         let sha256 = Sha256::digest(&request.bytes);
         let byte_length =
             u64::try_from(request.bytes.len()).map_err(|_| ContentStoreError::TooLarge)?;
+        // Identical bytes are usually already ready (prompt sections repeat on
+        // every Run). For a semantic, non-reclaimable put the locked path
+        // below writes nothing in that case, so one unlocked read answers it.
+        if requested_content_id.is_none()
+            && !reclaimable_if_unreferenced
+            && let Some(reference) = self
+                .ready_semantic_content(owner_tenant_id, &request.media_type, byte_length, sha256)
+                .await?
+        {
+            return Ok(reference);
+        }
         let (reference, already_ready) = self
             .stage_content(StageContent {
                 requested_content_id,
@@ -194,6 +205,51 @@ impl PostgresContentStore {
             );
         })?;
         Ok(reference)
+    }
+
+    /// The ready content `stage_content` would deduplicate a semantic put
+    /// to (the same lookup, ready rows only), read without its lock. `None`
+    /// sends the put through the locked path, which also reports conflicts.
+    async fn ready_semantic_content(
+        &self,
+        owner_tenant_id: Option<TenantId>,
+        media_type: &MediaType,
+        byte_length: u64,
+        sha256: Sha256,
+    ) -> Result<Option<ContentRef>, PostgresContentError> {
+        let Some(row) = sqlx::query(
+            "SELECT content_id, tenant_id, media_type,
+                    byte_length::text AS byte_length, content_hash
+             FROM artifact.content_refs
+             WHERE (tenant_id = $1 OR ($1::uuid IS NULL AND tenant_id IS NULL))
+               AND content_hash = $2
+               AND byte_length = $3::bigint AND media_type = $4
+               AND state = $5
+             ORDER BY content_id
+             LIMIT 1",
+        )
+        .bind(owner_tenant_id.map(TenantId::into_uuid))
+        .bind(sha256.into_bytes().as_slice())
+        .bind(byte_length.to_string())
+        .bind(media_type.as_str())
+        .bind(CONTENT_READY)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let content_id = ContentId::from_uuid(row.try_get("content_id")?)
+            .map_err(|_| PostgresContentError::Corrupt)?;
+        let persisted = decode_content_ref(content_id, &row)?;
+        let expected = ContentRef {
+            content_id,
+            media_type: media_type.clone(),
+            byte_length,
+            sha256,
+        };
+        let same_owner = row.try_get::<Option<uuid::Uuid>, _>("tenant_id")?
+            == owner_tenant_id.map(TenantId::into_uuid);
+        Ok((same_owner && persisted == expected).then_some(persisted))
     }
 
     async fn stage_content(
@@ -320,20 +376,17 @@ impl PostgresContentStore {
                 }
                 _ => None,
             };
-            let now_ms: i64 = sqlx::query_scalar(
-                "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
-            )
-            .fetch_one(&mut *transaction)
-            .await?;
+            // Database time is read inside the insert: a separate clock
+            // statement was one more round trip per new content.
             sqlx::query(
                 "INSERT INTO artifact.content_refs (
                      content_id, tenant_id, media_type, byte_length, content_hash,
                      storage_ref, storage_ref_protected, state, ownership_kind,
                      created_at_ms, updated_at_ms, gc_eligible_at_ms, blob_content_id
-                 ) VALUES (
-                     $1, $2, $3, $4::bigint, $5, NULL, $11, $6, $7, $8, $8,
-                     CASE WHEN $9 THEN $8 + $10 ELSE NULL END, $12
-                 )",
+                 )
+                 SELECT $1, $2, $3, $4::bigint, $5, NULL, $10, $6, $7, clock.ms, clock.ms,
+                        CASE WHEN $8 THEN clock.ms + $9 ELSE NULL END, $11
+                 FROM (SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms) AS clock",
             )
             .bind(content_id.into_uuid())
             .bind(owner_tenant_id.map(TenantId::into_uuid))
@@ -346,7 +399,6 @@ impl PostgresContentStore {
                 CONTENT_STAGED
             })
             .bind(ownership_kind)
-            .bind(now_ms)
             .bind(reclaimable_if_unreferenced)
             .bind(CONTENT_GC_INITIAL_GRACE_MS)
             .bind(shared.as_ref().map(|donor| donor.protected.as_slice()))
@@ -729,10 +781,9 @@ impl ContentStore for PostgresContentStore {
         })
     }
     fn material_cache(&self) -> Option<Arc<musteragent_runtime_content::VerifiedContentCache>> {
-        self.content_cache
-            .online
-            .load(std::sync::atomic::Ordering::Acquire)
-            .then(|| self.content_cache.bytes.clone())
+        // Always the same handle. It retains only while the invalidation
+        // watch is connected, so a consumer may take it before that.
+        Some(self.content_cache.bytes.clone())
     }
     fn put(
         &self,

@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 const CHANNEL: &str = "musteragent_execution_activity";
 impl PostgresDialogueActivityProjection {
     pub async fn connect(&self) -> Result<PgListener, DialogueStoreError> {
-        let mut listener = PgListener::connect_with(self.database.pool())
+        let mut listener = crate::connect_listener(self.database.pool())
             .await
             .map_err(db)?;
         listener.listen(CHANNEL).await.map_err(db)?;

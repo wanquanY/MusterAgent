@@ -512,6 +512,7 @@ fn provider_driven_fixture() -> (ContextMaterial, ContextPlanInput) {
         model_recovery: None,
         rejected_request_bytes: None,
         entries: vec![first_user, assistant, follow_up],
+        omitted_entries: Vec::new(),
         next_assistant_response_ordinal: NonZeroU32::new(1).expect("ordinal"),
         usage_anchor: None,
         measured_usage: Some(MeasuredContextUsage {

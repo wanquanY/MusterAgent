@@ -117,6 +117,8 @@ struct State {
     recency: BTreeMap<u64, CacheKey>,
     clock: u64,
     stats: ContentCacheStats,
+    /// See [`VerifiedContentCache::suspended`].
+    retaining: bool,
 }
 
 /// Shared by clones of one storage adapter. Dropping this cache loses no facts.
@@ -149,6 +151,24 @@ impl VerifiedContentCache {
     /// Zero in either limit disables retention without rejecting a valid read.
     #[must_use]
     pub fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self::with_retention(max_bytes, max_entries, true)
+    }
+
+    /// The default cache, retaining nothing until [`Self::resume_retention`].
+    ///
+    /// A store shared by several processes may retain only while it receives
+    /// the other processes' invalidations, and that feed connects after the
+    /// process is composed. Consumers take their handle once, at composition.
+    /// A store that handed out the cache only once the feed existed gave those
+    /// consumers nothing, for the life of the process. The gate therefore lives
+    /// here: every handle is the same cache, and it reads as empty and keeps
+    /// nothing exactly while retention is suspended.
+    #[must_use]
+    pub fn suspended() -> Self {
+        Self::with_retention(DEFAULT_CONTENT_CACHE_BYTES, DEFAULT_MAX_ENTRIES, false)
+    }
+
+    fn with_retention(max_bytes: usize, max_entries: usize, retaining: bool) -> Self {
         Self {
             max_bytes,
             max_entries,
@@ -159,8 +179,38 @@ impl VerifiedContentCache {
                 recency: BTreeMap::new(),
                 clock: 0,
                 stats: ContentCacheStats::default(),
+                retaining,
             }),
         }
+    }
+
+    /// Starts retaining, from an empty cache and a new publication fence.
+    pub fn resume_retention(&self) -> Result<(), ContentCacheError> {
+        self.set_retention(true)
+    }
+
+    /// Discards everything and keeps nothing until retention resumes. Reads
+    /// still succeed: lookups miss and publications return their value.
+    pub fn suspend_retention(&self) -> Result<(), ContentCacheError> {
+        self.set_retention(false)
+    }
+
+    /// Whether a publication made now could be retained.
+    #[must_use]
+    pub fn is_retaining(&self) -> bool {
+        self.lock().is_ok_and(|state| state.retaining)
+    }
+
+    fn set_retention(&self, retaining: bool) -> Result<(), ContentCacheError> {
+        let mut state = self.lock()?;
+        state.discard_all();
+        state.retaining = retaining;
+        Ok(())
+    }
+
+    /// Whether a value of `weight` may be kept by a cache in `state`.
+    fn admits(&self, state: &State, weight: usize) -> bool {
+        state.retaining && self.max_entries != 0 && weight <= self.max_bytes
     }
 
     pub fn begin_read(&self, tenant_id: TenantId) -> Result<ContentCacheRead, ContentCacheError> {
@@ -211,7 +261,7 @@ impl VerifiedContentCache {
         let bytes: Arc<[u8]> = bytes.into();
         let mut state = self.lock()?;
         state.check_read(read)?;
-        if self.max_entries == 0 || weight > self.max_bytes {
+        if !self.admits(&state, weight) {
             return Ok(bytes);
         }
         let key = CacheKey {
@@ -257,13 +307,7 @@ impl VerifiedContentCache {
     }
 
     pub fn clear(&self) -> Result<(), ContentCacheError> {
-        let mut state = self.lock()?;
-        state.generation = Arc::new(());
-        state.entries.clear();
-        state.recency.clear();
-        state.stats.entries = 0;
-        state.stats.retained_bytes = 0;
-        state.stats.invalidations = state.stats.invalidations.saturating_add(1);
+        self.lock()?.discard_all();
         Ok(())
     }
 
@@ -279,6 +323,16 @@ impl VerifiedContentCache {
 }
 
 impl State {
+    /// Empties the cache and fences every outstanding publication.
+    fn discard_all(&mut self) {
+        self.generation = Arc::new(());
+        self.entries.clear();
+        self.recency.clear();
+        self.stats.entries = 0;
+        self.stats.retained_bytes = 0;
+        self.stats.invalidations = self.stats.invalidations.saturating_add(1);
+    }
+
     fn get(&mut self, key: &CacheKey) -> Option<CacheValue> {
         let Some(entry) = self.entries.get(key) else {
             self.stats.misses = self.stats.misses.saturating_add(1);
