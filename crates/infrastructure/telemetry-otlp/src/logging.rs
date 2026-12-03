@@ -174,7 +174,8 @@ fn integer_field(field: &str, value: i64) -> bool {
         | "task.handoff.elapsed_us"
         | "dispatch.prepare.duration_us"
         | "snapshot.prepare.duration_us"
-        | "context.plan.duration_us" => value >= 0,
+        | "context.plan.duration_us"
+        | "worker.start.elapsed_us" => value >= 0,
         "http_status" | "provider.http_status" => (100..=599).contains(&value),
         _ => false,
     }
@@ -192,6 +193,16 @@ fn typed_string_field(field: &str, value: &str) -> bool {
                 | "cancellation"
         ),
         "context.plan.outcome" => matches!(value, "ok" | "error" | "cancelled"),
+        "worker.start.stage" => matches!(
+            value,
+            "lease_confirmed"
+                | "policy"
+                | "checkpoint"
+                | "recovery"
+                | "drains"
+                | "plan"
+                | "begin_model"
+        ),
         "snapshot.prepare.outcome" => matches!(value, "ok" | "error"),
         "snapshot.prepare.stage" => matches!(
             value,
@@ -513,6 +524,9 @@ fn context_plan_stage(value: &str) -> bool {
             | "delivery_repair_request"
             | "model_request_persist"
             | "material_validation"
+            | "material_run_source"
+            | "material_history"
+            | "material_dialogue_context"
             | "active_model_route"
             | "iteration_identity"
             | "instruction_materialization"

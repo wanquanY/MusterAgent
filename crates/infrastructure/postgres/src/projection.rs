@@ -834,7 +834,7 @@ impl PostgresLedgerChangeFeed {
     /// remains only an acceleration hint; subscription polling closes any
     /// commit gap caused by reconnects or listener loss.
     pub async fn connect(&self, pool: &PgPool) -> Result<PgListener, SubscriptionError> {
-        let mut listener = PgListener::connect_with(pool)
+        let mut listener = crate::connect_listener(pool)
             .await
             .map_err(|_| SubscriptionError::ChangeFeedUnavailable)?;
         listener

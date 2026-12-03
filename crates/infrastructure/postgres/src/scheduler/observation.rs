@@ -9,10 +9,20 @@ pub(super) async fn observe<T>(stage: &'static str, operation: impl Future<Outpu
 }
 
 fn record(stage: &'static str, started: Instant) {
-    tracing::debug!(
-        dispatch.prepare.stage = stage,
-        dispatch.prepare.duration_us =
-            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        "Durable dispatch preparation completed"
-    );
+    let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    // A committed claim starts a Run, once per Attempt: production keeps it so
+    // the time from handoff to execution is visible. Polls stay opt-in.
+    if stage == "claim_commit" {
+        tracing::info!(
+            dispatch.prepare.stage = stage,
+            dispatch.prepare.duration_us = duration_us,
+            "Durable dispatch preparation completed"
+        );
+    } else {
+        tracing::debug!(
+            dispatch.prepare.stage = stage,
+            dispatch.prepare.duration_us = duration_us,
+            "Durable dispatch preparation completed"
+        );
+    }
 }

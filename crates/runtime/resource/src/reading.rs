@@ -295,17 +295,14 @@ pub async fn read_stored_file_content(
     if limit == 0 || limit > MAX_PROJECT_FILE_READ_BYTES {
         return Err(ProjectFileReadError::InvalidRange);
     }
-    let batch = musteragent_runtime_content::ContentBatch::load(
+    let parsed = musteragent_runtime_content::decode_content_async(
         store,
         tenant,
-        std::slice::from_ref(reference),
+        reference,
+        "resource.file-parsed@4",
+        |bytes| ParsedFileContent::parse(reference, bytes),
     )
     .await?;
-    let parsed = batch
-        .decode_async(reference, "resource.file-parsed@4", |bytes| {
-            ParsedFileContent::parse(reference, bytes.to_vec())
-        })
-        .await?;
     parsed.window(offset, limit, include_outline)
 }
 

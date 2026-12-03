@@ -336,6 +336,24 @@ impl PostgresLoopControlQueue {
         attempt: &AttemptContext,
         kind: RunControlKind,
     ) -> Result<u32, LoopPortError> {
+        // Nearly every safe point finds nothing to drain. Learn that without
+        // taking the commit lane: a Run with no open control of this kind has
+        // nothing this drain could consume, and any control committed after
+        // this read is drained at the next safe point.
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM runtime.loop_controls
+                 WHERE run_id = $1 AND kind = $2 AND status = 1
+             )",
+        )
+        .bind(attempt.run_id.into_uuid())
+        .bind(control_kind_code(kind))
+        .fetch_one(self.ledger.database().pool())
+        .await
+        .map_err(database)?;
+        if !pending {
+            return Ok(0);
+        }
         let mut transaction =
             crate::commit_lane::acquire_for_run(self.ledger.database(), attempt.run_id)
                 .await

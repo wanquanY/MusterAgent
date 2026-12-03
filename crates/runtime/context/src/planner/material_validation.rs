@@ -124,6 +124,55 @@ pub(super) fn validate_material(
             return Err(ContextPlanError::invariant());
         }
     }
+    validate_omitted_entries(input, material)
+}
+
+/// A bounded source may leave out only what Context Core's hydration rule
+/// lets the reused baseline drop, each entry once and in presentation order.
+fn validate_omitted_entries(
+    input: &ContextPlanInput,
+    material: &ContextMaterial,
+) -> Result<(), ContextPlanError> {
+    if material.omitted_entries.is_empty() {
+        return Ok(());
+    }
+    let baseline = material
+        .previous_context
+        .as_ref()
+        .ok_or_else(ContextPlanError::invariant)?;
+    let candidate = super::source_baseline::candidate(
+        material,
+        baseline,
+        input.continuation_source_invocation_id,
+    );
+    let rule = super::source_baseline::HydrationRule::new(&candidate);
+    let mut records = material
+        .entries
+        .iter()
+        .flat_map(|entry| entry.source_record_ids.iter().copied())
+        .collect::<BTreeSet<_>>();
+    let hydrated_orders = material
+        .entries
+        .iter()
+        .map(|entry| entry.presentation_order)
+        .collect::<BTreeSet<_>>();
+    let mut previous = None;
+    for outline in &material.omitted_entries {
+        if outline.source_record_ids.is_empty()
+            || outline.source_sequence < material.source_seq_from
+            || outline.source_sequence > material.source_seq_to
+            || previous.is_some_and(|order| order >= outline.presentation_order)
+            || hydrated_orders.contains(&outline.presentation_order)
+            || rule.requires(outline)
+            || !outline
+                .source_record_ids
+                .iter()
+                .all(|record| records.insert(*record))
+        {
+            return Err(ContextPlanError::invariant());
+        }
+        previous = Some(outline.presentation_order);
+    }
     Ok(())
 }
 

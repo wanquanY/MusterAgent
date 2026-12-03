@@ -505,6 +505,7 @@ impl RuntimeApplication {
             PreparedStandingGoalSource::TerminalRun { .. } => AdmissionSelection {
                 surface: admission_surface,
                 requested_skill_refs: BTreeSet::new(),
+                sandbox_routing: None,
             },
             PreparedStandingGoalSource::OwnerGoal {
                 selection,

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::BoxFuture;
 use musteragent_telemetry::{DbCommitKind, DbTransactionPhase, DbTransactionResult};
-use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
+use sqlx::pool::MaybePoolConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use thiserror::Error;
 
 use crate::database_runtime::PostgresDatabaseRuntime;
@@ -447,7 +448,7 @@ pub async fn begin_transaction(
     let policy = policy.validate()?;
     let total_started = Instant::now();
     let acquire_started = Instant::now();
-    let transaction = match run_before_deadline(policy.deadline, database.pool().begin()).await {
+    let connection = match run_before_deadline(policy.deadline, database.pool().acquire()).await {
         Err(()) => {
             observe(
                 database,
@@ -467,7 +468,7 @@ pub async fn begin_transaction(
                 phase: DbTransactionPhase::Acquire,
             });
         }
-        Ok(Ok(transaction)) => {
+        Ok(Ok(connection)) => {
             observe(
                 database,
                 policy.kind,
@@ -475,7 +476,7 @@ pub async fn begin_transaction(
                 DbTransactionResult::Success,
                 acquire_started.elapsed(),
             );
-            transaction
+            connection
         }
         Ok(Err(error)) => {
             let result = classify_postgres_error(&error).telemetry_result();
@@ -496,7 +497,7 @@ pub async fn begin_transaction(
             return Err(PostgresTransactionError::Database(error));
         }
     };
-    initialize_transaction(database, policy, transaction, total_started).await
+    open_transaction(database, policy, connection, total_started).await
 }
 
 /// Starts one governed transaction on an already-pinned connection.
@@ -510,200 +511,122 @@ pub async fn begin_connection_transaction<'connection>(
     policy: PostgresTransactionPolicy,
 ) -> Result<GovernedPostgresTransaction<'connection>, PostgresTransactionError> {
     let policy = policy.validate()?;
-    let total_started = Instant::now();
-    let acquire_started = Instant::now();
-    let transaction = match run_before_deadline(policy.deadline, connection.begin()).await {
-        Err(()) => {
-            observe(
-                database,
-                policy.kind,
-                DbTransactionPhase::Acquire,
-                DbTransactionResult::Timeout,
-                acquire_started.elapsed(),
-            );
-            observe(
-                database,
-                policy.kind,
-                DbTransactionPhase::Total,
-                DbTransactionResult::Timeout,
-                total_started.elapsed(),
-            );
-            return Err(PostgresTransactionError::DeadlineExceeded {
-                phase: DbTransactionPhase::Acquire,
-            });
-        }
+    // The caller already holds the connection; nothing waits on the pool.
+    observe(
+        database,
+        policy.kind,
+        DbTransactionPhase::Acquire,
+        DbTransactionResult::Success,
+        Duration::ZERO,
+    );
+    open_transaction(database, policy, connection, Instant::now()).await
+}
+
+/// Opens the transaction and binds its whole policy in one database round
+/// trip (see [`begin_statement`]).
+///
+/// A failure or an elapsed deadline leaves nothing for the caller to clean
+/// up: the driver queues `ROLLBACK` for a `BEGIN` it could not confirm, and
+/// the connection runs it before its next command.
+async fn open_transaction<'connection>(
+    database: &PostgresDatabaseRuntime,
+    policy: PostgresTransactionPolicy,
+    connection: impl Into<MaybePoolConnection<'connection, Postgres>>,
+    total_started: Instant,
+) -> Result<GovernedPostgresTransaction<'connection>, PostgresTransactionError> {
+    let work_started = Instant::now();
+    let opened = match begin_statement(policy, tokio::time::Instant::now()) {
+        Some(statement) => run_before_deadline(
+            policy.deadline,
+            Transaction::begin(connection, Some(statement.into())),
+        )
+        .await
+        .map_err(|()| DbTransactionResult::Timeout),
+        // The deadline elapsed while the connection was being acquired.
+        None => Err(DbTransactionResult::Timeout),
+    };
+    let failure = match opened {
         Ok(Ok(transaction)) => {
             observe(
                 database,
                 policy.kind,
-                DbTransactionPhase::Acquire,
-                DbTransactionResult::Success,
-                acquire_started.elapsed(),
-            );
-            transaction
-        }
-        Ok(Err(error)) => {
-            let result = classify_postgres_error(&error).telemetry_result();
-            observe(
-                database,
-                policy.kind,
-                DbTransactionPhase::Acquire,
-                result,
-                acquire_started.elapsed(),
-            );
-            observe(
-                database,
-                policy.kind,
-                DbTransactionPhase::Total,
-                result,
-                total_started.elapsed(),
-            );
-            return Err(PostgresTransactionError::Database(error));
-        }
-    };
-    initialize_transaction(database, policy, transaction, total_started).await
-}
-
-async fn initialize_transaction<'connection>(
-    database: &PostgresDatabaseRuntime,
-    policy: PostgresTransactionPolicy,
-    mut transaction: Transaction<'connection, Postgres>,
-    total_started: Instant,
-) -> Result<GovernedPostgresTransaction<'connection>, PostgresTransactionError> {
-    let work_started = Instant::now();
-    let configuration = run_before_deadline(
-        policy.deadline,
-        configure_transaction(&mut transaction, policy),
-    )
-    .await;
-    match configuration {
-        Ok(Ok(())) => {
-            observe(
-                database,
-                policy.kind,
                 DbTransactionPhase::Work,
                 DbTransactionResult::Success,
                 work_started.elapsed(),
             );
-            Ok(GovernedPostgresTransaction {
+            return Ok(GovernedPostgresTransaction {
                 database: database.clone(),
                 transaction: Some(transaction),
                 policy,
                 total_started,
-            })
+            });
         }
-        Err(()) => {
-            observe(
-                database,
-                policy.kind,
-                DbTransactionPhase::Work,
-                DbTransactionResult::Timeout,
-                work_started.elapsed(),
-            );
-            rollback_failed_begin(
-                database,
-                policy,
-                transaction,
-                total_started,
-                DbTransactionResult::Timeout,
-            )
-            .await;
-            Err(PostgresTransactionError::DeadlineExceeded {
+        Ok(Err(error)) => (
+            classify_postgres_error(&error).telemetry_result(),
+            PostgresTransactionError::Database(error),
+        ),
+        Err(result) => (
+            result,
+            PostgresTransactionError::DeadlineExceeded {
                 phase: DbTransactionPhase::Work,
-            })
-        }
-        Ok(Err(error)) => {
-            let result = classify_postgres_error(&error).telemetry_result();
-            observe(
-                database,
-                policy.kind,
-                DbTransactionPhase::Work,
-                result,
-                work_started.elapsed(),
-            );
-            rollback_failed_begin(database, policy, transaction, total_started, result).await;
-            Err(PostgresTransactionError::Database(error))
-        }
-    }
-}
-
-async fn configure_transaction(
-    transaction: &mut Transaction<'_, Postgres>,
-    policy: PostgresTransactionPolicy,
-) -> Result<(), sqlx::Error> {
-    let mode = match (policy.isolation, policy.access) {
-        (PostgresTransactionIsolation::ReadCommitted, PostgresTransactionAccess::ReadOnly) => {
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY"
-        }
-        (PostgresTransactionIsolation::ReadCommitted, PostgresTransactionAccess::ReadWrite) => {
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE"
-        }
-        (PostgresTransactionIsolation::RepeatableRead, PostgresTransactionAccess::ReadOnly) => {
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
-        }
-        (PostgresTransactionIsolation::RepeatableRead, PostgresTransactionAccess::ReadWrite) => {
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ WRITE"
-        }
-        (PostgresTransactionIsolation::Serializable, PostgresTransactionAccess::ReadOnly) => {
-            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY"
-        }
-        (PostgresTransactionIsolation::Serializable, PostgresTransactionAccess::ReadWrite) => {
-            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE"
-        }
+            },
+        ),
     };
-    sqlx::query(mode).execute(&mut **transaction).await?;
-
-    let remaining = policy
-        .deadline
-        .checked_duration_since(tokio::time::Instant::now())
-        .ok_or_else(|| sqlx::Error::Protocol("transaction deadline elapsed".to_owned()))?;
-    let statement_timeout = postgres_timeout(policy.statement_timeout.min(remaining));
-    let lock_timeout = postgres_timeout(policy.lock_timeout.min(remaining));
-    sqlx::query(
-        "SELECT set_config('statement_timeout', $1, true),
-                set_config('lock_timeout', $2, true)",
-    )
-    .bind(statement_timeout)
-    .bind(lock_timeout)
-    .execute(&mut **transaction)
-    .await?;
-    Ok(())
-}
-
-fn postgres_timeout(duration: Duration) -> String {
-    let millis = u64::try_from(duration.as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1);
-    format!("{millis}ms")
-}
-
-async fn rollback_failed_begin(
-    database: &PostgresDatabaseRuntime,
-    policy: PostgresTransactionPolicy,
-    transaction: Transaction<'_, Postgres>,
-    total_started: Instant,
-    total_result: DbTransactionResult,
-) {
-    let started = Instant::now();
-    let result = match run_before_deadline(policy.deadline, transaction.rollback()).await {
-        Err(()) => DbTransactionResult::Timeout,
-        Ok(Ok(())) => DbTransactionResult::Success,
-        Ok(Err(error)) => classify_postgres_error(&error).telemetry_result(),
-    };
+    let (result, error) = failure;
     observe(
         database,
         policy.kind,
-        DbTransactionPhase::Rollback,
+        DbTransactionPhase::Work,
         result,
-        started.elapsed(),
+        work_started.elapsed(),
     );
     observe(
         database,
         policy.kind,
         DbTransactionPhase::Total,
-        total_result,
+        result,
         total_started.elapsed(),
     );
+    Err(error)
+}
+
+/// The one Simple Query message that begins a governed transaction.
+///
+/// PostgreSQL runs the statements of one message in order and leaves the
+/// explicit block open, so isolation, access mode and both transaction-local
+/// timeouts cost the round trip `BEGIN` already needs. Every interpolated value
+/// is an integer or a keyword this function chose; no caller text reaches the
+/// statement.
+///
+/// Returns `None` when the deadline has already elapsed at `now`.
+fn begin_statement(policy: PostgresTransactionPolicy, now: tokio::time::Instant) -> Option<String> {
+    let isolation = match policy.isolation {
+        PostgresTransactionIsolation::ReadCommitted => "READ COMMITTED",
+        PostgresTransactionIsolation::RepeatableRead => "REPEATABLE READ",
+        PostgresTransactionIsolation::Serializable => "SERIALIZABLE",
+    };
+    let access = match policy.access {
+        PostgresTransactionAccess::ReadOnly => "READ ONLY",
+        PostgresTransactionAccess::ReadWrite => "READ WRITE",
+    };
+    let remaining = policy
+        .deadline
+        .checked_duration_since(now)
+        .filter(|remaining| !remaining.is_zero())?;
+    let statement_timeout = timeout_millis(policy.statement_timeout.min(remaining));
+    let lock_timeout = timeout_millis(policy.lock_timeout.min(remaining));
+    Some(format!(
+        "BEGIN ISOLATION LEVEL {isolation} {access}; \
+         SET LOCAL statement_timeout = {statement_timeout}; \
+         SET LOCAL lock_timeout = {lock_timeout}"
+    ))
+}
+
+/// Whole milliseconds, never zero: PostgreSQL reads `0` as "no timeout".
+fn timeout_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 /// Executes a SQL-only, deterministic and idempotent transaction closure.
@@ -939,8 +862,8 @@ mod tests {
 
     use super::{
         PostgresFailureClass, PostgresTransactionAccess, PostgresTransactionIsolation,
-        PostgresTransactionPolicy, TransactionReplaySafety, classify_postgres_error,
-        classify_sqlstate,
+        PostgresTransactionPolicy, TransactionReplaySafety, begin_statement,
+        classify_postgres_error, classify_sqlstate,
     };
 
     fn policy(
@@ -981,6 +904,76 @@ mod tests {
         );
         assert!(policy.permits_retry(PostgresFailureClass::PoolAcquireTimeout, 1, false));
         assert!(!policy.permits_retry(PostgresFailureClass::PoolAcquireTimeout, 1, true));
+    }
+
+    #[test]
+    fn begin_statement_binds_every_policy_dimension_in_one_message() {
+        let now = tokio::time::Instant::now();
+        let mut policy = policy(TransactionReplaySafety::Never, 1);
+        policy.deadline = now + Duration::from_secs(60);
+        assert_eq!(
+            begin_statement(policy, now).as_deref(),
+            Some(
+                "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; \
+                 SET LOCAL statement_timeout = 30000; SET LOCAL lock_timeout = 5000"
+            )
+        );
+        for (isolation, access, mode) in [
+            (
+                PostgresTransactionIsolation::ReadCommitted,
+                PostgresTransactionAccess::ReadOnly,
+                "READ COMMITTED READ ONLY",
+            ),
+            (
+                PostgresTransactionIsolation::RepeatableRead,
+                PostgresTransactionAccess::ReadOnly,
+                "REPEATABLE READ READ ONLY",
+            ),
+            (
+                PostgresTransactionIsolation::RepeatableRead,
+                PostgresTransactionAccess::ReadWrite,
+                "REPEATABLE READ READ WRITE",
+            ),
+            (
+                PostgresTransactionIsolation::Serializable,
+                PostgresTransactionAccess::ReadOnly,
+                "SERIALIZABLE READ ONLY",
+            ),
+            (
+                PostgresTransactionIsolation::Serializable,
+                PostgresTransactionAccess::ReadWrite,
+                "SERIALIZABLE READ WRITE",
+            ),
+        ] {
+            policy.isolation = isolation;
+            policy.access = access;
+            let statement = begin_statement(policy, now).expect("deadline is ahead");
+            assert!(
+                statement.starts_with(&format!("BEGIN ISOLATION LEVEL {mode}; ")),
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn begin_statement_never_outlives_the_deadline_or_disables_a_timeout() {
+        let now = tokio::time::Instant::now();
+        let mut policy = policy(TransactionReplaySafety::Never, 1);
+        policy.deadline = now + Duration::from_millis(1_500);
+        assert!(
+            begin_statement(policy, now)
+                .expect("deadline is ahead")
+                .ends_with("SET LOCAL statement_timeout = 1500; SET LOCAL lock_timeout = 1500")
+        );
+        policy.deadline = now + Duration::from_micros(200);
+        assert!(
+            begin_statement(policy, now)
+                .expect("deadline is ahead")
+                .ends_with("SET LOCAL statement_timeout = 1; SET LOCAL lock_timeout = 1")
+        );
+        policy.deadline = now;
+        assert_eq!(begin_statement(policy, now), None);
+        assert_eq!(begin_statement(policy, now + Duration::from_secs(1)), None);
     }
 
     #[test]

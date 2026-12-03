@@ -10,6 +10,8 @@ mod physical_failover;
 mod plan_history;
 #[path = "postgres_admission/retry_lineage.rs"]
 mod retry_lineage;
+#[path = "postgres_admission/sandbox_routing.rs"]
+mod sandbox_routing;
 #[path = "postgres_admission/source_selection.rs"]
 mod source_selection;
 #[path = "postgres_admission/worker_compatibility.rs"]

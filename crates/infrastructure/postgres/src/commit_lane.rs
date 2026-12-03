@@ -134,28 +134,21 @@ pub(crate) async fn acquire_for_run(
     let mut transaction = database
         .write_unit_of_work(musteragent_telemetry::DbCommitKind::LedgerOutbox)
         .await?;
-    let identity = sqlx::query(
-        "SELECT tenant_id, conversation_id
-         FROM runtime.runs
-         WHERE run_id = $1",
+    // One statement finds the Run's Conversation and locks its stream row.
+    // A Run never changes Conversation, so resolving it in the same statement
+    // locks exactly the row a separate lookup would have named, one round
+    // trip earlier. No row means no such Run or no stream for it.
+    let locked = sqlx::query_scalar::<_, uuid::Uuid>(
+        "SELECT stream.conversation_id
+         FROM event_store.ledger_streams AS stream
+         WHERE (stream.tenant_id, stream.conversation_id) = (
+                   SELECT run.tenant_id, run.conversation_id
+                   FROM runtime.runs AS run
+                   WHERE run.run_id = $1
+               )
+         FOR UPDATE OF stream",
     )
     .bind(run_id.into_uuid())
-    .fetch_optional(&mut *transaction)
-    .await?;
-    let Some(identity) = identity else {
-        transaction.rollback().await?;
-        return Ok(None);
-    };
-    let tenant_id: uuid::Uuid = identity.try_get("tenant_id")?;
-    let conversation_id: uuid::Uuid = identity.try_get("conversation_id")?;
-    let locked = sqlx::query_scalar::<_, uuid::Uuid>(
-        "SELECT conversation_id
-         FROM event_store.ledger_streams
-         WHERE tenant_id = $1 AND conversation_id = $2
-         FOR UPDATE",
-    )
-    .bind(tenant_id)
-    .bind(conversation_id)
     .fetch_optional(&mut *transaction)
     .await?;
     if locked.is_none() {

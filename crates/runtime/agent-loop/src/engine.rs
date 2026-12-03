@@ -8,6 +8,7 @@ mod model_execution;
 mod model_recovery;
 mod model_step;
 mod progress_narration;
+mod start_timing;
 mod termination;
 mod tool_failure;
 
@@ -142,6 +143,7 @@ impl DurableAgentLoop {
         telemetry: AttemptTelemetryContext,
         supervisor: InvocationSupervisor,
     ) -> AgentLoopExit {
+        let mut start = start_timing::StartTiming::new(attempt.run_id);
         let execution = match supervisor
             .run(
                 CancellationCause::UserRequested,
@@ -168,6 +170,7 @@ impl DurableAgentLoop {
         };
         // Archived snapshots remain readable, but the single execution engine
         // cannot dispatch an obsolete timing contract. Publish the existing
+        start.mark("policy");
         // explicit compatibility failure instead of endlessly yielding shutdown.
         if execution.snapshot.liveness.is_none() {
             return self
@@ -213,6 +216,7 @@ impl DurableAgentLoop {
                 )
                 .await;
         }
+        start.mark("checkpoint");
         let recovered = match self
             .journal
             .recover_checkpoint_with_provider(
@@ -265,6 +269,7 @@ impl DurableAgentLoop {
                 )
                 .await;
         }
+        start.mark("recovery");
         let RecoveredLoopState {
             mut checkpoint,
             mut pending_tool_calls,
@@ -567,6 +572,7 @@ impl DurableAgentLoop {
                     .await;
             }
 
+            start.mark("drains");
             let invocation_timing =
                 match execution.snapshot.model_invocation_timing(self.clock.now()) {
                     Ok(timing) => timing,
@@ -631,6 +637,7 @@ impl DurableAgentLoop {
                     )
                     .await;
             }
+            start.mark("plan");
             let recovery_capability = self.model.recovery_capability(&iteration.request);
             let started = match self
                 .journal
@@ -649,7 +656,11 @@ impl DurableAgentLoop {
                         ),
                     };
                 }
-                Ok(started) => started,
+                Ok(started) => {
+                    start.mark("begin_model");
+                    start.first_step_done();
+                    started
+                }
                 Err(error) => {
                     return self
                         .fail_port(

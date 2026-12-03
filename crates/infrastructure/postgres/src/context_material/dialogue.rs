@@ -9,7 +9,7 @@ impl PostgresContextMaterialSource {
         input: &ContextPlanInput,
     ) -> Result<Option<DialogueContextWindow>, PostgresContextMaterialError> {
         let (_, window) = self.load_run_source(input).await?;
-        if let Some(window) = &window {
+        if let Some(window) = window.as_ref() {
             self.require_dialogue_window_current(input, window).await?;
         }
         Ok(window)

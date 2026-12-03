@@ -13,7 +13,7 @@ pub use invocation::{
 };
 mod batch;
 pub mod model_reference;
-pub use batch::ContentBatch;
+pub use batch::{ContentBatch, decode_content_async};
 mod read_set;
 pub use read_set::RecordingContentStore;
 mod range;
@@ -265,6 +265,11 @@ pub trait ContentStore: Send + Sync {
     /// Optional process-local material reuse, sharing this Store's total byte
     /// budget and invalidation lifetime. Capture its generation BEFORE current
     /// source metadata is loaded; this handle grants no content authority.
+    ///
+    /// A Store that has a cache returns the same handle on every call, from
+    /// construction on, so a consumer may keep it. Whether the Store may
+    /// retain right now is the cache's own state
+    /// ([`VerifiedContentCache::suspended`]), never the presence of a handle.
     fn material_cache(&self) -> Option<std::sync::Arc<VerifiedContentCache>> {
         None
     }

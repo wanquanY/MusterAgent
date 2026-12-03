@@ -278,10 +278,25 @@ pub trait ContextMaterialSource: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Complete material: every visible entry hydrated.
     fn load(
         &self,
         input: &ContextPlanInput,
     ) -> ApplicationFuture<'_, Result<ContextMaterial, ContextPlanError>>;
+
+    /// Material for one physical model request. A source that selects its
+    /// compaction baseline before reading history asks `baseline` whether it
+    /// seeds the request and hydrates only what the request can use, naming
+    /// the rest in `ContextMaterial::omitted_entries`. The default reads
+    /// complete material.
+    fn load_for_request<'a>(
+        &'a self,
+        input: &'a ContextPlanInput,
+        baseline: &'a dyn crate::ContextBaselineAdmission,
+    ) -> ApplicationFuture<'a, Result<ContextMaterial, ContextPlanError>> {
+        let _ = baseline;
+        self.load(input)
+    }
 }
 
 /// Decodes the exact admission-sealed Runtime Snapshot without coupling

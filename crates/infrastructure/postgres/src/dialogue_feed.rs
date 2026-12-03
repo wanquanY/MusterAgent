@@ -54,7 +54,7 @@ impl PostgresAccountChangeFeed {
     /// Call before accepting subscriptions. PostgreSQL queues notifications on
     /// this connection until run starts, closing the startup registration gap.
     pub async fn connect(&self, pool: &PgPool) -> Result<PgListener, AccountError> {
-        let mut listener = PgListener::connect_with(pool)
+        let mut listener = crate::connect_listener(pool)
             .await
             .map_err(|_| DialogueStoreError::Infrastructure)?;
         listener.eager_reconnect(true);

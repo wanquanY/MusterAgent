@@ -245,6 +245,13 @@ impl PostgresAgentLoopJournal {
         )
         .await?;
         staged.commit().await?;
-        self.load_checkpoint_value(attempt).await
+        // Exactly the two checkpoint columns this transaction changed; reading
+        // the row back would only repeat what was just written under its lock.
+        let mut started = state.checkpoint.clone();
+        started.iteration = iteration.iteration;
+        started.phase = LoopPhase::ModelInFlight {
+            invocation_id: iteration.invocation_id,
+        };
+        Ok(started)
     }
 }

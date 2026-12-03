@@ -477,3 +477,91 @@ fn public_catalogues_share_the_original_cache_budget_and_exact_dependency_key() 
     assert_eq!(oversized.0.len(), 2000);
     assert!(cache.stats().expect("stats").retained_bytes <= 1400);
 }
+
+#[test]
+fn a_suspended_cache_reads_as_empty_and_one_handle_follows_every_transition() {
+    // The handle a consumer takes before the store may retain.
+    let cache = Arc::new(VerifiedContentCache::suspended());
+    let handle = Arc::clone(&cache);
+    let tenant = TenantId::generate();
+    let bytes = b"sealed prompt section";
+    let reference = reference(bytes);
+    let digest = Sha256::digest(b"dependency");
+    let lookups = |cache: &VerifiedContentCache| {
+        let read = cache.begin_read(tenant).expect("read generation");
+        (
+            cache
+                .get_after_authorization(&read, &reference)
+                .expect("byte lookup")
+                .is_some(),
+            cache
+                .material_after_authorization::<Derived>(&read, "derived.v1", digest)
+                .expect("material lookup")
+                .is_some(),
+            cache
+                .public_release_material::<Derived>("public.v1", digest)
+                .expect("public lookup")
+                .is_some(),
+        )
+    };
+    let publish = |cache: &VerifiedContentCache| {
+        let generation = cache.begin_generation().expect("generation");
+        let read = generation.for_tenant(tenant);
+        assert_eq!(put(cache, tenant, &reference, bytes).as_ref(), bytes);
+        assert_eq!(
+            cache
+                .publish_material_after_authorization(
+                    &read,
+                    "derived.v1",
+                    digest,
+                    Derived(vec![7; 64]),
+                )
+                .expect("material publication")
+                .0,
+            vec![7; 64]
+        );
+        assert_eq!(
+            cache
+                .publish_public_release_material(
+                    &generation,
+                    "public.v1",
+                    digest,
+                    Derived(vec![9; 64]),
+                )
+                .expect("public publication")
+                .0,
+            vec![9; 64]
+        );
+    };
+
+    // Suspended: every publication returns its value and nothing is kept.
+    assert!(!handle.is_retaining());
+    publish(&handle);
+    assert_eq!(lookups(&handle), (false, false, false));
+    assert_eq!(handle.stats().expect("stats").entries, 0);
+
+    // The store's feed connects: the handle taken earlier now retains.
+    cache.resume_retention().expect("resume");
+    assert!(handle.is_retaining());
+    publish(&handle);
+    assert_eq!(lookups(&handle), (true, true, true));
+
+    // The feed drops: everything is discarded and later publications are not
+    // kept, through the very same handle.
+    let stale = handle.begin_read(tenant).expect("read before suspension");
+    cache.suspend_retention().expect("suspend");
+    assert_eq!(lookups(&handle), (false, false, false));
+    assert_eq!(
+        handle.get_after_authorization(&stale, &reference),
+        Err(ContentCacheError::Invalidated),
+        "a read begun before the transition must be authorized again"
+    );
+    publish(&handle);
+    assert_eq!(lookups(&handle), (false, false, false));
+    let stats = handle.stats().expect("stats");
+    assert_eq!((stats.entries, stats.retained_bytes), (0, 0));
+
+    // Resuming starts empty: nothing published while suspended reappears.
+    cache.resume_retention().expect("resume again");
+    assert_eq!(lookups(&handle), (false, false, false));
+}

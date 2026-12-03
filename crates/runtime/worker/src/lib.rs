@@ -676,6 +676,14 @@ async fn run_attempt(
             };
             let stop_intent = heartbeat.stop_intent;
             attempt.lease_expires_at = heartbeat.lease_expires_at;
+            tracing::info!(
+                name: "runtime.worker.start.stage",
+                run_id = fence.run_id.to_string().as_str(),
+                worker.start.stage = "lease_confirmed",
+                worker.start.elapsed_us =
+                    u64::try_from(initial_heartbeat_started.elapsed().as_micros())
+                        .unwrap_or(u64::MAX)
+            );
             if let Some(intent) = stop_intent {
                 supervisor.cancel_with(stop_intent_cause(intent));
             }

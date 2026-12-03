@@ -8,6 +8,7 @@ mod compaction_chunks;
 mod compaction_resolution;
 mod composition;
 mod source_baseline;
+pub use source_baseline::ContextBaselineDecision;
 mod summary_projection;
 use summary_projection::build_summary;
 mod delegation_completion;

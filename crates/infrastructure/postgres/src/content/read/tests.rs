@@ -310,31 +310,23 @@ async fn public_release_batches_preserve_storage_scope_and_fresh_revocation() {
 }
 
 #[tokio::test]
-async fn cache_publication_lock_wait_is_bounded_and_does_not_publish_on_timeout() {
+async fn a_deletion_holding_the_revision_row_does_not_stall_or_fail_reads() {
     let f = Fixture::new().await;
     let _watch = f.store.connect_cache_watch().await.expect("cache watch");
     let reference = f.put(b"bounded cache publication".to_vec()).await;
+    // A deletion in progress holds the revision row until it commits.
     let mut blocker = f.pool.begin().await.expect("isolated revision lock owner");
     sqlx::query("SELECT revision FROM artifact.content_cache_revision WHERE singleton FOR UPDATE")
         .fetch_one(&mut *blocker)
         .await
-        .expect("hold cache publication revision lock");
+        .expect("hold the revision row");
 
-    let result = tokio::time::timeout(Duration::from_secs(8), f.store.read(f.tenant, &reference))
+    let result = tokio::time::timeout(Duration::from_secs(2), f.store.read(f.tenant, &reference))
         .await
-        .expect("the governed lock timeout must bound cache publication");
-    assert_eq!(result, Err(ContentStoreError::Unavailable));
-    assert_eq!(f.store.cache_stats().expect("cache stats").entries, 0);
-
-    blocker.rollback().await.expect("release revision lock");
-    assert_eq!(
-        f.store
-            .read(f.tenant, &reference)
-            .await
-            .expect("read after lock release"),
-        b"bounded cache publication"
-    );
+        .expect("a read takes no lock a deletion could hold");
+    assert_eq!(result.expect("read"), b"bounded cache publication");
     assert_eq!(f.store.cache_stats().expect("cache stats").entries, 1);
+    blocker.rollback().await.expect("release revision lock");
 }
 
 #[tokio::test]

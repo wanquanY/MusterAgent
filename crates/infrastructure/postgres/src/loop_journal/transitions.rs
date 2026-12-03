@@ -41,7 +41,9 @@ impl PostgresAgentLoopJournal {
         .await?;
         require_one(changed.rows_affected())?;
         transaction.commit().await?;
-        self.load_checkpoint_value(attempt).await
+        // The marker lives on the invocation; the checkpoint row stayed
+        // locked and unchanged until this commit, so it is the one loaded.
+        Ok(state.checkpoint)
     }
 
     pub(super) async fn schedule_retry(

@@ -200,18 +200,20 @@ impl DirectModelProvider {
     ) -> Result<PreparedDirectRequest, ProviderError> {
         let timing = crate::response_timing::ResponseTiming::new(request);
         preflight_request(request).map_err(request_mapping_error)?;
-        let (mut endpoint, provider_revision) = self
-            .endpoints
-            .resolve_versioned(&request.route)
-            .await
-            .map_err(|_| {
-                provider_error(
-                    ProviderErrorKind::InvalidRequest,
-                    ProviderErrorCode::RouteConfigurationInvalid,
-                    false,
-                    None,
-                )
-            })?;
+        // Neither the endpoint nor the referenced bytes carry execution
+        // permission, so they are read together; credentials still follow.
+        let (endpoint, contents) = futures_util::join!(
+            self.endpoints.resolve_versioned(&request.route),
+            resolve_contents(self.contents.as_ref(), request),
+        );
+        let (mut endpoint, provider_revision) = endpoint.map_err(|_| {
+            provider_error(
+                ProviderErrorKind::InvalidRequest,
+                ProviderErrorCode::RouteConfigurationInvalid,
+                false,
+                None,
+            )
+        })?;
         if endpoint.model_provider_id != request.route.model_provider_id
             || endpoint.model_entry_id != request.route.model_entry_id
             || endpoint.api_format != request.route.api_format
@@ -232,7 +234,7 @@ impl DirectModelProvider {
             endpoint.read_timeout = endpoint.read_timeout.max(Duration::from_secs(1200));
             endpoint.total_timeout = endpoint.total_timeout.max(Duration::from_secs(1200));
         }
-        let contents = resolve_contents(self.contents.as_ref(), request).await?;
+        let contents = contents?;
         let mapped = map_request(request, &contents).map_err(request_mapping_error)?;
         let (body_capacity, wire_credit) =
             if endpoint.origin.forwards_route_identity() && self.first_party_transport.is_some() {
@@ -529,8 +531,22 @@ fn finish_error(error: crate::NormalizeError) -> ProviderError {
             );
             transport_interruption()
         }
-        _ => protocol_error(),
+        // Deterministic: retrying the same request cannot change the outcome.
+        crate::NormalizeError::StreamBudgetExceeded
+        | crate::NormalizeError::NativeCompactionStoreRequired => protocol_error(),
+        _ => retryable_protocol_error(),
     }
+}
+
+/// A malformed or inconsistent Provider response; another attempt, bounded by
+/// the Run's retry budget, usually succeeds.
+fn retryable_protocol_error() -> ProviderError {
+    provider_error(
+        ProviderErrorKind::Protocol,
+        ProviderErrorCode::ProtocolViolation,
+        true,
+        None,
+    )
 }
 
 fn transport_interruption() -> ProviderError {
@@ -543,6 +559,12 @@ fn transport_interruption() -> ProviderError {
 }
 
 fn request_mapping_error(error: MappingError) -> ProviderError {
+    // The class only: never request contents, content ids or route values.
+    tracing::warn!(
+        provider.failure = "request_mapping_rejected",
+        provider.mapping_error = error.diagnostic_code(),
+        "Model Provider request was rejected before dispatch"
+    );
     let safe_code = match error {
         MappingError::UnsupportedReasoningPolicy
         | MappingError::UnsafeAuxiliaryParameter
@@ -647,6 +669,7 @@ fn provider_reasoning_replay_is_consumed(
         request.route.api_format,
         message.role == musteragent_runtime_model::CanonicalRole::Assistant,
         !message.tool_calls.is_empty(),
+        message.reasoning.is_some(),
         request.route.capabilities.iter().any(|capability| {
             matches!(
                 capability.as_str(),
@@ -656,10 +679,16 @@ fn provider_reasoning_replay_is_consumed(
     )
 }
 
+/// Whether the mapper will read this message's stored reasoning, so the
+/// adapter must resolve its content first. OpenAI Chat echoes
+/// `reasoning_content` on every assistant message with reasoning or tool
+/// calls, including a reasoning-only message before an output-limit
+/// continuation; it must be loaded for both.
 const fn consumes_provider_reasoning_replay(
     api_format: ApiFormat,
     assistant: bool,
     has_tool_calls: bool,
+    has_reasoning: bool,
     chat_reasoning_echo: bool,
 ) -> bool {
     if !assistant {
@@ -672,7 +701,9 @@ const fn consumes_provider_reasoning_replay(
         | ApiFormat::BedrockInvokeModel
         | ApiFormat::GoogleGenerateContent
         | ApiFormat::GoogleInteractions => true,
-        ApiFormat::OpenAiChatCompletions => has_tool_calls && chat_reasoning_echo,
+        ApiFormat::OpenAiChatCompletions => {
+            chat_reasoning_echo && (has_tool_calls || has_reasoning)
+        }
         ApiFormat::TypeSafeSystemOne | ApiFormat::OpenRouterDecisions => false,
     }
 }
@@ -926,7 +957,6 @@ fn canonical_error_kind(
         Error::ToolArgumentsNotObject => Kind::ToolArgumentsNotObject,
         Error::IncompleteToolCall => Kind::IncompleteToolCall,
         Error::InvalidUsage => Kind::InvalidUsage,
-        Error::UsageRegressed => Kind::UsageRegressed,
         Error::InvalidProviderReplay => Kind::InvalidProviderReplay,
         Error::RuntimeDerivedEventFromProvider => Kind::RuntimeDerivedEventFromProvider,
     }
@@ -942,7 +972,105 @@ mod tests {
 
     use crate::{CredentialMaterial, ProviderEndpoint};
 
-    use super::{build_request, consumes_provider_reasoning_replay};
+    use super::{build_request, consumes_provider_reasoning_replay, request_mapping_error};
+    use crate::{ContentResolverError, MappingError};
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("captured log")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn local_request_rejection_reports_its_mapping_error_class() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let error = tracing::subscriber::with_default(subscriber, || {
+            request_mapping_error(MappingError::Content(ContentResolverError::NotResolved))
+        });
+        assert_eq!(
+            error.safe_code,
+            musteragent_runtime_model::ProviderErrorCode::InvalidRequest
+        );
+        assert!(!error.retryable);
+        let log =
+            String::from_utf8(captured.0.lock().expect("captured log").clone()).expect("UTF-8 log");
+        assert!(
+            log.contains("provider.mapping_error=\"content_not_resolved\""),
+            "{log}"
+        );
+        assert!(log.contains("request_mapping_rejected"), "{log}");
+    }
+
+    #[test]
+    fn mapping_error_classes_are_stable_unique_snake_case() {
+        let content = [
+            ContentResolverError::NotFound,
+            ContentResolverError::Unauthorized,
+            ContentResolverError::TooLarge,
+            ContentResolverError::Unavailable,
+            ContentResolverError::MediaTypeMismatch,
+            ContentResolverError::LengthMismatch,
+            ContentResolverError::DuplicateContent,
+            ContentResolverError::NotResolved,
+        ];
+        let mut errors = vec![
+            MappingError::InvalidCanonicalRequest,
+            MappingError::InvalidRouteConfiguration,
+            MappingError::JsonEncoding,
+            MappingError::InlineContentRequired,
+            MappingError::InvalidUtf8,
+            MappingError::InvalidProviderReplay,
+            MappingError::InvalidReasoningReplay,
+            MappingError::UnsupportedReasoningPolicy,
+            MappingError::UnsupportedJsonSchemaOutput,
+            MappingError::UnauthorizedInputModality,
+            MappingError::UnsupportedInputModality,
+            MappingError::ExactProviderReplayRequired,
+            MappingError::UnsupportedMedia,
+            MappingError::UnsafeAuxiliaryRequest,
+            MappingError::UnsafeAuxiliaryParameter,
+        ];
+        errors.extend(content.into_iter().map(MappingError::Content));
+        let codes = errors
+            .iter()
+            .map(MappingError::diagnostic_code)
+            .collect::<Vec<_>>();
+        let unique = codes.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), codes.len(), "{codes:?}");
+        for code in &codes {
+            assert!(
+                !code.is_empty()
+                    && code.bytes().all(|byte| byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'_'),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            MappingError::Content(ContentResolverError::NotResolved).diagnostic_code(),
+            "content_not_resolved"
+        );
+        assert_eq!(
+            MappingError::UnsupportedMedia.diagnostic_code(),
+            "unsupported_media"
+        );
+    }
 
     #[test]
     fn content_resolution_covers_every_protocol_that_consumes_private_reasoning() {
@@ -955,25 +1083,29 @@ mod tests {
             ApiFormat::GoogleInteractions,
         ] {
             assert!(consumes_provider_reasoning_replay(
-                format, true, false, false
+                format, true, false, true, false
             ));
         }
+        let chat = ApiFormat::OpenAiChatCompletions;
         assert!(consumes_provider_reasoning_replay(
-            ApiFormat::OpenAiChatCompletions,
-            true,
-            true,
-            true
+            chat, true, true, true, true
+        ));
+        // A reasoning-only assistant message (output-limit continuation) is
+        // echoed too, so its stored reasoning must be resolved.
+        assert!(consumes_provider_reasoning_replay(
+            chat, true, false, true, true
         ));
         assert!(!consumes_provider_reasoning_replay(
-            ApiFormat::OpenAiChatCompletions,
-            true,
-            false,
-            true
+            chat, true, false, false, true
+        ));
+        assert!(!consumes_provider_reasoning_replay(
+            chat, true, true, true, false
         ));
         assert!(!consumes_provider_reasoning_replay(
             ApiFormat::OpenAiResponses,
             false,
             false,
+            true,
             false
         ));
     }

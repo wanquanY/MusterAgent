@@ -90,3 +90,4 @@ pub mod work_item_admission_codec;
 pub use private_execution_policy::*;
 
 pub mod context_plan_lifecycle_codec;
+pub use bounded_protobuf::prewarm_descriptor_schema;

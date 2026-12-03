@@ -2,7 +2,6 @@ use musteragent_projection::ProjectionSignal;
 use musteragent_runtime_contract::ApplicationFuture;
 use musteragent_scheduler::ScheduleSignal;
 use sqlx::PgPool;
-use sqlx::postgres::PgListener;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -47,7 +46,7 @@ impl PostgresWakeSignal {
         channel: PostgresWakeChannel,
         cancellation: CancellationToken,
     ) -> Result<(), PostgresWakeSignalError> {
-        let mut listener = PgListener::connect_with(pool).await?;
+        let mut listener = crate::connect_listener(pool).await?;
         listener.listen(channel.as_str()).await?;
         // Work may commit between the consumer's initial scan and LISTEN.
         // Re-scan after subscribing, including every reconnect gap below.

@@ -75,6 +75,7 @@ pub async fn run_worker(
             false,
         )?,
     )?;
+    tokio::task::spawn_blocking(musteragent_wire::prewarm_descriptor_schema);
     let database =
         PostgresPoolConfig::standard("musteragent-cloud-worker", &settings.worker_id, 16)?
             .connect_runtime(&settings.database_url, telemetry.db_commit_telemetry())
