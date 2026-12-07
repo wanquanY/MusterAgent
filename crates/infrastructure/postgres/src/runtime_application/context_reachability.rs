@@ -44,7 +44,7 @@ root_limit AS (
     END AS maximum_sequence
 )
 SELECT run.run_id, admitted.conversation_seq::text AS admitted_sequence,
-       snapshot.encoded_snapshot, snapshot.content_hash
+       snapshot.runtime_snapshot_id, snapshot.content_hash, snapshot.body_sha256
 FROM runtime.runs AS run
 JOIN event_store.ledger_records AS admitted
   ON admitted.tenant_id = run.tenant_id
@@ -120,7 +120,7 @@ LIMIT 1
 
 const SOURCE_RUN_ROW_SQL: &str = r#"
 SELECT admitted.conversation_seq::text AS admitted_sequence,
-       snapshot.encoded_snapshot, snapshot.content_hash
+       snapshot.runtime_snapshot_id, snapshot.content_hash, snapshot.body_sha256
 FROM runtime.runs AS run
 JOIN event_store.ledger_records AS admitted
   ON admitted.tenant_id = run.tenant_id

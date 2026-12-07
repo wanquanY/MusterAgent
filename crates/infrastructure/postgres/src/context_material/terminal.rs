@@ -1,9 +1,10 @@
 use musteragent_content_ref::{ContentRef, Sha256};
-use musteragent_identity::{ContextBranchId, ConversationSeq, LedgerRecordId};
+use musteragent_identity::{ContextBranchId, ConversationSeq, LedgerRecordId, RunId};
 
 pub(super) struct ToolTerminalSource {
     pub(super) sequence: ConversationSeq,
     pub(super) record_id: LedgerRecordId,
+    pub(super) run_id: Option<RunId>,
     pub(super) outcome: ToolTerminalSourceKind,
     pub(super) branch_id: Option<ContextBranchId>,
 }
@@ -11,6 +12,7 @@ pub(super) struct ToolTerminalSource {
 pub(super) enum ToolTerminalSourceKind {
     Succeeded {
         result_ref: ContentRef,
+        authorized_content: Vec<ContentRef>,
     },
     Failed {
         diagnostic_result_ref: Option<ContentRef>,
@@ -36,7 +38,7 @@ pub(super) fn terminal_result_matches(
         capability_result_hash,
     ) {
         (
-            ToolTerminalSourceKind::Succeeded { result_ref },
+            ToolTerminalSourceKind::Succeeded { result_ref, .. },
             4,
             Some(capability_ref),
             Some(capability_hash),

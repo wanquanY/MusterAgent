@@ -3,8 +3,11 @@
 #![forbid(unsafe_code)]
 mod private_tool_policy;
 pub use private_tool_policy::PrivateToolPolicy;
-mod sealed_cache;
-pub use sealed_cache::{SEALED_SNAPSHOT_CACHE_CAPACITY, SealedSnapshotCache};
+mod sealed;
+pub use sealed::{
+    DECODED_SNAPSHOT_SIZE_FACTOR, EncodedSnapshotParts, SealedRunSnapshot, SealedSnapshotRef,
+    SnapshotBodyKey, SnapshotCaches,
+};
 
 use std::collections::BTreeSet;
 use std::num::{NonZeroU16, NonZeroU64};

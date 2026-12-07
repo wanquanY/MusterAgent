@@ -504,5 +504,7 @@ fn material(context: &ExtensionContext, d: &CanonicalToolDefinition) -> ToolExec
         authorized_content: vec![],
         prior_tool_results: vec![],
         execution_grant_proof: None,
+        request_base_bytes: None,
+        effective_max_body_bytes: None,
     }
 }

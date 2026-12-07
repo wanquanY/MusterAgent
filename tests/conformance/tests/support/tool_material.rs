@@ -139,6 +139,8 @@ pub fn fixture_tool_material(
         authorized_content: Vec::new(),
         prior_tool_results: Vec::new(),
         execution_grant_proof: None,
+        request_base_bytes: None,
+        effective_max_body_bytes: None,
     }
 }
 

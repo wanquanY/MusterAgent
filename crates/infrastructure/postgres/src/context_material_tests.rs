@@ -534,3 +534,99 @@ fn authorized_fallback_is_a_stimulus_without_requiring_another_attempt() {
         .unwrap();
     assert_eq!(facts.model_recovery, Some(invocation_id));
 }
+
+#[tokio::test]
+async fn invocation_request_length_falls_back_to_the_stored_request_of_an_older_writer() {
+    let postgres = IsolatedPostgres::start_with_pgvector()
+        .await
+        .expect("start PostgreSQL");
+    let pool = postgres.pool().await.expect("connect PostgreSQL");
+    migrate(&pool).await.expect("migrate");
+    let tenant_id = TenantId::generate();
+    let conversation_id = ConversationId::generate();
+    let run_id = RunId::generate();
+    let stored = content("request begun by a writer from before the record");
+    sqlx::query(
+        "INSERT INTO artifact.content_refs(content_id,tenant_id,media_type,byte_length,content_hash,storage_ref,created_at_ms)
+         VALUES($1,$2,$3,$4::bigint,$5,$6,1)",
+    )
+    .bind(stored.content_id.into_uuid())
+    .bind(tenant_id.into_uuid())
+    .bind(stored.media_type.as_str())
+    .bind(stored.byte_length.to_string())
+    .bind(stored.sha256.into_bytes().to_vec())
+    .bind(format!("test://{}", stored.content_id))
+    .execute(&pool)
+    .await
+    .expect("register stored request");
+    let insert = |invocation_id: InvocationId,
+                  request_content_id: Option<uuid::Uuid>,
+                  request_hash: Vec<u8>,
+                  request_byte_length: Option<i64>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO runtime.model_invocations (
+                     invocation_id, tenant_id, conversation_id, run_id, attempt_id,
+                     purpose, route_role, status, model_route_ref,
+                     credential_grant_ref, requested_model_key, pricing_version_ref,
+                     idempotency_key, request_content_id, request_hash,
+                     started_at_ms, finished_at_ms, terminal_error, request_byte_length
+                 ) VALUES (
+                     $1, $2, $3, $4, $5, 1, 0, 3, 'cloud.chat-primary@1',
+                     'grant_request_length_fixture', 'request-length-model',
+                     'catalog:test.price@1', $6, $7, $8, 1, 1, $9, $10
+                 )",
+            )
+            .bind(invocation_id.into_uuid())
+            .bind(tenant_id.into_uuid())
+            .bind(conversation_id.into_uuid())
+            .bind(run_id.into_uuid())
+            .bind(AttemptId::generate().into_uuid())
+            .bind(format!("request-length:{invocation_id}"))
+            .bind(request_content_id)
+            .bind(request_hash)
+            .bind(b"context_exceeded".as_slice())
+            .bind(request_byte_length)
+            .execute(&pool)
+            .await
+            .expect("seed model invocation");
+        }
+    };
+    // A rolling deploy: the old writer named its stored request and recorded
+    // no length; the current writer records the length and stores nothing.
+    let older = InvocationId::generate();
+    insert(
+        older,
+        Some(stored.content_id.into_uuid()),
+        stored.sha256.into_bytes().to_vec(),
+        None,
+    )
+    .await;
+    let current = InvocationId::generate();
+    insert(current, None, vec![7_u8; Sha256::LENGTH], Some(4321)).await;
+    let unrecorded = InvocationId::generate();
+    insert(unrecorded, None, vec![8_u8; Sha256::LENGTH], None).await;
+    let length = |invocation_id| {
+        super::baseline::invocation_request_length(
+            &pool,
+            tenant_id,
+            conversation_id,
+            run_id,
+            invocation_id,
+        )
+    };
+    assert_eq!(
+        length(older).await.expect("older writer"),
+        stored.byte_length
+    );
+    assert_eq!(length(current).await.expect("current writer"), 4321);
+    assert!(matches!(
+        length(unrecorded).await,
+        Err(super::PostgresContextMaterialError::CorruptState)
+    ));
+    assert!(matches!(
+        length(InvocationId::generate()).await,
+        Err(super::PostgresContextMaterialError::CorruptState)
+    ));
+}

@@ -8,6 +8,8 @@ mod approval_batch;
 mod dependency_batch;
 #[path = "durable_loop/durable_stop.rs"]
 mod durable_stop;
+#[path = "durable_loop/gate_refusal.rs"]
+mod gate_refusal;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::pending;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -43,15 +45,15 @@ use tokio::sync::{Barrier, Notify};
 
 use musteragent_loop::{
     AgentLoopExit, AgentLoopFailureStage, AgentLoopJournal, ContextPlanError, ContextPlanInput,
-    ContextPlanner, DefaultLoopPolicy, DurableAgentLoop, DurableAttemptOutcome,
+    ContextPlanMode, ContextPlanner, DefaultLoopPolicy, DurableAgentLoop, DurableAttemptOutcome,
     DurableLoopCheckpoint, DurableRunOutcome, DurableToolCompletion, ExecutionPolicySource,
     FallbackDecision, GateVerdict, InvocationSupervisor, LoopControlQueue, LoopPhase, LoopPolicy,
-    LoopPortError, ModelActionRejection, ModelActionRejectionCommit, ModelCompletionCommit,
-    ModelCompletionKind, ModelEventBatch, ModelFailure, ModelFailureCommit, ModelFailureResolution,
-    ModelInvocationObservation, ModelIteration, NextTurnDecision, PinnedRunExecutionPolicy,
-    PlannedToolCall, RecoveredLoopState, RunCompletionDisposition, StepContext,
-    ToolExecutionOutcome, ToolExecutionPolicyDecision, ToolExecutor, ToolGate, ToolResultCommit,
-    TurnSummary,
+    LoopPortError, ModelActionRejection, ModelActionRejectionCommit, ModelBegin,
+    ModelCompletionCommit, ModelCompletionKind, ModelEventBatch, ModelFailure, ModelFailureCommit,
+    ModelFailureResolution, ModelInvocationObservation, ModelIteration, NextTurnDecision,
+    PinnedRunExecutionPolicy, PlannedToolCall, RecoveredLoopState, RunCompletionDisposition,
+    StepContext, ToolExecutionOutcome, ToolExecutionPolicyDecision, ToolExecutor, ToolGate,
+    ToolResultCommit, TurnSummary,
 };
 use musteragent_runtime_snapshot::{RunExecutionPolicySnapshot, ToolExecutionMode};
 use musteragent_telemetry::AttemptTelemetryContext;
@@ -667,6 +669,7 @@ impl ExecutionPolicySource for PendingToolExecutionPolicy {
             snapshot: activity_fixture::snapshot(self.execution),
             admitted_at: self.admitted_at,
             model_route_count: NonZeroU32::MIN,
+            sealed_snapshot: None,
         };
         Box::pin(async move { Ok(policy) })
     }
@@ -674,6 +677,7 @@ impl ExecutionPolicySource for PendingToolExecutionPolicy {
     fn tool_execution_policy(
         &self,
         _attempt: &AttemptContext,
+        _execution: &PinnedRunExecutionPolicy,
         _wire_name: &WireName,
         _default_mode: ToolExecutionMode,
     ) -> ApplicationFuture<'_, Result<ToolExecutionPolicyDecision, LoopPortError>> {
@@ -702,6 +706,7 @@ impl ExecutionPolicySource for FixtureExecutionPolicy {
             snapshot: activity_fixture::snapshot(self.execution),
             admitted_at: self.admitted_at,
             model_route_count: self.model_route_count,
+            sealed_snapshot: None,
         };
         Box::pin(async move { Ok(policy) })
     }
@@ -1544,6 +1549,7 @@ impl AgentLoopJournal for FixtureJournal {
                 observation,
                 provider_failure,
                 retry_after_ms,
+                rejected_encoded_body_bytes: _,
                 resolution,
             } = commit;
             lock(&self.model_retry_after_hints).push(retry_after_ms);

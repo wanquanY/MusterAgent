@@ -415,6 +415,7 @@ fn request(
                 .model_stream,
         max_output_tokens: non_zero(512),
         temperature: Some(0.0),
+        effective_max_body_bytes: None,
     }
 }
 

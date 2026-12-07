@@ -47,6 +47,7 @@ impl PostgresAgentLoopJournal {
                     checkpoint.next_reasoning_byte_offset::text
                         AS next_reasoning_byte_offset,
                     checkpoint.checkpoint_version::text AS checkpoint_version,
+                    checkpoint.orphan_closures,
                     invocation.assistant_message_id,
                     invocation.assistant_output_id,
                     invocation.reasoning_output_id,

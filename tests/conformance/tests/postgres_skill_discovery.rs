@@ -382,9 +382,7 @@ async fn postgres_disclosure_is_fenced_atomic_ledger_derived_and_exactly_carried
         musteragent_wire::wire::SkillActivationPolicy::Base as i32;
     let forged_bytes = forged_wire.encode_to_vec();
     sqlx::query(
-        "UPDATE capability.runtime_snapshots
-         SET encoded_snapshot = $2, content_hash = $3
-         WHERE runtime_snapshot_id = $1",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $3, $2, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id = $1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET content_hash = $3, body_sha256 = $3, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id = $1",
     )
     .bind(fixture.runtime_snapshot_id.into_uuid())
     .bind(&forged_bytes)
@@ -398,9 +396,7 @@ async fn postgres_disclosure_is_fenced_atomic_ledger_derived_and_exactly_carried
         .expect_err("recovery must reject a forged Base activation");
     assert_eq!(forged_recovery.code, ErrorCode::InternalInvariantViolated);
     sqlx::query(
-        "UPDATE capability.runtime_snapshots
-         SET encoded_snapshot = $2, content_hash = $3
-         WHERE runtime_snapshot_id = $1",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $3, $2, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id = $1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET content_hash = $3, body_sha256 = $3, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id = $1",
     )
     .bind(fixture.runtime_snapshot_id.into_uuid())
     .bind(&original.encoded_content)
@@ -519,9 +515,7 @@ async fn install_current_snapshot(
     )
     .expect("seal current Snapshot");
     sqlx::query(
-        "UPDATE capability.runtime_snapshots
-         SET schema_version = $2, encoded_snapshot = $3, content_hash = $4
-         WHERE runtime_snapshot_id = $1",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $4, $3, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id = $1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version = $2, content_hash = $4, body_sha256 = $4, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id = $1",
     )
     .bind(runtime_snapshot_id.into_uuid())
     .bind(SNAPSHOT_SCHEMA_VERSION)

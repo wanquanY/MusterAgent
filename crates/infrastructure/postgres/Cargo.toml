@@ -56,6 +56,7 @@ musteragent-runtime-contract = { version = "0.1.0", path = "../../foundation/run
 musteragent-runtime-interaction = { version = "0.1.0", path = "../../runtime/interaction" }
 musteragent-runtime-memory = { version = "0.1.0", path = "../../runtime/memory" }
 musteragent-runtime-model = { version = "0.1.0", path = "../../runtime/model" }
+musteragent-raster-image.workspace = true
 musteragent-runtime-resource.workspace = true
 musteragent-runtime-file-query.workspace = true
 musteragent-runtime-snapshot = { version = "0.1.0", path = "../../runtime/snapshot" }

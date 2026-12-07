@@ -460,3 +460,294 @@ pub(super) async fn postgres_liveness_observes_work_during_commit_contention_and
         Phase::Closed(Closure::StopUnconfirmed(StopReason::IdleExpired))
     );
 }
+
+#[tokio::test]
+async fn postgres_takeover_closes_orphaned_model_tool_handoff_and_legacy_records_at_once() {
+    use musteragent_execution_liveness::{
+        Closure, ControlStop, ExecutionLiveness, LivenessHomeClock as _, Phase, StopReason,
+    };
+    use musteragent_execution_liveness_io::{
+        HomeExecutionActivityFactory, SystemLivenessHomeClock,
+    };
+    use musteragent_runtime_contract::execution_liveness::{
+        ExecutionBinding, ExecutionLivenessPolicy, ExecutionLivenessWindows,
+        ExecutionOperationKind, execution_operation_identity,
+    };
+    use std::num::NonZeroU64;
+    use std::time::Instant;
+
+    let (_postgres, pool) = runtime_pool().await;
+    let seeded = seed_queued_run(&pool).await;
+    let claim = claim_batch(&pool, seeded).await;
+    let owner = AttemptContext {
+        attempt_id: claim.attempt_id,
+        run_id: claim.run_id,
+        attempt_number: claim.attempt_number,
+        worker_id: claim.worker_id.clone(),
+        lease_id: claim.lease_id,
+        fencing_token: claim.fencing_token,
+        lease_expires_at: claim.lease_expires_at,
+    };
+    PostgresLedgerStore::new(pool.clone())
+        .claim_attempt(claim)
+        .await
+        .expect("claim initial Attempt");
+
+    // Production 300s idle profile (observation_request=10s, cleanup=5s).
+    let windows = ExecutionLivenessWindows::for_idle_window(Duration::from_secs(300));
+    let policy = Arc::new(
+        ExecutionLivenessPolicy::new(
+            musteragent_identity::VersionedKey::new("production.model@1").expect("key"),
+            windows,
+            [ActivitySource::CanonicalModelEvent, ActivitySource::Stdout],
+        )
+        .expect("valid production policy"),
+    );
+    let owner_clock = Arc::new(SystemLivenessHomeClock::default());
+    let owner_journal = PostgresFencedExecutionLivenessJournal::new(
+        pool.clone(),
+        Arc::new(ProtobufSnapshotCodec),
+        Arc::new(ProtobufLedgerPayloadCodec),
+        Arc::new(ProtobufLedgerPayloadCodec),
+        owner_clock.clone(),
+    );
+
+    let snapshot_hash = Sha256::digest(b"snapshot");
+    let seed_scope = |scope: LivenessScope, kind: ExecutionOperationKind, tag: &[u8]| {
+        let pool = pool.clone();
+        let policy = policy.clone();
+        let owner_clock = owner_clock.clone();
+        let owner_attempt_id = owner.attempt_id;
+        let owner_fence = owner.fencing_token;
+        let tag = tag.to_vec();
+        async move {
+            let binding = ExecutionBinding {
+                tenant_id: seeded.tenant_id,
+                run_id: seeded.run_id,
+                scope,
+                operation_identity: execution_operation_identity(
+                    seeded.tenant_id,
+                    seeded.run_id,
+                    scope,
+                    kind,
+                    snapshot_hash,
+                    Sha256::digest(&tag),
+                ),
+                owner_attempt_id,
+                owner_fence,
+                producer_generation: NonZeroU64::new(1).expect("generation"),
+            };
+            let now = owner_clock.sample().expect("clock sample");
+            let initial: ExecutionRecord = ExecutionLiveness::new(binding, policy, None, now)
+                .expect("admit initial liveness")
+                .checkpoint(now)
+                .expect("initial checkpoint")
+                .into();
+            let (scope_kind, scope_invocation_id) = match scope {
+                LivenessScope::Invocation(id) => (1_i16, id),
+                LivenessScope::RunHandoff {
+                    previous_invocation,
+                } => (2_i16, previous_invocation),
+            };
+            let bytes = encode_execution_liveness_record(&initial);
+            let due_at_ms = now.utc.unix_millis() + 300_000;
+            sqlx::query(
+                "INSERT INTO runtime.execution_liveness(
+                     tenant_id,run_id,scope_kind,scope_invocation_id,operation_identity,
+                     owner_attempt_id,owner_fence,producer_generation,revision,record_kind,
+                     policy_digest,encoded_record,record_hash,due_at_ms,closed
+                 ) VALUES($1,$2,$3,$4,$5,$6,1,1,1,1,$7,$8,$9,$10,FALSE)",
+            )
+            .bind(seeded.tenant_id.into_uuid())
+            .bind(seeded.run_id.into_uuid())
+            .bind(scope_kind)
+            .bind(scope_invocation_id.into_uuid())
+            .bind(binding.operation_identity.into_bytes().to_vec())
+            .bind(owner_attempt_id.into_uuid())
+            .bind(initial.policy().reference().digest.into_bytes().to_vec())
+            .bind(&bytes)
+            .bind(Sha256::digest(&bytes).into_bytes().to_vec())
+            .bind(due_at_ms)
+            .execute(&pool)
+            .await
+            .expect("seed initial liveness record");
+            initial
+        }
+    };
+
+    let model_scope = LivenessScope::Invocation(InvocationId::generate());
+    let tool_scope = LivenessScope::Invocation(InvocationId::generate());
+    let handoff_scope = LivenessScope::RunHandoff {
+        previous_invocation: InvocationId::generate(),
+    };
+    let legacy_recovering_scope = LivenessScope::Invocation(InvocationId::generate());
+    let legacy_stopping_scope = LivenessScope::Invocation(InvocationId::generate());
+
+    // 1. Orphaned Running model scope
+    let model_rec = seed_scope(model_scope, ExecutionOperationKind::Model, b"model").await;
+    let now_mono = owner_clock.sample().expect("clock sample").monotonic;
+    owner_journal
+        .mutate(
+            &owner,
+            model_scope,
+            model_rec.revision(),
+            RecordMutation::Event(Event::Started {
+                observed_at: now_mono,
+            }),
+        )
+        .await
+        .expect("start model scope");
+
+    // 2. Orphaned Starting tool scope
+    seed_scope(tool_scope, ExecutionOperationKind::Tool, b"tool").await;
+
+    // 3. Orphaned Running handoff scope
+    let handoff_rec = seed_scope(handoff_scope, ExecutionOperationKind::Model, b"handoff").await;
+    owner_journal
+        .mutate(
+            &owner,
+            handoff_scope,
+            handoff_rec.revision(),
+            RecordMutation::Event(Event::Started {
+                observed_at: owner_clock.sample().expect("clock sample").monotonic,
+            }),
+        )
+        .await
+        .expect("start handoff scope");
+
+    // 4. Older worker persisted Recovering ticket
+    let recovering_rec = seed_scope(
+        legacy_recovering_scope,
+        ExecutionOperationKind::Model,
+        b"legacy-recovering",
+    )
+    .await;
+    let recovering_started = owner_journal
+        .mutate(
+            &owner,
+            legacy_recovering_scope,
+            recovering_rec.revision(),
+            RecordMutation::Event(Event::Started {
+                observed_at: owner_clock.sample().expect("clock sample").monotonic,
+            }),
+        )
+        .await
+        .expect("start legacy recovering scope")
+        .next;
+    owner_journal
+        .mutate(
+            &owner,
+            legacy_recovering_scope,
+            recovering_started.revision(),
+            RecordMutation::BeginRecovery {
+                rebound: recovering_started.binding(),
+                nonce: Sha256::digest(b"legacy-worker-ticket"),
+            },
+        )
+        .await
+        .expect("persist legacy Recovering record");
+
+    // 5. Older worker persisted Stopping checkpoint
+    let stopping_rec = seed_scope(
+        legacy_stopping_scope,
+        ExecutionOperationKind::Tool,
+        b"legacy-stopping",
+    )
+    .await;
+    owner_journal
+        .mutate(
+            &owner,
+            legacy_stopping_scope,
+            stopping_rec.revision(),
+            RecordMutation::Event(Event::Stop(ControlStop::ExecutionFailed)),
+        )
+        .await
+        .expect("persist legacy Stopping record");
+
+    // Simulate worker loss and successor takeover on a fresh process clock.
+    sqlx::query("UPDATE runtime.leases SET expires_at_ms = 0 WHERE run_id = $1")
+        .bind(seeded.run_id.into_uuid())
+        .execute(&pool)
+        .await
+        .expect("expire lease");
+    sqlx::query("UPDATE runtime.attempts SET lease_expires_at_ms = 0 WHERE attempt_id = $1")
+        .bind(owner.attempt_id.into_uuid())
+        .execute(&pool)
+        .await
+        .expect("expire attempt");
+    let scheduler =
+        PostgresDispatchStore::new(pool.clone(), Arc::new(ProtobufSchedulerEventEncoder));
+    let ClaimOutcome::Claimed(receipt) = scheduler
+        .claim_one(
+            &WorkerId::new("takeover-worker").expect("worker"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim takeover Attempt")
+    else {
+        panic!("expected takeover claim");
+    };
+    let successor = AttemptContext {
+        attempt_id: receipt.fence.attempt_id,
+        run_id: receipt.fence.run_id,
+        attempt_number: receipt.fence.attempt_number,
+        worker_id: receipt.fence.worker_id,
+        lease_id: receipt.fence.lease_id,
+        fencing_token: receipt.fence.fencing_token,
+        lease_expires_at: receipt.lease_expires_at,
+    };
+
+    let successor_clock = Arc::new(SystemLivenessHomeClock::default());
+    let successor_journal = Arc::new(PostgresFencedExecutionLivenessJournal::new(
+        pool.clone(),
+        Arc::new(ProtobufSnapshotCodec),
+        Arc::new(ProtobufLedgerPayloadCodec),
+        Arc::new(ProtobufLedgerPayloadCodec),
+        successor_clock.clone(),
+    ));
+    let supervision = musteragent_loop::ExecutionSupervision::new(
+        successor_journal.clone(),
+        successor_clock,
+        Arc::new(HomeExecutionActivityFactory),
+    );
+
+    for (label, scope, expected_reason) in [
+        ("model", model_scope, StopReason::RecoveryUnverified),
+        ("tool", tool_scope, StopReason::RecoveryUnverified),
+        ("handoff", handoff_scope, StopReason::RecoveryUnverified),
+        (
+            "legacy_recovering",
+            legacy_recovering_scope,
+            StopReason::RecoveryUnverified,
+        ),
+        (
+            "legacy_stopping",
+            legacy_stopping_scope,
+            StopReason::ExecutionFailed,
+        ),
+    ] {
+        let started = Instant::now();
+        supervision
+            .close_unobserved(&successor, scope, &policy)
+            .await
+            .unwrap_or_else(|err| panic!("close {label} scope: {err:?}"));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{label} takeover closure waited {elapsed:?} (must close immediately without recovery/cleanup windows)"
+        );
+        let reloaded = successor_journal
+            .load(&successor, scope)
+            .await
+            .expect("reload closed record")
+            .unwrap_or_else(|| panic!("{label} closed record must remain readable"));
+        let ExecutionRecord::Checkpoint(checkpoint) = reloaded else {
+            panic!("{label} must close into a Checkpoint");
+        };
+        assert_eq!(
+            checkpoint.state().phase(),
+            Phase::Closed(Closure::StopUnconfirmed(expected_reason)),
+            "{label} closed with wrong phase"
+        );
+    }
+}

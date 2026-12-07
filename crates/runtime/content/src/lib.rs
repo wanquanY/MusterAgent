@@ -18,6 +18,16 @@ mod read_set;
 pub use read_set::RecordingContentStore;
 mod range;
 pub use range::{ContentRangeSource, VerifiedContentReader};
+mod rendition;
+pub use rendition::{
+    LoadSourceBytes, MODEL_IMAGE_RENDITION_BACKFILL_QUEUE_CAPACITY, MODEL_IMAGE_V1_PROFILE,
+    ModelImageDegradationReason, ModelImageEncodePriority, ModelImageEncoded, ModelImageEncoder,
+    ModelImageRendition, ModelImageRenditionBackfillSender, ModelImageRenditionBackfillWorker,
+    ModelImageRenditionEntry, ModelImageRenditionError, ModelImageRenditionIntegrityReason,
+    ModelImageRenditionProfile, ModelImageRenditions, RenditionFlightCoordinator,
+    ResolvedModelImage, is_image_media_type, model_image_rendition_backfill_queue,
+    resolve_model_image_entry, resolve_model_image_rendition,
+};
 mod stream;
 mod text;
 pub use text::{ContentTextError, read_verified_text_page};
@@ -30,7 +40,7 @@ pub use admission::{
     semantic_identity,
 };
 pub use verified_cache::{
-    ContentCacheError, ContentCacheGeneration, ContentCacheRead, ContentCacheStats,
+    ContentCacheError, ContentCacheGeneration, ContentCacheRead, ContentCacheStats, ContentVersion,
     RetainedContentMaterial, VerifiedContentCache,
 };
 
@@ -63,11 +73,34 @@ pub const MAX_CONTENT_BYTES: u64 =
 pub const MAX_BUFFERED_CONTENT_BYTES: u64 = 264 * 1024 * 1024 + 12;
 pub const MAX_STORAGE_LOCATOR_BYTES: usize = 2_048;
 
+/// Largest Tool result a model request carries inline: the Tool executor puts
+/// a result of at most this many bytes into the next request as text and only
+/// a reference to a larger one. Every Tool result the next request includes
+/// stays in PostgreSQL, so a store's inline tier must accept bodies up to this
+/// size.
+pub const MAX_MODEL_VISIBLE_TOOL_RESULT_BYTES: usize = 1_000_000;
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PutContent {
     pub tenant_id: TenantId,
     pub media_type: MediaType,
     pub bytes: Vec<u8>,
+}
+
+/// Caller-declared storage tier preference for immutable content writes.
+///
+/// Public `ContentRef` identities never expose physical placement; this
+/// preference lets producers keep high-churn or image-heavy derivatives
+/// out of PostgreSQL's inline blob table without altering payload bytes.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash)]
+pub enum ContentStoragePreference {
+    /// Let the store apply its default size-based tiering.
+    #[default]
+    Default,
+    /// Persist payload bytes in the object-storage tier even when smaller than
+    /// the inline threshold (never inserting into PostgreSQL's
+    /// `artifact.inline_content_blobs`).
+    ObjectStoreOnly,
 }
 
 impl PutContent {
@@ -263,13 +296,11 @@ pub trait ContentStore: Send + Sync {
     }
 
     /// Optional process-local material reuse, sharing this Store's total byte
-    /// budget and invalidation lifetime. Capture its generation BEFORE current
+    /// budget and erasure lifetime. Capture its generation BEFORE current
     /// source metadata is loaded; this handle grants no content authority.
     ///
     /// A Store that has a cache returns the same handle on every call, from
-    /// construction on, so a consumer may keep it. Whether the Store may
-    /// retain right now is the cache's own state
-    /// ([`VerifiedContentCache::suspended`]), never the presence of a handle.
+    /// construction on, so a consumer may keep it.
     fn material_cache(&self) -> Option<std::sync::Arc<VerifiedContentCache>> {
         None
     }

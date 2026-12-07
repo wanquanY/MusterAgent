@@ -79,7 +79,7 @@ async fn warmed_cloud_planner_144_complete_messages() {
         &ProtobufSnapshotCodec,
     )
     .expect("warmed cloud planner 144 complete messages fixture");
-    sqlx::query("UPDATE capability.runtime_snapshots SET encoded_snapshot=$2,content_hash=$3 WHERE runtime_snapshot_id=$1")
+    sqlx::query("WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $3, $2, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET content_hash = $3, body_sha256 = $3, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id=$1")
         .bind(fixture.runtime_snapshot_id.into_uuid()).bind(snapshot.encoded_content).bind(snapshot.content_hash.into_bytes().to_vec())
         .execute(&pool).await.expect("warmed cloud planner 144 complete messages fixture");
     let codec = Arc::new(ProtobufLedgerPayloadCodec);
@@ -95,6 +95,7 @@ async fn warmed_cloud_planner_144_complete_messages() {
         Arc::new(PostgresContextPlanStore::new(pool, codec)),
         Arc::new(CanonicalJsonContextCodec),
         Arc::new(bench::NeverCompact),
+        Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
     );
     bench::measure(
         "Cloud/PostgreSQL",

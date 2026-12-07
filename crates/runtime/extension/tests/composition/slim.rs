@@ -26,6 +26,7 @@ fn step(f: &Fixture) -> StepContext {
             snapshot: execution_snapshot(),
             admitted_at: UtcTimestamp::from_unix_millis(1000),
             model_route_count: NonZeroU32::MIN,
+            sealed_snapshot: None,
         },
         now: UtcTimestamp::from_unix_millis(1000),
     }

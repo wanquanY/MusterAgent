@@ -35,5 +35,10 @@ tokio = { version = "1.53.1", features = ["time", "sync", "macros"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 
+[dev-dependencies]
+musteragent-activity.workspace = true
+musteragent-event-envelope.workspace = true
+musteragent-runtime-model = { version = "0.1.0", path = "../model", features = ["test-support"] }
+
 [lints]
 workspace = true

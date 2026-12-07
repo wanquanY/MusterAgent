@@ -178,7 +178,20 @@ pub(super) fn commit(
     if let Some(c) = compaction_value {
         checked(c.validate_for_plan(v))?;
     }
+    checked(v.validate_request())?;
+    // The plan carries its exact request; the Home records only its identity.
+    // Re-encoding is deterministic and must reproduce it.
+    let canonical_model_request =
+        checked(musteragent_context::ContextCodec::encode_model_request(
+            &crate::CanonicalJsonContextCodec,
+            &v.request.request,
+        ))?;
+    if musteragent_content_ref::Sha256::digest(&canonical_model_request) != v.request.record.sha256
+    {
+        return Err(AgentContextCodecError::Invalid);
+    }
     Ok(wire::AgentContextPlanCommit {
+        canonical_model_request,
         plan_selection: checked(
             v.plan_selection
                 .as_ref()
@@ -207,9 +220,15 @@ pub(super) fn commit(
             .map(ToString::to_string)
             .collect(),
         compaction: compaction_value.map(compaction).transpose()?,
+        effective_max_body_bytes: v.effective_max_body_bytes,
+        request_base_bytes: v.request_base_bytes,
     })
 }
 pub(super) fn decode_commit(v: wire::AgentContextPlanCommit) -> Result<AgentContextCommand> {
+    if v.effective_max_body_bytes == Some(0) || v.request_base_bytes == Some(0) {
+        return Err(AgentContextCodecError::Invalid);
+    }
+    let request = decode_planned_request(&v.canonical_model_request)?;
     let plan = ContextPlanCommit {
         plan_selection: checked(
             v.plan_selection
@@ -229,12 +248,30 @@ pub(super) fn decode_commit(v: wire::AgentContextPlanCommit) -> Result<AgentCont
             .into_iter()
             .map(|v| id(Some(v)))
             .collect::<Result<_>>()?,
+        request,
+        effective_max_body_bytes: v.effective_max_body_bytes,
+        request_base_bytes: v.request_base_bytes,
     };
     let c = v.compaction.map(decode_compaction).transpose()?;
     commit(&plan, c.as_ref())?;
     Ok(AgentContextCommand::CommitPlan {
         plan: Box::new(plan),
         compaction: c.map(Box::new),
+    })
+}
+/// The exact canonical bytes decode to the request and derive its record;
+/// the record is never taken from the sender.
+fn decode_planned_request(bytes: &[u8]) -> Result<musteragent_context::PlannedModelRequest> {
+    let codec = crate::CanonicalJsonContextCodec;
+    let request = checked(codec.decode_model_request(
+        bytes,
+        std::num::NonZeroUsize::new(bytes.len()).ok_or(AgentContextCodecError::Invalid)?,
+    ))?;
+    Ok(musteragent_context::PlannedModelRequest {
+        request: std::sync::Arc::new(request),
+        record: checked(
+            musteragent_context::ModelRequestRecord::from_canonical_bytes(&codec, bytes),
+        )?,
     })
 }
 pub(super) fn disposition(v: ContextPlanDisposition) -> u32 {

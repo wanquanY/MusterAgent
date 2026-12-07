@@ -65,7 +65,7 @@ impl PostgresSkillDiscoveryMaterialSource {
             return Err(SkillDiscoveryError::InvalidCommand);
         }
         let row = sqlx::query(
-            "SELECT snapshot.encoded_snapshot, snapshot.content_hash
+            "SELECT snapshot.runtime_snapshot_id, snapshot.content_hash, snapshot.body_sha256
              FROM runtime.runs AS run
              JOIN runtime.attempts AS attempt
                ON attempt.tenant_id = run.tenant_id AND attempt.run_id = run.run_id
@@ -111,16 +111,19 @@ impl PostgresSkillDiscoveryMaterialSource {
         run_context: RunContext,
         row: &sqlx::postgres::PgRow,
     ) -> Result<SkillDiscoveryMaterial, SkillDiscoveryError> {
-        let encoded: Vec<u8> = row.try_get("encoded_snapshot")?;
-        let persisted = Sha256::from_bytes(row.try_get::<Vec<u8>, _>("content_hash")?)
-            .map_err(|_| SkillDiscoveryError::Corrupt)?;
-        if Sha256::digest(&encoded) != persisted {
-            return Err(SkillDiscoveryError::Corrupt);
-        }
-        let snapshot = self
-            .snapshots
-            .decode_runtime_snapshot(&encoded)
-            .map_err(|_| SkillDiscoveryError::Invariant("snapshot.decode"))?;
+        let reference =
+            crate::sealed_snapshot_ref(run_context.tenant_id, row, crate::SnapshotColumns::PLAIN)
+                .map_err(|_| SkillDiscoveryError::Corrupt)?;
+        let mut connection = self.pool.acquire().await?;
+        let sealed =
+            crate::load_sealed_snapshot(&mut connection, self.snapshots.as_ref(), reference)
+                .await
+                .map_err(|error| match error {
+                    crate::SnapshotStoreError::Database(error) => error.into(),
+                    _ => SkillDiscoveryError::Invariant("snapshot.decode"),
+                })?;
+        drop(connection);
+        let snapshot = sealed.content();
         let discovery = snapshot
             .skill_discovery()
             .map_err(|_| SkillDiscoveryError::Invariant("snapshot.skill_discovery"))?
@@ -188,7 +191,7 @@ impl PostgresSkillDiscoveryMaterialSource {
                     run.execution_scope_kind, run.workspace_id, run.device_id,
                     run.control_home_kind, run.control_device_id, run.execution_home_kind,
                     run.execution_device_id, run.home_epoch::text AS home_epoch,
-                    run.runtime_snapshot_id, snapshot.encoded_snapshot, snapshot.content_hash
+                    run.runtime_snapshot_id, snapshot.content_hash, snapshot.body_sha256
              FROM runtime.runs AS run
              JOIN capability.runtime_snapshots AS snapshot
                ON snapshot.tenant_id = run.tenant_id AND snapshot.run_id = run.run_id

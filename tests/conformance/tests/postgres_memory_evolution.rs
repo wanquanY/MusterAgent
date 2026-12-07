@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
+#[path = "postgres_memory_evolution/dream_output_repair.rs"]
+mod dream_output_repair;
 #[path = "support/running_loop.rs"]
 mod running_loop;
 

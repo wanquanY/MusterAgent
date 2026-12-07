@@ -330,7 +330,7 @@ pub(super) async fn run_successful_materialization_unlinks_intent_before_retryab
     let pool = postgres.pool().await.expect("connect PostgreSQL");
     migrate(&pool).await.expect("migrate");
     let (fixture, attempt) = seed_running_loop(&pool).await;
-    let provider = Arc::new(SingleCompletionProvider::new());
+    let provider = Arc::new(ObjectTierIntentProvider::new());
     let gated = Arc::new(DeleteGateBlobStore::new());
     let blobs: Arc<dyn BlobStore> = gated.clone();
     let (runtime, _) = build_loop_with_storage(
@@ -352,7 +352,7 @@ pub(super) async fn run_successful_materialization_unlinks_intent_before_retryab
             .await,
         AgentLoopExit::Completed { .. }
     ));
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     let pending: (uuid::Uuid, bool, bool, i16, i16, bool) = sqlx::query_as(
         "SELECT invocation.invocation_id,
                 invocation.completion_intent_content_id IS NULL,
@@ -362,9 +362,10 @@ pub(super) async fn run_successful_materialization_unlinks_intent_before_retryab
          FROM runtime.model_invocations AS invocation
          JOIN runtime.model_completion_intents AS intent USING (invocation_id)
          JOIN artifact.content_refs AS content USING (content_id)
-         WHERE invocation.run_id = $1",
+         WHERE invocation.run_id = $1 AND intent.plaintext_bytes > $2",
     )
     .bind(fixture.run_id.into_uuid())
+    .bind(object_tier_plaintext_bytes())
     .fetch_one(&pool)
     .await
     .expect("read pending crypto erasure");
@@ -442,10 +443,7 @@ pub(super) async fn run_unavailable_blob_staging_is_reconciled_without_orphan_or
     migrate(&pool).await.expect("migrate");
     let (fixture, attempt) = seed_running_loop(&pool).await;
     let gated = Arc::new(DeleteGateBlobStore::staging_fault());
-    let provider = Arc::new(SingleCompletionProvider {
-        calls: AtomicUsize::new(0),
-        staging_fault: Some(gated.clone()),
-    });
+    let provider = Arc::new(ObjectTierIntentProvider::with_staging_fault(gated.clone()));
     let blobs: Arc<dyn BlobStore> = gated.clone();
     let (runtime, _) = build_loop_with_storage(
         &pool,

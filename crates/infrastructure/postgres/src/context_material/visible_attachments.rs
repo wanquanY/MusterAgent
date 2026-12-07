@@ -196,15 +196,33 @@ impl PostgresContextMaterialSource {
         )
         .await?;
         let mut refs = BTreeMap::new();
-        for message in facts.messages.into_values() {
-            if message.role == CanonicalRole::User {
-                for reference in message.attachments {
-                    if let Some(prior) = refs.insert(reference.content_id, reference.clone())
-                        && prior != reference
-                    {
-                        return Err(PostgresContextMaterialError::CorruptState);
-                    }
-                }
+        for reference in facts
+            .messages
+            .into_values()
+            .filter(|message| message.role == CanonicalRole::User)
+            .flat_map(|message| message.attachments)
+            .chain(
+                facts
+                    .tool_terminals
+                    .into_values()
+                    .filter(|terminal| {
+                        terminal.run_id != Some(run.run_id)
+                            && !terminal
+                                .run_id
+                                .is_some_and(|id| facts.retracted_runs.contains(&id))
+                    })
+                    .flat_map(|terminal| match terminal.outcome {
+                        ToolTerminalSourceKind::Succeeded {
+                            authorized_content, ..
+                        } => authorized_content,
+                        _ => Vec::new(),
+                    }),
+            )
+        {
+            if let Some(prior) = refs.insert(reference.content_id, reference.clone())
+                && prior != reference
+            {
+                return Err(PostgresContextMaterialError::CorruptState);
             }
         }
         Ok(refs.into_values().collect())

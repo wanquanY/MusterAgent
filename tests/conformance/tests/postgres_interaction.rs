@@ -189,10 +189,7 @@ async fn seed_running_interaction(
     .await
     .expect("seed Activity");
     sqlx::query(
-        "INSERT INTO capability.runtime_snapshots (
-             runtime_snapshot_id, tenant_id, conversation_id, run_id,
-             schema_version, encoded_snapshot, content_hash, created_at_ms
-         ) VALUES ($1, $2, $3, $4, 'musteragent.runtime.snapshot.v17', $5, $6, $7)",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) VALUES ($2, $6, $5, $7) ON CONFLICT DO NOTHING) INSERT INTO capability.runtime_snapshots (runtime_snapshot_id, tenant_id, conversation_id, run_id, schema_version, body_sha256, encoded_snapshot_envelope, content_hash, created_at_ms) VALUES ($1, $2, $3, $4, 'musteragent.runtime.snapshot.v17', $6, ''::bytea, $6, $7)",
     )
     .bind(snapshot_id.into_uuid())
     .bind(fixture.tenant_id.into_uuid())

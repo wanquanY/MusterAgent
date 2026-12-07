@@ -7,3 +7,4 @@ pub mod source_selection_snapshot;
 pub mod owned_agent;
 
 pub mod model_journal;
+pub mod vision_probe;

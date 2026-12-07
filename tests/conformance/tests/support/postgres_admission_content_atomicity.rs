@@ -6,7 +6,7 @@ use musteragent_identity::{CommandId, ContentId, DottedKey, TenantId};
 use musteragent_postgres::{PostgresContentStore, migrate};
 use musteragent_runtime_content::{
     AdmissionContentPlan, AdmissionContentSlot, AdmissionContentSource, BlobIdentity, BlobStore,
-    BlobStoreError, ContentStore, ContentStoreError, PutBlob, PutBlobReceipt, StorageLocator,
+    ContentStore, ContentStoreError,
 };
 use musteragent_storage_protection::OpaqueRefKeyring;
 use musteragent_testkit::IsolatedPostgres;
@@ -230,11 +230,28 @@ pub async fn hostile_protection_and_material_drift_fail_closed() {
     .await
     .expect("restore length");
 
-    let corrupt_reader: Arc<dyn BlobStore> = Arc::new(CorruptReadBlobStore(blobs));
-    let corrupt_store = PostgresContentStore::new(pool.clone(), corrupt_reader, keyring);
+    // The staged bytes live in the inline tier; a row rewritten to other
+    // (internally consistent) bytes is refused when the stage is prepared
+    // again.
+    let drifted = vec![b'x'; usize::try_from(stage.content.byte_length).expect("length") + 1];
+    sqlx::query(
+        "UPDATE artifact.inline_content_blobs
+            SET content_bytes = $3, byte_length = $4, content_hash = $5
+          WHERE tenant_id = $1 AND content_id = $2",
+    )
+    .bind(identity.tenant_id.into_uuid())
+    .bind(identity.content_id.into_uuid())
+    .bind(&drifted)
+    .bind(i64::try_from(drifted.len()).expect("length"))
+    .bind(Sha256::digest(&drifted).into_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .expect("drift the staged bytes");
+    // The inline slot holds bytes other than the stage's: an identity
+    // conflict of the stored object, reported as a digest mismatch.
     assert_eq!(
-        corrupt_store.prepare_admission(plan).await,
-        Err(ContentStoreError::LengthMismatch)
+        store.prepare_admission(plan).await,
+        Err(ContentStoreError::HashMismatch)
     );
     pool.close().await;
 }
@@ -251,69 +268,4 @@ async fn replace_protected(pool: &sqlx::PgPool, plan: &AdmissionContentPlan, pro
     .execute(pool)
     .await
     .expect("replace protected locator");
-}
-
-struct CorruptReadBlobStore(Arc<MemoryBlobs>);
-
-impl BlobStore for CorruptReadBlobStore {
-    fn put_stream<'a>(
-        &'a self,
-        identity: musteragent_runtime_content::BlobIdentity,
-        length: u64,
-        hash: musteragent_content_ref::Sha256,
-        source: &'a mut dyn musteragent_runtime_content::ContentSource,
-    ) -> musteragent_runtime_content::ApplicationFuture<
-        'a,
-        Result<
-            musteragent_runtime_content::PutBlobReceipt,
-            musteragent_runtime_content::ContentStoreError,
-        >,
-    > {
-        self.0.put_stream(identity, length, hash, source)
-    }
-    fn copy_to<'a>(
-        &'a self,
-        identity: musteragent_runtime_content::BlobIdentity,
-        locator: &'a musteragent_runtime_content::StorageLocator,
-        length: u64,
-        hash: musteragent_content_ref::Sha256,
-        sink: &'a mut dyn musteragent_runtime_content::ContentSink,
-    ) -> musteragent_runtime_content::ApplicationFuture<
-        'a,
-        Result<(), musteragent_runtime_content::ContentStoreError>,
-    > {
-        Box::pin(async move {
-            let bytes = self.read(identity, locator).await?;
-            musteragent_runtime_content::transfer_content(&mut bytes.as_slice(), sink, length, hash)
-                .await
-        })
-    }
-
-    fn put(
-        &self,
-        request: PutBlob,
-    ) -> musteragent_runtime_content::ApplicationFuture<'_, Result<PutBlobReceipt, BlobStoreError>>
-    {
-        self.0.put(request)
-    }
-
-    fn read<'a>(
-        &'a self,
-        _identity: BlobIdentity,
-        _locator: &'a StorageLocator,
-    ) -> musteragent_runtime_content::ApplicationFuture<'a, Result<Vec<u8>, BlobStoreError>> {
-        Box::pin(async { Ok(b"wrong blob".to_vec()) })
-    }
-
-    fn delete<'a>(
-        &'a self,
-        identity: BlobIdentity,
-        locator: &'a StorageLocator,
-    ) -> musteragent_runtime_content::ApplicationFuture<'a, Result<(), BlobStoreError>> {
-        self.0.delete(identity, locator)
-    }
-
-    fn derive_locator(&self, identity: BlobIdentity) -> Result<StorageLocator, BlobStoreError> {
-        self.0.derive_locator(identity)
-    }
 }

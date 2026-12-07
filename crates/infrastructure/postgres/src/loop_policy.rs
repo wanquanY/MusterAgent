@@ -41,9 +41,8 @@ pub struct PostgresExecutionPolicySource {
 }
 
 struct LoadedExecutionSnapshot {
-    snapshot: RuntimeSnapshotContent,
+    snapshot: Arc<musteragent_runtime_snapshot::SealedRunSnapshot>,
     admitted_at: UtcTimestamp,
-    tenant_id: TenantId,
 }
 
 impl PostgresExecutionPolicySource {
@@ -76,9 +75,10 @@ impl PostgresExecutionPolicySource {
         &self,
         attempt: &AttemptContext,
     ) -> Result<LoadedExecutionSnapshot, LoopPortError> {
+        let mut connection = self.pool.acquire().await.map_err(database)?;
         let row = sqlx::query(
-            "SELECT run.tenant_id, run.admitted_at_ms,
-                    snapshot.encoded_snapshot, snapshot.content_hash
+            "SELECT run.tenant_id, run.admitted_at_ms, snapshot.runtime_snapshot_id,
+                    snapshot.content_hash, snapshot.body_sha256
              FROM runtime.runs AS run
              JOIN runtime.attempts AS attempt
                ON attempt.tenant_id = run.tenant_id
@@ -109,31 +109,22 @@ impl PostgresExecutionPolicySource {
         .bind(attempt.worker_id.as_str())
         .bind(attempt.lease_id.into_uuid())
         .bind(attempt.fencing_token.get().to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(database)?
         .ok_or_else(stale_fence)?;
-        let encoded: Vec<u8> = row.try_get("encoded_snapshot").map_err(database)?;
-        let expected = Sha256::from_bytes(
-            row.try_get::<Vec<u8>, _>("content_hash")
-                .map_err(database)?,
-        )
-        .map_err(|_| invariant())?;
-        if Sha256::digest(&encoded) != expected {
-            return Err(invariant());
-        }
-        let snapshot = self
-            .snapshots
-            .decode_runtime_snapshot(&encoded)
-            .map_err(|error| LoopPortError {
-                code: error.code,
-                retryable: error.retryable,
-            })?;
-        snapshot.validate_sealed().map_err(|_| invariant())?;
+        let tenant_id = TenantId::from_uuid(row.try_get("tenant_id").map_err(database)?)
+            .map_err(|_| invariant())?;
+        let reference = crate::sealed_snapshot_ref(tenant_id, &row, crate::SnapshotColumns::PLAIN)
+            .map_err(snapshot_store_error)?;
+        let snapshot =
+            crate::load_sealed_snapshot(&mut connection, self.snapshots.as_ref(), reference)
+                .await
+                .map_err(snapshot_store_error)?;
         // Sealed evidence may remain readable after execution support is retired.
         // Check at the original dispatch-policy owner, before any checkpoint or
         // tool is resumed; the Journal retains unknown-effect closure semantics.
-        if let Some(reference) = &snapshot.product_release {
+        if let Some(reference) = &snapshot.content().product_release {
             musteragent_tool::require_product_release_admission(reference).map_err(|_| {
                 LoopPortError {
                     code: ErrorCode::UnsupportedSchemaVersion,
@@ -145,12 +136,9 @@ impl PostgresExecutionPolicySource {
         let admitted_at = musteragent_identity::UtcTimestamp::from_unix_millis(
             row.try_get("admitted_at_ms").map_err(database)?,
         );
-        let tenant_id = TenantId::from_uuid(row.try_get("tenant_id").map_err(database)?)
-            .map_err(|_| invariant())?;
         Ok(LoadedExecutionSnapshot {
             snapshot,
             admitted_at,
-            tenant_id,
         })
     }
 
@@ -159,7 +147,7 @@ impl PostgresExecutionPolicySource {
         attempt: &AttemptContext,
     ) -> Result<PinnedRunExecutionPolicy, LoopPortError> {
         let loaded = self.load_snapshot_inner(attempt).await?;
-        let snapshot = loaded.snapshot;
+        let snapshot = loaded.snapshot.content();
         PinnedRunExecutionPolicy {
             snapshot: snapshot.execution_policy,
             admitted_at: loaded.admitted_at,
@@ -175,6 +163,7 @@ impl PostgresExecutionPolicySource {
                 .map_err(|_| invariant())?,
             )
             .ok_or_else(invariant)?,
+            sealed_snapshot: Some(loaded.snapshot.reference()),
         }
         .validate()
     }
@@ -247,35 +236,52 @@ impl ExecutionPolicySource for PostgresExecutionPolicySource {
         let attempt = attempt.clone();
         Box::pin(async move {
             let loaded = self.load_snapshot_inner(&attempt).await?;
-            Ok(Some(loaded.snapshot.context_policy.compaction_policy_ref))
+            Ok(Some(
+                loaded
+                    .snapshot
+                    .content()
+                    .context_policy
+                    .compaction_policy_ref
+                    .clone(),
+            ))
         })
     }
 
     fn tool_execution_policy(
         &self,
         attempt: &AttemptContext,
+        execution: &PinnedRunExecutionPolicy,
         wire_name: &WireName,
         default_mode: ToolExecutionMode,
     ) -> ApplicationFuture<'_, Result<ToolExecutionPolicyDecision, LoopPortError>> {
         let attempt = attempt.clone();
+        let reference = execution.sealed_snapshot;
         let wire_name = wire_name.clone();
         Box::pin(async move {
-            let loaded = self.load_snapshot_inner(&attempt).await?;
+            // The Snapshot this Attempt's policy was loaded with, from the
+            // store's process memory: no Run read per Tool call.
+            let sealed = crate::runtime_snapshot_store::sealed_snapshot(
+                &self.pool,
+                self.snapshots.as_ref(),
+                reference.ok_or_else(invariant)?,
+            )
+            .await
+            .map_err(snapshot_store_error)?;
             let resolved = musteragent_runtime_snapshot::application_catalog::resolve_tool_catalog(
-                &loaded.snapshot,
+                sealed.content(),
                 self.application_catalogs.as_deref(),
             )
             .await
             .map_err(application_error)?;
-            loaded
-                .snapshot
+            sealed
+                .content()
                 .validate_resolved_tool_catalog(&resolved.catalog)
                 .map_err(|_| invariant())?;
             let Some(descriptor) = resolved.catalog.get_by_wire_name(wire_name.as_str()) else {
                 return Ok(ToolExecutionPolicyDecision::Unavailable);
             };
-            let concurrency = match loaded
-                .snapshot
+            let concurrency = match sealed
+                .content()
                 .tools
                 .iter()
                 .find(|t| t.manifest.key == descriptor.tool_ref)
@@ -291,7 +297,7 @@ impl ExecutionPolicySource for PostgresExecutionPolicySource {
                 None => return Err(invariant()),
             };
             if self
-                .exposure_state(loaded.tenant_id, attempt.run_id, &loaded.snapshot)
+                .exposure_state(sealed.tenant_id(), attempt.run_id, sealed.content())
                 .await?
                 .is_some_and(|state| state.ordinal_for(&descriptor.tool_ref).is_none())
             {
@@ -612,6 +618,16 @@ fn database(error: impl std::fmt::Display) -> LoopPortError {
 const fn invariant() -> LoopPortError {
     LoopPortError {
         code: ErrorCode::InternalInvariantViolated,
+        retryable: false,
+    }
+}
+
+fn snapshot_store_error(error: crate::SnapshotStoreError) -> LoopPortError {
+    if error.is_retryable() {
+        return database(error);
+    }
+    LoopPortError {
+        code: error.error_code(),
         retryable: false,
     }
 }

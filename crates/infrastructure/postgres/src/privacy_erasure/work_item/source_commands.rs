@@ -24,7 +24,7 @@ pub(super) async fn collect(
         .map(|v| v.content_id.into_uuid())
         .collect::<Vec<_>>();
     let consumers: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT DISTINCT snap.run_id
-        FROM capability.runtime_snapshot_content_references refs JOIN capability.runtime_snapshots snap USING(runtime_snapshot_id)
+        FROM capability.runtime_snapshot_body_content_references refs JOIN capability.runtime_snapshots snap ON snap.tenant_id=refs.tenant_id AND snap.body_sha256=refs.body_sha256
         WHERE snap.tenant_id=$1 AND NOT(snap.run_id=ANY($3)) AND (refs.content_id=ANY($4)
           OR EXISTS(SELECT 1 FROM collaboration.work_item_execution_reports report WHERE report.tenant_id=snap.tenant_id AND report.work_item_id=$2 AND report.report_content_id=refs.content_id))
         ORDER BY snap.run_id LIMIT 65537")
@@ -87,7 +87,10 @@ pub(super) async fn collect(
     let mut context_contents = Vec::new();
     for row in plans {
         models.push(row.try_get("invocation_id")?);
-        context_contents.push(row.try_get("request_content_id")?);
+        // Plans since 0013 record no request content.
+        if let Some(id) = row.try_get::<Option<uuid::Uuid>, _>("request_content_id")? {
+            context_contents.push(id);
+        }
         if let Some(id) = row.try_get::<Option<uuid::Uuid>, _>("summary_content_id")? {
             context_contents.push(id);
         }

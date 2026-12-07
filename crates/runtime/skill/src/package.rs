@@ -25,6 +25,8 @@ const MAX_EXPANDED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INSTRUCTIONS_BYTES: u64 = 1024 * 1024;
 const MAX_FILES: usize = 512;
+/// The sealed package member whose bytes are the version's manifest ContentRef.
+pub(crate) const SEALED_MANIFEST_MEMBER: &str = "envelope/skill-package.json";
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SkillPackageSourceFile {
     pub path: String,
@@ -1036,7 +1038,7 @@ fn write_sealed_package(
             .compression_method(CompressionMethod::Stored)
             .unix_permissions(0o100644);
         writer
-            .start_file("envelope/skill-package.json", options)
+            .start_file(SEALED_MANIFEST_MEMBER, options)
             .map_err(|_| SkillProductApplicationError::CorruptState)?;
         writer
             .write_all(manifest_bytes)

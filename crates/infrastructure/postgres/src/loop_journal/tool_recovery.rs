@@ -8,24 +8,50 @@ use sqlx::Row as _;
 
 use super::PostgresAgentLoopJournalError;
 
-pub(super) async fn require_permit(
-    connection: &mut sqlx::PgConnection,
-    tenant: TenantId,
-    run: RunId,
-) -> Result<(), PostgresAgentLoopJournalError> {
-    if let Some(stop) = read_stop(connection, tenant, run).await? {
-        return Err(PostgresAgentLoopJournalError::ToolRecoveryStopped(
-            stop.code,
-        ));
-    }
-    Ok(())
-}
-
 pub(super) async fn read_stop(
     connection: &mut sqlx::PgConnection,
     tenant: TenantId,
     run: RunId,
 ) -> Result<Option<ToolRecoveryStop>, PostgresAgentLoopJournalError> {
+    // A response that called no Tool came after every recorded Tool call:
+    // it was the turn's final call, so any prior Tool-recovery stop is answered.
+    let answered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM runtime.model_invocations AS model
+             WHERE model.tenant_id = $1
+               AND model.run_id = $2
+               AND model.status = 2
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM runtime.pending_tool_calls AS pending
+                   WHERE pending.run_id = model.run_id
+                     AND pending.invocation_id = model.invocation_id
+               )
+               AND model.started_conversation_seq > COALESCE(
+                   (
+                       SELECT MAX(tool_model.started_conversation_seq)
+                       FROM runtime.pending_tool_calls AS done
+                       JOIN runtime.model_invocations AS tool_model
+                         ON tool_model.invocation_id = done.invocation_id
+                        AND tool_model.run_id = done.run_id
+                        AND tool_model.tenant_id = $1
+                       WHERE done.run_id = $2
+                         AND done.completed_at_ms IS NOT NULL
+                         AND done.result_content_id IS NOT NULL
+                         AND done.result_content_hash IS NOT NULL
+                   ),
+                   0
+               )
+         )",
+    )
+    .bind(tenant.into_uuid())
+    .bind(run.into_uuid())
+    .fetch_one(&mut *connection)
+    .await?;
+    if answered {
+        return Ok(None);
+    }
     let mut history = ToolRecoveryHistory::default();
     let mut rows = sqlx::query(
         "SELECT tool.tool_ref, tool.request_hash, tool.status, tool.effect, tool.terminal_error

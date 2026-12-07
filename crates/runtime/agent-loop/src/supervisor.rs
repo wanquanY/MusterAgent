@@ -1,10 +1,10 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -22,6 +22,39 @@ pub enum CancellationCause {
 pub struct InvocationSupervisor {
     cancellation: CancellationToken,
     cause: Arc<AtomicU8>,
+    lease: Arc<LeaseGate>,
+}
+
+/// Closed until the Worker has confirmed the claimed lease of the Attempt.
+/// Execution may read while it is closed but commits no effect.
+#[derive(Debug)]
+struct LeaseGate {
+    confirmed: AtomicBool,
+    opened: Notify,
+}
+
+impl LeaseGate {
+    fn new(confirmed: bool) -> Arc<Self> {
+        Arc::new(Self {
+            confirmed: AtomicBool::new(confirmed),
+            opened: Notify::new(),
+        })
+    }
+}
+
+/// Held by the Worker that claimed an Attempt; confirming it opens the lease
+/// gate of the Attempt's supervisor. Dropping it unconfirmed keeps the gate
+/// closed for good, so the Worker must also drop the execution.
+#[derive(Debug)]
+pub struct LeaseConfirmation {
+    gate: Arc<LeaseGate>,
+}
+
+impl LeaseConfirmation {
+    pub fn confirm(self) {
+        self.gate.confirmed.store(true, Ordering::SeqCst);
+        self.gate.opened.notify_waiters();
+    }
 }
 
 impl Default for InvocationSupervisor {
@@ -31,12 +64,29 @@ impl Default for InvocationSupervisor {
 }
 
 impl InvocationSupervisor {
+    /// A supervisor whose lease is already confirmed.
     #[must_use]
     pub fn new() -> Self {
         Self {
             cancellation: CancellationToken::new(),
             cause: Arc::new(AtomicU8::new(NO_CANCELLATION)),
+            lease: LeaseGate::new(true),
         }
+    }
+
+    /// A supervisor for an Attempt whose lease the Worker confirms
+    /// concurrently with the Attempt's first reads.
+    #[must_use]
+    pub fn awaiting_lease_confirmation() -> (Self, LeaseConfirmation) {
+        let lease = LeaseGate::new(false);
+        (
+            Self {
+                cancellation: CancellationToken::new(),
+                cause: Arc::new(AtomicU8::new(NO_CANCELLATION)),
+                lease: Arc::clone(&lease),
+            },
+            LeaseConfirmation { gate: lease },
+        )
     }
 
     #[must_use]
@@ -44,6 +94,7 @@ impl InvocationSupervisor {
         Self {
             cancellation,
             cause: Arc::new(AtomicU8::new(NO_CANCELLATION)),
+            lease: LeaseGate::new(true),
         }
     }
 
@@ -52,6 +103,24 @@ impl InvocationSupervisor {
         Self {
             cancellation: self.cancellation.child_token(),
             cause: Arc::clone(&self.cause),
+            lease: Arc::clone(&self.lease),
+        }
+    }
+
+    /// Waits until the Worker confirmed the lease. Every effect of an
+    /// Attempt, including a failure or cancellation commit, comes after it.
+    pub async fn lease_confirmed(&self) {
+        loop {
+            if self.lease.confirmed.load(Ordering::SeqCst) {
+                return;
+            }
+            let opened = self.lease.opened.notified();
+            tokio::pin!(opened);
+            opened.as_mut().enable();
+            if self.lease.confirmed.load(Ordering::SeqCst) {
+                return;
+            }
+            opened.await;
         }
     }
 
@@ -198,6 +267,36 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{CancellationCause, InvocationAborted, InvocationSupervisor};
+
+    #[tokio::test]
+    async fn the_lease_gate_holds_effects_until_the_worker_confirms() {
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                InvocationSupervisor::new().lease_confirmed()
+            )
+            .await
+            .is_ok()
+        );
+        let (supervisor, confirmation) = InvocationSupervisor::awaiting_lease_confirmation();
+        let child = supervisor.child();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                child.lease_confirmed()
+            )
+            .await
+            .is_err()
+        );
+        let waiter = tokio::spawn(async move { child.lease_confirmed().await });
+        tokio::task::yield_now().await;
+        confirmation.confirm();
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("confirmation opens the gate")
+            .expect("join waiter");
+        supervisor.lease_confirmed().await;
+    }
 
     struct DropEvidence(Arc<AtomicBool>);
 

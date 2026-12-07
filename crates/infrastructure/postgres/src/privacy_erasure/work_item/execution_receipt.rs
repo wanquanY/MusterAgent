@@ -34,6 +34,29 @@ pub(super) async fn verify(
         if !deleted {
             return Err(Error::ContentCiphertextNotErased);
         }
+        let derived_remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*)
+             FROM artifact.model_image_renditions AS r
+             JOIN artifact.content_refs AS c
+               ON c.tenant_id = r.tenant_id
+              AND c.content_id = COALESCE(r.rendition_content_id, r.quarantined_rendition_content_id)
+             WHERE r.tenant_id = $1
+               AND r.source_content_id = $2
+               AND COALESCE(r.rendition_content_id, r.quarantined_rendition_content_id) IS NOT NULL
+               AND COALESCE(r.rendition_content_id, r.quarantined_rendition_content_id) <> $2
+               AND (
+                   c.state <> 3
+                   OR c.storage_ref IS NOT NULL
+                   OR c.storage_ref_protected IS NOT NULL
+               )",
+        )
+        .bind(scope.tenant())
+        .bind(content.content_id.into_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        if derived_remaining != 0 {
+            return Err(Error::ContentCiphertextNotErased);
+        }
     }
     let public = crate::dialogue_publication::work_item_erasure::collect(tx, &scope).await?;
     let context = crate::dialogue_context::work_item_erasure::collect(

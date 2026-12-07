@@ -969,7 +969,7 @@ async fn load_material(
     live: &LiveRun,
 ) -> Result<EvolutionMaintenanceMaterial, StoreFailure> {
     let row = sqlx::query(
-        "SELECT encoded_snapshot, content_hash, created_at_ms
+        "SELECT runtime_snapshot_id, content_hash, body_sha256, created_at_ms
          FROM capability.runtime_snapshots
          WHERE tenant_id = $1 AND conversation_id = $2 AND run_id = $3
            AND runtime_snapshot_id = $4",
@@ -981,11 +981,17 @@ async fn load_material(
     .fetch_optional(&mut *transaction)
     .await?
     .ok_or(StoreFailure::CorruptState)?;
-    let encoded: Vec<u8> = row.try_get("encoded_snapshot")?;
-    let hash = digest(row.try_get("content_hash")?)?;
+    let reference = crate::sealed_snapshot_ref(live.tenant_id, &row, crate::SnapshotColumns::PLAIN)
+        .map_err(|_| StoreFailure::CorruptState)?;
+    let encoded = crate::load_snapshot_bytes(transaction, reference)
+        .await
+        .map_err(|error| match error {
+            crate::SnapshotStoreError::Database(error) => error.into(),
+            _ => StoreFailure::CorruptState,
+        })?;
     let snapshot = MaintenanceRuntimeSnapshot::restore(
         encoded,
-        hash,
+        reference.content_hash,
         UtcTimestamp::from_unix_millis(row.try_get("created_at_ms")?),
         &ProtobufMaintenanceSnapshotCodec,
     )

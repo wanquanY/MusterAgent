@@ -27,6 +27,7 @@ impl From<AgentLoopExit> for ModelStep {
     }
 }
 impl DurableAgentLoop {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_model_step(
         &self,
         attempt: &AttemptContext,
@@ -35,6 +36,7 @@ impl DurableAgentLoop {
         execution: PinnedRunExecutionPolicy,
         supervisor: &InvocationSupervisor,
         started: &DurableLoopCheckpoint,
+        cache_segments: &mut super::cache_segments::CacheSegmentTracker,
     ) -> ModelStep {
         let context = ModelStepContext {
             attempt,
@@ -44,7 +46,8 @@ impl DurableAgentLoop {
             supervisor,
             started,
         };
-        self.execute_activity_model_step(context).await
+        self.execute_activity_model_step(context, cache_segments)
+            .await
     }
 
     pub(super) async fn finalize_completed_model(
@@ -100,6 +103,7 @@ impl DurableAgentLoop {
             })
             .collect::<Vec<_>>();
         let mut tool_calls = tool_calls;
+        let model_called_tools = !tool_calls.is_empty();
         // The Tool-call note is the reliable channel; preamble text is the
         // fallback for models that narrate in prose instead.
         let note = super::progress_narration::take_notes(&tool_calls, iteration);
@@ -168,8 +172,9 @@ impl DurableAgentLoop {
                 // through durable backoff; success would reset that episode
                 // and allow a hot loop. An opaque response id alone does not
                 // prove recoverable progress or account quota exhaustion.
+                // The turn's final call without Tools is not asked again.
                 code: ErrorCode::ModelResponseInvalid,
-                retryable: true,
+                retryable: !iteration.tools_closed,
             })
         } else if !has_tool_calls
             && !outcome.assistant_text_emitted
@@ -177,6 +182,17 @@ impl DurableAgentLoop {
         {
             Some(ModelFailure {
                 code: ErrorCode::PolicyDenied,
+                retryable: false,
+            })
+        } else if iteration.tools_closed
+            && (model_called_tools
+                || !outcome.assistant_text_emitted
+                || outcome.stop_reason.is_token_limited())
+        {
+            // The turn's final call without Tools must reply to the user;
+            // nothing it asks for runs, and it is not asked again.
+            Some(ModelFailure {
+                code: ErrorCode::ModelResponseInvalid,
                 retryable: false,
             })
         } else if execution
@@ -217,6 +233,7 @@ impl DurableAgentLoop {
                         failure,
                         retry_after_ms: None,
                         capacity_signal,
+                        rejected_encoded_body_bytes: None,
                     },
                 )
                 .await

@@ -527,6 +527,11 @@ pub struct CanonicalModelRequest {
     pub stream_budget: musteragent_runtime_snapshot::ModelStreamBudgetSnapshot,
     pub max_output_tokens: NonZeroU64,
     pub temperature: Option<f64>,
+    /// Effective wire-encoded request body budget chosen by the planner for
+    /// this iteration (`min(route limit, floor(0.70 * prior 413 rejected_encoded_body_bytes))`).
+    /// Enforced by the Provider adapter's pre-send invariant guard. `None`
+    /// uses the route's signed `request.max_body_bytes` (or 16 MiB default).
+    pub effective_max_body_bytes: Option<u64>,
 }
 
 impl CanonicalModelRequest {
@@ -540,6 +545,9 @@ impl CanonicalModelRequest {
         self.route
             .validate()
             .map_err(|_| CanonicalModelError::InvalidRoute)?;
+        if self.effective_max_body_bytes == Some(0) {
+            return Err(CanonicalModelError::InvalidRoute);
+        }
         if self.continuation_ref.is_some()
             && self.route.provider_state_policy != ProviderStatePolicy::OpaqueContinuation
         {
@@ -764,6 +772,14 @@ pub enum ProviderErrorCode {
     ExistingInvocationFailed,
     /// Lookup failed without authorizing another inference dispatch.
     ExistingInvocationLookupFailed,
+    /// The Provider or gateway rejected the HTTP request body as too large
+    /// (HTTP 413 or a known body-limit error code such as `request_too_large`).
+    /// Distinct from token-window overflow (`ContextWindowExceeded`) and local
+    /// content resolver limits (`ContentCapacityExceeded`).
+    RequestTooLarge,
+    /// The serialized provider request exceeded the route's signed body limit
+    /// before transmission (internal planner/budget invariant violation).
+    RequestBudgetViolation,
 }
 
 impl ProviderErrorCode {
@@ -803,6 +819,8 @@ impl ProviderErrorCode {
             Self::ExistingInvocationTimeout => "existing_invocation_timeout",
             Self::ExistingInvocationFailed => "existing_invocation_failed",
             Self::ExistingInvocationLookupFailed => "existing_invocation_lookup_failed",
+            Self::RequestTooLarge => "request_too_large",
+            Self::RequestBudgetViolation => "request_budget_violation",
         }
     }
 }
@@ -814,6 +832,9 @@ pub struct ProviderError {
     pub retryable: bool,
     pub retry_after_ms: Option<u64>,
     pub diagnostic_ref: Option<ProviderRequestRef>,
+    /// Exact serialized wire body bytes sent (or rejected pre-send), attached
+    /// to body-size and context-capacity failures by the Provider adapter.
+    pub encoded_body_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

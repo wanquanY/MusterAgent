@@ -1,7 +1,6 @@
 //! Read original invocation facts and stage immutable content before acquiring
 //! the short publication transaction. Staged bytes alone are never public.
 use super::*;
-use musteragent_context::RuntimeSnapshotDecoder;
 
 pub(super) struct Prepared {
     pub tenant_id: TenantId,
@@ -28,8 +27,16 @@ impl PostgresFencedDialogueToolPublication {
         attempt: &AttemptContext,
         invocation_id: InvocationId,
     ) -> Result<Prepared, Failure> {
+        let mut connection = self
+            .ledger
+            .database()
+            .pool()
+            .acquire()
+            .await
+            .map_err(database_error)?;
         let row = sqlx::query("SELECT i.tenant_id,i.tool_ref,i.capability_provider_id,i.request_hash,
-                r.executor_participant_id,s.encoded_snapshot,s.content_hash AS snapshot_hash,
+                r.executor_participant_id,s.runtime_snapshot_id AS snapshot_id,
+                s.content_hash AS snapshot_hash,s.body_sha256 AS snapshot_body,
                 c.content_id,c.media_type,c.byte_length::text AS byte_length,c.content_hash
             FROM tool.tool_invocations i
             JOIN runtime.runs r ON r.run_id=i.run_id AND r.tenant_id=i.tenant_id
@@ -38,7 +45,7 @@ impl PostgresFencedDialogueToolPublication {
             JOIN artifact.content_refs c ON c.content_id=i.request_content_id AND c.tenant_id=i.tenant_id AND c.state=2
             WHERE i.invocation_id=$1 AND i.run_id=$2 AND i.effect=2 AND i.approval_policy=1")
             .bind(invocation_id.into_uuid()).bind(attempt.run_id.into_uuid())
-            .fetch_optional(self.ledger.database().pool()).await.map_err(database_error)?
+            .fetch_optional(&mut *connection).await.map_err(database_error)?
             .ok_or(Failure::Forbidden)?;
         let tenant_id = TenantId::from_uuid(row.try_get("tenant_id").map_err(database_error)?)
             .map_err(|_| Failure::Corrupt)?;
@@ -54,18 +61,28 @@ impl PostgresFencedDialogueToolPublication {
         ) {
             return Err(Failure::Forbidden);
         }
-        let encoded: Vec<u8> = row.try_get("encoded_snapshot").map_err(database_error)?;
-        if row
-            .try_get::<Vec<u8>, _>("snapshot_hash")
-            .map_err(database_error)?
-            != Sha256::digest(&encoded).into_bytes()
-        {
-            return Err(Failure::Corrupt);
-        }
-        let snapshot = musteragent_persistence_codec::ProtobufSnapshotCodec
-            .decode_runtime_snapshot(&encoded)
-            .map_err(|_| Failure::Corrupt)?;
-        snapshot.validate_sealed().map_err(|_| Failure::Corrupt)?;
+        let reference = crate::sealed_snapshot_ref(
+            tenant_id,
+            &row,
+            crate::SnapshotColumns {
+                id: "snapshot_id",
+                hash: "snapshot_hash",
+                body: "snapshot_body",
+            },
+        )
+        .map_err(|_| Failure::Corrupt)?;
+        let sealed = crate::load_sealed_snapshot(
+            &mut connection,
+            &musteragent_persistence_codec::ProtobufSnapshotCodec,
+            reference,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::SnapshotStoreError::Database(error) => database_error(error),
+            _ => Failure::Corrupt,
+        })?;
+        drop(connection);
+        let snapshot = sealed.content();
         let mut pins = snapshot
             .prompt
             .sections

@@ -6,7 +6,7 @@ use musteragent_content_ref::{MediaType, Sha256};
 use musteragent_identity::{CommandId, ContentId, DottedKey, TenantId, UtcTimestamp};
 use musteragent_object_store::ObjectStoreBlobStore;
 use musteragent_postgres::{
-    ContentGcPolicy, INLINE_CONTENT_MAX_BYTES, PostgresContentStore, PostgresTieredBlobStore,
+    ContentGcPolicy, INLINE_CONTENT_MAX_BYTES, ObservedObjectTier, PostgresContentStore,
 };
 use musteragent_runtime_content::{
     AdmissionContentPlan, AdmissionContentSlot, AdmissionContentSource, ApplicationFuture,
@@ -164,8 +164,7 @@ async fn ordinary_content_is_inline_and_large_content_is_delegated() {
         .await
         .expect("migrate");
     let remote = Arc::new(ObjectStoreBlobStore::in_memory());
-    let blobs: Arc<dyn BlobStore> =
-        Arc::new(PostgresTieredBlobStore::new(pool.clone(), remote.clone()));
+    let blobs: Arc<dyn BlobStore> = Arc::new(ObservedObjectTier::new(remote.clone()));
     let store = PostgresContentStore::new(pool.clone(), blobs, reference_keys());
     let tenant_id = TenantId::generate();
 
@@ -278,7 +277,7 @@ async fn admission_content_stages_inline_before_content_ref_publication() {
         .await
         .expect("migrate");
     let remote = Arc::new(ObjectStoreBlobStore::in_memory());
-    let blobs: Arc<dyn BlobStore> = Arc::new(PostgresTieredBlobStore::new(pool.clone(), remote));
+    let blobs: Arc<dyn BlobStore> = Arc::new(ObservedObjectTier::new(remote));
     let store = PostgresContentStore::new(pool.clone(), blobs.clone(), reference_keys());
     let bytes = b"inline admission payload".to_vec();
     let plan = AdmissionContentPlan {
@@ -353,8 +352,7 @@ async fn content_gc_reclaims_only_fk_unreachable_bytes_and_persists_a_receipt() 
         .await
         .expect("migrate");
     let remote = Arc::new(ObjectStoreBlobStore::in_memory());
-    let blobs: Arc<dyn BlobStore> =
-        Arc::new(PostgresTieredBlobStore::new(pool.clone(), remote.clone()));
+    let blobs: Arc<dyn BlobStore> = Arc::new(ObservedObjectTier::new(remote.clone()));
     let store = PostgresContentStore::new(pool.clone(), blobs, reference_keys());
     let tenant_id = TenantId::generate();
     let media_type = MediaType::new("text/markdown;charset=utf-8").expect("media type");
@@ -472,8 +470,7 @@ async fn content_gc_reclaims_an_abandoned_staged_prewrite_after_blob_failure() {
     let rejecting_remote: Arc<dyn BlobStore> = Arc::new(RejectPutBlobStore {
         inner: remote.clone(),
     });
-    let blobs: Arc<dyn BlobStore> =
-        Arc::new(PostgresTieredBlobStore::new(pool.clone(), rejecting_remote));
+    let blobs: Arc<dyn BlobStore> = Arc::new(ObservedObjectTier::new(rejecting_remote));
     let store = PostgresContentStore::new(pool.clone(), blobs, reference_keys());
     let tenant_id = TenantId::generate();
     let content_id = ContentId::generate();
@@ -556,7 +553,7 @@ async fn content_gc_retries_a_durable_blob_deletion_job_after_failure() {
         inner: remote.clone(),
         fail_next_delete: Arc::new(AtomicBool::new(true)),
     });
-    let blobs: Arc<dyn BlobStore> = Arc::new(PostgresTieredBlobStore::new(pool.clone(), fail_once));
+    let blobs: Arc<dyn BlobStore> = Arc::new(ObservedObjectTier::new(fail_once));
     let store = PostgresContentStore::new(pool.clone(), blobs, reference_keys());
     let tenant_id = TenantId::generate();
     let content = store

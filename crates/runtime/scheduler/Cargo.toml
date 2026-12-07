@@ -24,6 +24,7 @@ tracing.workspace = true
 [dev-dependencies]
 musteragent-activity.workspace = true
 musteragent-telemetry.workspace = true
+tokio = { version = "1.53.1", features = ["test-util"] }
 
 [lints]
 workspace = true

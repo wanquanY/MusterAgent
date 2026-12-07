@@ -22,6 +22,7 @@ impl DurableAgentLoop {
         &self,
         context: ModelStepContext<'_>,
         observed: &mut Option<ModelTelemetry>,
+        cache_segments: &mut super::cache_segments::CacheSegmentTracker,
     ) -> ModelStep {
         let ModelStepContext {
             attempt,
@@ -78,6 +79,7 @@ impl DurableAgentLoop {
                 };
             }
         };
+        let call_observation = operation.observation_handle();
         let (reactor, sink) =
             match supervision.attach(attempt.clone(), record, operation.stop_control()) {
                 Ok(value) => value,
@@ -116,6 +118,7 @@ impl DurableAgentLoop {
         // Scheduling evidence only; the original Journal independently checks
         // its never-dispatched marker before it accepts a failure receipt.
         let mut boundary_polled = false;
+        let mut dispatched_model = false;
         let boundary = async {
             boundary_polled = true;
             let consumption = match operation.preflight().await {
@@ -128,6 +131,7 @@ impl DurableAgentLoop {
                         retry_after_ms: failure.retry_after_ms,
                         provider_code: failure.provider_code,
                         capacity_signal: failure.capacity_signal,
+                        rejected_encoded_body_bytes: failure.rejected_encoded_body_bytes,
                     })
                 }
                 Ok(()) => {
@@ -149,6 +153,7 @@ impl DurableAgentLoop {
                         }
                     };
                     let _ = dispatched;
+                    dispatched_model = true;
                     let _pumping = output_flush.pumping();
                     let consumption = self
                         .pump_activity_model(
@@ -200,6 +205,12 @@ impl DurableAgentLoop {
             std::future::pending().await
         };
         let outcome = reactor.run(boundary, cancellation).await;
+        if dispatched_model {
+            let snapshot = call_observation
+                .as_ref()
+                .map_or_else(Default::default, |handle| handle.snapshot());
+            cache_segments.observe(attempt, iteration, &snapshot);
+        }
         if let Some(exit) = uncommitted_exit {
             // Preserve the original failed commit and recovery evidence. The
             // reactor has finished its owned cleanup without asserting success.
@@ -262,6 +273,7 @@ impl DurableAgentLoop {
                     retry_after_ms: failure.retry_after_ms,
                     provider_code: failure.provider_code,
                     capacity_signal: failure.capacity_signal,
+                    rejected_encoded_body_bytes: failure.rejected_encoded_body_bytes,
                 },
             )
             .await
@@ -356,12 +368,13 @@ impl DurableAgentLoop {
                 retry_after_ms,
                 provider_code,
                 capacity_signal,
-                ..
+                rejected_encoded_body_bytes,
             }) => crate::engine_support::ModelConsumptionFailure {
                 error,
                 retry_after_ms,
                 provider_code,
                 capacity_signal,
+                rejected_encoded_body_bytes,
             },
             Some(ModelConsumption::ActionRejected { rejection, .. }) => {
                 port(rejection.rejection.code(), false).into()

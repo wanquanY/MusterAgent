@@ -10,7 +10,7 @@ use base64::prelude::BASE64_STANDARD;
 use bytes::BytesMut;
 use eventsource_stream::{EventStreamError, Eventsource as _};
 use futures_util::StreamExt as _;
-use musteragent_model::ApiFormat;
+use musteragent_model::{ApiFormat, RequestBodyProfile};
 use musteragent_runtime_model::{
     CanonicalContentPart, CanonicalModelRequest, ModelEventStream, ModelProvider, ModelRouteRef,
     ModelStreamEvent, ModelStreamState, ProviderError, ProviderErrorCode, ProviderErrorKind,
@@ -30,6 +30,7 @@ use crate::recovery::{DirectProviderRecoveryProfile, DirectProviderWireProtocol}
 
 #[cfg(feature = "direct-aws-signing")]
 mod aws_signing;
+pub(crate) mod beta_headers;
 mod credential_lease;
 mod decision;
 mod dependency_recovery;
@@ -95,8 +96,10 @@ struct PreparedDirectRequest {
     client: reqwest::Client,
     endpoint: ProviderEndpoint,
     outbound: crate::PreparedModelHttpRequest,
+    encoded_body_bytes: u64,
     timing: crate::response_timing::ResponseTiming,
     wire_credit: Option<crate::transport_memory::TransportCredit<'static>>,
+    wire_segments: Option<musteragent_runtime_model::WireSegmentHashes>,
 }
 
 impl DirectModelProvider {
@@ -243,18 +246,62 @@ impl DirectModelProvider {
             } else {
                 (0, None)
             };
-        let mut body = crate::NativeWireBody::serialize_with_capacity(&mapped.body, body_capacity)
-            .map_err(|_| protocol_error())?;
+        let mut body = crate::NativeWireBody::serialize_for_format(
+            request.route.api_format,
+            &mapped.body,
+            body_capacity,
+        )
+        .map_err(|_| protocol_error())?;
+        let wire_segments = body.wire_segments().cloned();
         if body_capacity != 0 && wire_credit.is_none() {
             body.decline_private_framing();
         }
-        tracing::debug!(
+        // Invariant guard guaranteed by the Context Planner (MediaBudget
+        // covering images and native documents keeps every planned request
+        // under the plan's effective body limit). Checks the plan's effective
+        // limit (capped by the signed route limit) before sending on the wire.
+        let route_max_body_bytes = RequestBodyProfile::from_route(&request.route)
+            .map_err(|_| {
+                provider_error(
+                    ProviderErrorKind::InvalidRequest,
+                    ProviderErrorCode::RouteConfigurationInvalid,
+                    false,
+                    None,
+                )
+            })?
+            .max_body_bytes;
+        let max_body_bytes = request
+            .effective_max_body_bytes
+            .map_or(route_max_body_bytes, |limit| {
+                limit.min(route_max_body_bytes)
+            });
+        let encoded_body_bytes = u64::try_from(body.as_bytes().len()).unwrap_or(u64::MAX);
+        tracing::info!(
             invocation_id = %request.invocation.invocation_id,
-            provider.request.encoded_bytes = body.as_bytes().len(),
+            model.request.body_bytes = encoded_body_bytes,
+            model.request.max_body_bytes = max_body_bytes,
             provider.request.layout_blocks = body.blocks().len(),
             provider.request.layout_version = crate::WIRE_BLOCK_LAYOUT_VERSION,
             "native Provider request serialized"
         );
+        if encoded_body_bytes > max_body_bytes {
+            tracing::error!(
+                invocation_id = %request.invocation.invocation_id,
+                model.request.body_bytes = encoded_body_bytes,
+                model.request.max_body_bytes = max_body_bytes,
+                model.route.model_key = %request.route.resolved_model_key,
+                provider.error_code = ProviderErrorCode::RequestBudgetViolation.as_str(),
+                "serialized Provider request exceeded effective body limit invariant"
+            );
+            return Err(ProviderError {
+                kind: ProviderErrorKind::InvalidRequest,
+                safe_code: ProviderErrorCode::RequestBudgetViolation,
+                retryable: false,
+                retry_after_ms: None,
+                diagnostic_ref: None,
+                encoded_body_bytes: Some(encoded_body_bytes),
+            });
+        }
         let client = self.clients.for_endpoint(
             endpoint.connect_timeout,
             self.per_request_authorization
@@ -289,6 +336,7 @@ impl DirectModelProvider {
             mapped.accept,
             mapped.content_type,
         )?;
+        beta_headers::apply_anthropic_beta_capabilities(outbound.headers_mut(), &request.route)?;
         if endpoint.origin.forwards_route_identity()
             && matches!(
                 request.route.api_format,
@@ -375,9 +423,11 @@ impl DirectModelProvider {
             credential_lease,
             timing,
             wire_credit,
+            wire_segments,
             client,
             endpoint,
             outbound,
+            encoded_body_bytes,
         })
     }
 
@@ -498,7 +548,7 @@ impl ModelProvider for DirectModelProvider {
                     }
                 },
             };
-            let mut stream = self.stream_prepared(request, prepared, None);
+            let mut stream = self.stream_prepared(request, prepared, None, None);
             while let Some(event) = stream.next().await {
                 yield event;
             }
@@ -940,6 +990,7 @@ const fn provider_error(
         retryable,
         retry_after_ms,
         diagnostic_ref: None,
+        encoded_body_bytes: None,
     }
 }
 

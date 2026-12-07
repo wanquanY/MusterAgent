@@ -191,6 +191,7 @@ async fn context_is_materialized_committed_and_replayed_idempotently() {
         plans,
         Arc::new(CanonicalJsonContextCodec),
         Arc::new(FixtureContextCompactor),
+        Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
     );
     let input = ContextPlanInput {
         mode: musteragent_context::ContextPlanMode::ToolCapable,
@@ -271,7 +272,9 @@ async fn context_is_materialized_committed_and_replayed_idempotently() {
     let row = sqlx::query(
         "SELECT iteration, source_sequence_from::text AS source_from,
                 source_sequence_to::text AS source_to,
-                request_content_id, request_content_hash, checksum,
+                request_content_id, request_content_hash,
+                request_content_bytes::text AS request_content_bytes, request_codec,
+                request_logical_sha256, checksum,
                 committed_sequence::text AS committed_sequence
          FROM runtime.context_plans
          WHERE run_id = $1",
@@ -284,13 +287,38 @@ async fn context_is_materialized_committed_and_replayed_idempotently() {
     assert_eq!(row.get::<String, _>("source_from"), "1");
     assert_eq!(row.get::<String, _>("source_to"), "1");
     assert_eq!(row.get::<String, _>("committed_sequence"), "2");
-    assert_eq!(
-        row.get::<uuid::Uuid, _>("request_content_id"),
-        first.request_ref.content_id.into_uuid()
-    );
+    // The plan records the request; it never stores it.
+    let request_bytes = musteragent_context::ContextCodec::encode_model_request(
+        &CanonicalJsonContextCodec,
+        &first.request,
+    )
+    .expect("encode canonical request");
+    let record = musteragent_context::ModelRequestRecord::from_canonical_bytes(
+        &CanonicalJsonContextCodec,
+        &request_bytes,
+    )
+    .expect("request record");
+    assert!(record.names(first.invocation_id, &first.request_ref));
+    assert_eq!(row.get::<Option<uuid::Uuid>, _>("request_content_id"), None);
     assert_eq!(
         row.get::<Vec<u8>, _>("request_content_hash"),
         first.request_ref.sha256.into_bytes()
+    );
+    assert_eq!(
+        row.get::<String, _>("request_content_bytes"),
+        first.request_ref.byte_length.to_string()
+    );
+    assert_eq!(
+        row.get::<Option<i16>, _>("request_codec"),
+        Some(i16::from(record.codec_version))
+    );
+    assert_eq!(
+        row.get::<Option<Vec<u8>>, _>("request_logical_sha256"),
+        Some(record.logical_sha256.into_bytes().to_vec())
+    );
+    assert!(
+        content.read(tenant_id, &first.request_ref).await.is_err(),
+        "the model request is identified, never stored"
     );
     assert_eq!(row.get::<Vec<u8>, _>("checksum").len(), Sha256::LENGTH);
     let context_event_count: i64 = sqlx::query_scalar(
@@ -305,10 +333,6 @@ async fn context_is_materialized_committed_and_replayed_idempotently() {
     .await
     .expect("count Context event");
     assert_eq!(context_event_count, 1);
-    let request_bytes = content
-        .read(tenant_id, &first.request_ref)
-        .await
-        .expect("read canonical request");
     let request_json: serde_json::Value =
         serde_json::from_slice(&request_bytes).expect("decode request JSON");
     assert_eq!(
@@ -860,6 +884,7 @@ async fn context_supports_a_b_a_with_parallel_tools_and_selective_retraction() {
         Arc::new(PostgresContextPlanStore::new(pool.clone(), ledger_codec)),
         Arc::new(CanonicalJsonContextCodec),
         Arc::new(FixtureContextCompactor),
+        Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
     );
     let planned = planner
         .prepare_model_iteration(ContextPlanInput {
@@ -1291,10 +1316,7 @@ async fn seed_running_context(
     .await
     .expect("seed Activity");
     sqlx::query(
-        "INSERT INTO capability.runtime_snapshots (
-             runtime_snapshot_id, tenant_id, conversation_id, run_id,
-             schema_version, encoded_snapshot, content_hash, created_at_ms
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) VALUES ($2, $7, $6, $8) ON CONFLICT DO NOTHING) INSERT INTO capability.runtime_snapshots (runtime_snapshot_id, tenant_id, conversation_id, run_id, schema_version, body_sha256, encoded_snapshot_envelope, content_hash, created_at_ms) VALUES ($1, $2, $3, $4, $5, $7, ''::bytea, $7, $8)",
     )
     .bind(runtime_snapshot_id.into_uuid())
     .bind(tenant_id.into_uuid())
@@ -1565,10 +1587,7 @@ async fn seed_additional_running_context(
     .await
     .expect("seed second Activity");
     sqlx::query(
-        "INSERT INTO capability.runtime_snapshots (
-             runtime_snapshot_id, tenant_id, conversation_id, run_id,
-             schema_version, encoded_snapshot, content_hash, created_at_ms
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) VALUES ($2, $7, $6, $8) ON CONFLICT DO NOTHING) INSERT INTO capability.runtime_snapshots (runtime_snapshot_id, tenant_id, conversation_id, run_id, schema_version, body_sha256, encoded_snapshot_envelope, content_hash, created_at_ms) VALUES ($1, $2, $3, $4, $5, $7, ''::bytea, $7, $8)",
     )
     .bind(runtime_snapshot_id.into_uuid())
     .bind(tenant_id.into_uuid())
@@ -1680,5 +1699,11 @@ async fn cloud_retraction_after_materialization_prevents_context_plan_commit() {
     source_fence::cloud_retraction_after_materialization_prevents_context_plan_commit().await;
 }
 
+#[path = "postgres_context/image_renditions.rs"]
+mod image_renditions;
+#[path = "postgres_context/media_budget.rs"]
+mod media_budget;
+#[path = "postgres_context/media_budget_fixture.rs"]
+mod media_budget_fixture;
 #[path = "postgres_context/tool_failure_feedback.rs"]
 mod tool_failure_feedback;

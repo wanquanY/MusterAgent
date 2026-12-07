@@ -22,15 +22,20 @@ pub(super) async fn install_snapshot(
     route: musteragent_model::ModelRoute,
     exposed: &[CanonicalToolDefinition],
 ) -> RuntimeSnapshotContent {
-    let (encoded, started): (Vec<u8>, bool) = sqlx::query_as(
-        "SELECT encoded_snapshot, EXISTS(SELECT 1 FROM runtime.model_invocations WHERE run_id=$2)
-         FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1",
+    let encoded: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_runtime_snapshot_id(
+            pool,
+            fixture.runtime_snapshot_id.into_uuid(),
+        )
+        .await
+        .expect("read runtime snapshot");
+    let started: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM runtime.model_invocations WHERE run_id=$1)",
     )
-    .bind(fixture.runtime_snapshot_id.into_uuid())
     .bind(fixture.run_id.into_uuid())
     .fetch_one(pool)
     .await
-    .unwrap();
+    .expect("check started");
     // Configure the complete current admission before its first invocation.
     // Reopened runtimes must retain the original sealed tool authority.
     if started {
@@ -66,7 +71,7 @@ pub(super) async fn install_snapshot(
         &ProtobufSnapshotCodec,
     )
     .unwrap();
-    sqlx::query("UPDATE capability.runtime_snapshots SET schema_version=$2,encoded_snapshot=$3,content_hash=$4 WHERE runtime_snapshot_id=$1")
+    sqlx::query("WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $4, $3, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version = $2, content_hash = $4, body_sha256 = $4, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id=$1")
         .bind(fixture.runtime_snapshot_id.into_uuid()).bind(sealed.content.schema_version.as_str()).bind(&sealed.encoded_content)
         .bind(sealed.content_hash.into_bytes().to_vec()).execute(pool).await.unwrap();
     sealed.content

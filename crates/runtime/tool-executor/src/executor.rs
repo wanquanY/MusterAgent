@@ -5,9 +5,7 @@ use musteragent_runtime_contract::execution_liveness::{
 use std::sync::Arc;
 use std::time::Instant;
 
-use self::rejection::{
-    dispatch_rejection_outcome, failed_outcome, safe_text, undispatched_binding_outcome,
-};
+use self::rejection::{failed_outcome, safe_text, undispatched_outcome};
 mod activity;
 mod failure_feedback;
 mod physical;
@@ -65,6 +63,10 @@ use musteragent_telemetry::{
     RuntimeSpan, TelemetryOutcome,
 };
 use musteragent_tool::{ToolInvocation, ToolInvocationStatus, ToolRetryContract, WireName};
+
+/// A loaded call ([`DurableToolExecutor::load_requested`]): its material,
+/// proposed invocation, and durable invocation.
+type LoadedRequest = (ToolExecutionMaterial, ToolInvocation, DurableToolInvocation);
 
 const JSON_MEDIA_TYPE: &str = "application/json";
 const MAX_INLINE_TOOL_RESULT_BYTES: usize = 1_000_000;
@@ -199,11 +201,21 @@ impl DurableToolExecutor {
         self
     }
 
-    async fn load_requested(
+    /// Loads and records a requested call as a heap future, polled through
+    /// the activity's request boundary (`activity::control_request`).
+    fn load_requested<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        call: &'a PlannedToolCall,
+    ) -> ApplicationFuture<'a, Result<LoadedRequest, LoopPortError>> {
+        Box::pin(self.load_requested_inner(attempt, call))
+    }
+
+    async fn load_requested_inner(
         &self,
         attempt: &AttemptContext,
         call: &PlannedToolCall,
-    ) -> Result<(ToolExecutionMaterial, ToolInvocation, DurableToolInvocation), LoopPortError> {
+    ) -> Result<LoadedRequest, LoopPortError> {
         // PlannedToolCall is already canonical. A validation failure here is
         // therefore an upstream/runtime invariant breach, not a repairable
         // Tool request rejection (the durable invocation does not exist yet).

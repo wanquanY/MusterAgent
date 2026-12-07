@@ -52,15 +52,15 @@ pub(super) fn dispatch_rejection_outcome(
             error.code, "The requested change conflicts with the current resource state; read the latest state and adjust the operation",
         ).map(Some),
         ErrorCode::DependencyUnavailable | ErrorCode::DependencyTimeout if retry_contract == ToolRetryContract::ReadOnly => {
-            let mut outcome = failed_outcome(error.code, if error.code == ErrorCode::DependencyTimeout { "The read-only Tool timed out; choose whether to retry or use another approach" } else { "The read-only Tool dependency is unavailable; choose whether to retry or use another source" })?;
+            let mut outcome = failed_outcome(error.code, &code_only_message(error.code))?;
             if let ToolTerminalOutcome::Failed { error: info, .. } = &mut outcome { info.retryable = error.retryable; }
             Ok(Some(outcome))
         }
         ErrorCode::Unauthenticated | ErrorCode::CredentialRefreshRequired | ErrorCode::PolicyDenied
         | ErrorCode::QuotaExceeded | ErrorCode::CapabilityUnavailable | ErrorCode::ToolNotExposed
         | ErrorCode::ModelRouteUnavailable | ErrorCode::ModelResponseInvalid | ErrorCode::ModelRequestRejected
-        | ErrorCode::ModelContextExceeded | ErrorCode::ContentUnavailable | ErrorCode::ResourceFileUnavailable => {
-            let mut outcome = failed_outcome(error.code, "Tool execution failed; inspect the error code and choose whether to correct the request, retry, or use another approach")?;
+        | ErrorCode::ModelContextExceeded | ErrorCode::RequestTooLarge | ErrorCode::ContentUnavailable | ErrorCode::ResourceFileUnavailable => {
+            let mut outcome = failed_outcome(error.code, &code_only_message(error.code))?;
             if let ToolTerminalOutcome::Failed { error: info, .. } = &mut outcome { info.retryable = error.retryable; }
             Ok(Some(outcome))
         }
@@ -85,6 +85,109 @@ pub(super) fn undispatched_binding_outcome(
         _ => Ok(None),
     }
 }
+
+/// The failures after which the Runtime itself cannot go on with a call:
+/// the Attempt lost its fence or its Run stopped or moved, the durable state
+/// is inconsistent, or the account cannot pay for more work. They end the
+/// Attempt through ordinary failure handling; a journal that cannot record
+/// anything ends it the same way, because the call's result cannot be recorded
+/// either.
+pub(super) const fn ends_attempt(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::AttemptLeaseStale
+            | ErrorCode::RunTerminal
+            | ErrorCode::RunNotFound
+            | ErrorCode::RunTransitionInvalid
+            | ErrorCode::ConversationNotFound
+            | ErrorCode::ConversationArchived
+            | ErrorCode::ConversationEpochStale
+            | ErrorCode::IdempotencyConflict
+            | ErrorCode::ContentIntegrityFailed
+            | ErrorCode::InternalInvariantViolated
+            | ErrorCode::CreditsExhausted
+            | ErrorCode::ModelNotEntitled
+            | ErrorCode::ModelPaymentRequired
+    )
+}
+
+/// The result a call that never started ends with when its preparation,
+/// authorization, interaction or start fails, or `None` when the failure ends
+/// the Attempt instead ([`ends_attempt`]). This path has not constructed or
+/// polled physical work, so even a write Tool can safely report the failure:
+/// the model learns the call was not run and why.
+pub(super) fn undispatched_outcome(
+    error: &LoopPortError,
+    retry_contract: ToolRetryContract,
+) -> Result<Option<ToolTerminalOutcome>, LoopPortError> {
+    if ends_attempt(error.code) {
+        return Ok(None);
+    }
+    if matches!(
+        error.code,
+        ErrorCode::DependencyTimeout | ErrorCode::DependencyUnavailable
+    ) {
+        return failed_outcome(
+            error.code,
+            "Tool could not be dispatched because its preparation dependency failed or timed out",
+        )
+        .map(Some);
+    }
+    if let Some(outcome) = dispatch_rejection_outcome(error, retry_contract)? {
+        return Ok(Some(outcome));
+    }
+    if let Some(outcome) = undispatched_binding_outcome(error)? {
+        return Ok(Some(outcome));
+    }
+    let mut outcome = failed_outcome(error.code, &code_only_message(error.code))?;
+    if let ToolTerminalOutcome::Failed { error: info, .. } = &mut outcome {
+        info.retryable = error.retryable;
+    }
+    Ok(Some(outcome))
+}
+
+/// A failure that reached the executor as a bare code: say what the code
+/// means and that the tool gave no further detail, instead of a generic
+/// sentence.
+fn code_only_message(code: ErrorCode) -> String {
+    let meaning = match code {
+        ErrorCode::DependencyTimeout => {
+            "a service this read-only tool depends on did not respond in time"
+        }
+        ErrorCode::DependencyUnavailable => {
+            "a service this read-only tool depends on could not be reached"
+        }
+        ErrorCode::Unauthenticated => "the tool's sign-in to its service was not accepted",
+        ErrorCode::CredentialRefreshRequired => {
+            "the tool's credentials have expired and need to be renewed"
+        }
+        ErrorCode::PolicyDenied => "the request was not permitted for this task",
+        ErrorCode::QuotaExceeded => "a usage quota for this tool is used up",
+        ErrorCode::CapabilityUnavailable => {
+            "the tool's capability is not available in this environment"
+        }
+        ErrorCode::ToolNotExposed => "the tool is not available to this task",
+        ErrorCode::ModelRouteUnavailable => "the model this tool needs is not configured",
+        ErrorCode::ModelResponseInvalid => "the model this tool uses returned an unusable response",
+        ErrorCode::ModelRequestRejected => "the model provider rejected the tool's request",
+        ErrorCode::ModelContextExceeded => "the input is too large for the model this tool uses",
+        ErrorCode::RequestTooLarge => {
+            "the request body including images and attachments is too large for the model service"
+        }
+        ErrorCode::ContentUnavailable => "content the tool needed could not be read",
+        ErrorCode::ResourceFileUnavailable => {
+            "a file the tool needed does not exist or cannot be read"
+        }
+        _ => "the tool failed",
+    };
+    format!(
+        "The tool failed ({}): {meaning}. It reported no further detail.",
+        code.as_str()
+    )
+}
+
+#[cfg(test)]
+mod undispatched_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,8 +1,10 @@
 mod action_rejection;
 mod activity_model;
+mod cache_segments;
 mod completion;
 mod delivery_repair;
 mod failure;
+mod gate_refusal;
 mod model_commit;
 mod model_execution;
 mod model_recovery;
@@ -25,7 +27,7 @@ use futures_util::StreamExt;
 use futures_util::future::join_all;
 use musteragent_identity::{InvocationId, UtcTimestamp};
 use musteragent_run::AttemptContext;
-use musteragent_runtime_contract::ErrorCode;
+use musteragent_runtime_contract::{ApplicationFuture, ErrorCode};
 use musteragent_runtime_model::{ModelProvider, StopReason};
 use musteragent_runtime_snapshot::ToolExecutionMode;
 use musteragent_telemetry::{
@@ -42,11 +44,12 @@ use crate::{
     AgentLoopExit, AgentLoopFailureStage, AgentLoopJournal, CancellationCause, ContextPlanInput,
     ContextPlanMode, DurableAttemptOutcome, DurableExecutionReceipt, DurableLoopCheckpoint,
     DurableRunOutcome, FallbackDecision, GateVerdict, InvocationSupervisor, LoopPhase, LoopPolicy,
-    LoopPortError, ModelCompletionCommit, ModelCompletionKind, ModelEventBatch, ModelFailure,
-    ModelFailureCommit, ModelFailureResolution, ModelInvocationObservation, ModelIteration,
-    ModelRecoveryConstraints, NextTurnDecision, PinnedRunExecutionPolicy, PlannedToolCall,
-    RecoveredLoopState, RecoveredModelCompletion, RunCompletionDisposition, StepContext,
-    ToolCallPlanningFailure, ToolExecutionOutcome, ToolGate, ToolResultCommit, TurnSummary,
+    LoopPortError, ModelBegin, ModelCompletionCommit, ModelCompletionKind, ModelEventBatch,
+    ModelFailure, ModelFailureCommit, ModelFailureResolution, ModelInvocationObservation,
+    ModelIteration, ModelRecoveryConstraints, NextTurnDecision, PinnedRunExecutionPolicy,
+    PlannedToolCall, RecoveredLoopState, RecoveredModelCompletion, RunCompletionDisposition,
+    StepContext, ToolCallPlanningFailure, ToolExecutionOutcome, ToolGate, ToolResultCommit,
+    TurnSummary,
 };
 
 /// Parameters of a deferred reconciliation wait reported by the Tool
@@ -143,45 +146,51 @@ impl DurableAgentLoop {
         telemetry: AttemptTelemetryContext,
         supervisor: InvocationSupervisor,
     ) -> AgentLoopExit {
-        let mut start = start_timing::StartTiming::new(attempt.run_id);
-        let execution = match supervisor
-            .run(
-                CancellationCause::UserRequested,
-                tool_failure::control_request(self.policy.load_execution_policy(&attempt)),
-            )
-            .await
-        {
-            Err(aborted) => {
+        let start = start_timing::StartTiming::new(attempt.run_id);
+        // The Worker confirms the claimed lease concurrently with these
+        // reads. No effect, not even a failure or cancellation commit,
+        // happens before that confirmation.
+        let reads = self.read_attempt_start(&attempt, &supervisor, &start).await;
+        supervisor.lease_confirmed().await;
+        let (execution, loaded) = match reads {
+            AttemptStart::Ready { execution, loaded } => (execution, loaded),
+            AttemptStart::Cancelled(cause) => {
                 return self
-                    .stop_for_cancellation(&attempt, &supervisor, aborted.cause, None)
+                    .stop_for_cancellation(&attempt, &supervisor, cause, None)
                     .await;
             }
-            Ok(Ok(execution)) => execution,
-            Ok(Err(error)) => {
+            AttemptStart::PolicyFailure { code, retryable } => {
                 return self
                     .fail_without_policy(
                         &attempt,
                         AgentLoopFailureStage::LoadPolicy,
-                        error.code,
-                        error.retryable,
+                        code,
+                        retryable,
+                    )
+                    .await;
+            }
+            AttemptStart::CheckpointFailure { execution, error } => {
+                return self
+                    .fail_port(
+                        &attempt,
+                        execution,
+                        AgentLoopFailureStage::LoadCheckpoint,
+                        error,
+                    )
+                    .await;
+            }
+            AttemptStart::CheckpointMismatch { execution } => {
+                return self
+                    .fail(
+                        &attempt,
+                        execution,
+                        AgentLoopFailureStage::ValidateCheckpoint,
+                        ErrorCode::InternalInvariantViolated,
+                        false,
                     )
                     .await;
             }
         };
-        // Archived snapshots remain readable, but the single execution engine
-        // cannot dispatch an obsolete timing contract. Publish the existing
-        start.mark("policy");
-        // explicit compatibility failure instead of endlessly yielding shutdown.
-        if execution.snapshot.liveness.is_none() {
-            return self
-                .fail_without_policy(
-                    &attempt,
-                    AgentLoopFailureStage::LoadPolicy,
-                    ErrorCode::UnsupportedSchemaVersion,
-                    false,
-                )
-                .await;
-        }
         if supervisor.is_cancelled() {
             return self
                 .stop_for_cancellation(
@@ -192,31 +201,6 @@ impl DurableAgentLoop {
                 )
                 .await;
         }
-        let loaded = match self.journal.load_checkpoint(&attempt).await {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                return self
-                    .fail_port(
-                        &attempt,
-                        execution,
-                        AgentLoopFailureStage::LoadCheckpoint,
-                        error,
-                    )
-                    .await;
-            }
-        };
-        if loaded.run_id != attempt.run_id || loaded.attempt_id != attempt.attempt_id {
-            return self
-                .fail(
-                    &attempt,
-                    execution,
-                    AgentLoopFailureStage::ValidateCheckpoint,
-                    ErrorCode::InternalInvariantViolated,
-                    false,
-                )
-                .await;
-        }
-        start.mark("checkpoint");
         let recovered = match self
             .journal
             .recover_checkpoint_with_provider(
@@ -275,17 +259,8 @@ impl DurableAgentLoop {
             mut pending_tool_calls,
             mut recovered_model_completion,
             pending_model_recovery,
-            replacement_attempt_scheduled,
+            replacement_attempt_scheduled: _,
         } = recovered;
-        if replacement_attempt_scheduled {
-            return AgentLoopExit::Failed {
-                stage: AgentLoopFailureStage::RecoverCheckpoint,
-                code: ErrorCode::DependencyUnavailable,
-                retryable: true,
-                failure_commit_error: None,
-                receipt: None,
-            };
-        }
         if let Some(recovery) = pending_model_recovery {
             let context = model_step::ModelStepContext {
                 attempt: &attempt,
@@ -429,6 +404,36 @@ impl DurableAgentLoop {
             }
         }
 
+        self.run_steps(attempt, telemetry, supervisor, execution, checkpoint, start)
+            .await
+    }
+
+    /// Runs the Attempt's turn loop as a heap future: the steps' state machine
+    /// (every model step, Tool batch and control boundary) is the largest of an
+    /// Attempt, and keeping it off `execute`'s stack bounds worker thread stack
+    /// depth in unoptimized builds.
+    fn run_steps<'a>(
+        &'a self,
+        attempt: AttemptContext,
+        telemetry: AttemptTelemetryContext,
+        supervisor: InvocationSupervisor,
+        execution: PinnedRunExecutionPolicy,
+        checkpoint: DurableLoopCheckpoint,
+        start: start_timing::StartTiming,
+    ) -> ApplicationFuture<'a, AgentLoopExit> {
+        Box::pin(self.run_steps_inner(attempt, telemetry, supervisor, execution, checkpoint, start))
+    }
+
+    async fn run_steps_inner(
+        &self,
+        attempt: AttemptContext,
+        telemetry: AttemptTelemetryContext,
+        supervisor: InvocationSupervisor,
+        execution: PinnedRunExecutionPolicy,
+        mut checkpoint: DurableLoopCheckpoint,
+        mut start: start_timing::StartTiming,
+    ) -> AgentLoopExit {
+        let mut cache_segments = cache_segments::CacheSegmentTracker::default();
         'steps: loop {
             if supervisor.is_cancelled() {
                 return self
@@ -588,79 +593,18 @@ impl DurableAgentLoop {
                             .await;
                     }
                 };
-            let context_input = ContextPlanInput {
-                mode: ContextPlanMode::ToolCapable,
-                attempt: attempt.clone(),
-                next_iteration: checkpoint.iteration.saturating_add(1),
-                active_model_route_ordinal: checkpoint.active_model_route_ordinal,
-                invocation_timing,
-                continuation_ref: checkpoint.continuation_ref.clone(),
-                continuation_source_invocation_id: checkpoint.continuation_source_invocation_id,
-                consecutive_empty_responses: checkpoint.consecutive_empty_responses,
-            };
-            let iteration = match supervisor
-                .run(
-                    CancellationCause::UserRequested,
-                    self.policy.transform_context(context_input),
-                )
-                .await
-            {
-                Err(aborted) => {
-                    return self
-                        .stop_for_cancellation(&attempt, &supervisor, aborted.cause, None)
-                        .await;
+            // A durable Tool recovery stop closes the Run's Tools and plans
+            // the turn's one final call without Tools; its reply ends the Run.
+            let mut mode = match self.journal.open_tool_recovery_stop(&attempt).await {
+                Ok(Some(code)) => {
+                    tracing::info!(
+                        run_id = %attempt.run_id,
+                        code = code.as_str(),
+                        "the Run's Tools reached a loop bound; planning the final call without Tools"
+                    );
+                    ContextPlanMode::FinalReply
                 }
-                Ok(Ok(iteration)) => iteration,
-                Ok(Err(error)) => {
-                    return self
-                        .recover_dependency(
-                            &attempt,
-                            execution,
-                            AgentLoopFailureStage::ContextPlanning,
-                            LoopPortError {
-                                code: error.code,
-                                retryable: error.retryable,
-                            },
-                            error.retry_after_ms,
-                        )
-                        .await;
-                }
-            };
-            if !iteration_matches(&attempt, &checkpoint, &iteration) {
-                return self
-                    .fail(
-                        &attempt,
-                        execution,
-                        AgentLoopFailureStage::ValidateCheckpoint,
-                        ErrorCode::InternalInvariantViolated,
-                        false,
-                    )
-                    .await;
-            }
-            start.mark("plan");
-            let recovery_capability = self.model.recovery_capability(&iteration.request);
-            let started = match self
-                .journal
-                .begin_model(&attempt, &iteration, recovery_capability)
-                .await
-            {
-                Ok(started)
-                    if checkpoint_matches(&attempt, &started)
-                        && started.phase == LoopPhase::Cancelled =>
-                {
-                    return AgentLoopExit::Cancelled {
-                        receipt: DurableExecutionReceipt::new(
-                            &attempt,
-                            DurableAttemptOutcome::Cancelled,
-                            DurableRunOutcome::Cancelled,
-                        ),
-                    };
-                }
-                Ok(started) => {
-                    start.mark("begin_model");
-                    start.first_step_done();
-                    started
-                }
+                Ok(None) => ContextPlanMode::ToolCapable,
                 Err(error) => {
                     return self
                         .fail_port(
@@ -670,6 +614,113 @@ impl DurableAgentLoop {
                             error,
                         )
                         .await;
+                }
+            };
+            let (iteration, started) = loop {
+                let context_input = ContextPlanInput {
+                    mode,
+                    attempt: attempt.clone(),
+                    next_iteration: checkpoint.iteration.saturating_add(1),
+                    active_model_route_ordinal: checkpoint.active_model_route_ordinal,
+                    invocation_timing: invocation_timing.clone(),
+                    continuation_ref: checkpoint.continuation_ref.clone(),
+                    continuation_source_invocation_id: checkpoint.continuation_source_invocation_id,
+                    consecutive_empty_responses: checkpoint.consecutive_empty_responses,
+                };
+                let iteration = match supervisor
+                    .run(
+                        CancellationCause::UserRequested,
+                        self.policy.transform_context(context_input),
+                    )
+                    .await
+                {
+                    Err(aborted) => {
+                        return self
+                            .stop_for_cancellation(&attempt, &supervisor, aborted.cause, None)
+                            .await;
+                    }
+                    Ok(Ok(iteration)) => iteration,
+                    Ok(Err(error)) => {
+                        return self
+                            .recover_dependency(
+                                &attempt,
+                                execution,
+                                AgentLoopFailureStage::ContextPlanning,
+                                LoopPortError {
+                                    code: error.code,
+                                    retryable: error.retryable,
+                                },
+                                error.retry_after_ms,
+                            )
+                            .await;
+                    }
+                };
+                if !iteration_matches(&attempt, &checkpoint, &iteration) {
+                    return self
+                        .fail(
+                            &attempt,
+                            execution,
+                            AgentLoopFailureStage::ValidateCheckpoint,
+                            ErrorCode::InternalInvariantViolated,
+                            false,
+                        )
+                        .await;
+                }
+                start.mark("plan");
+                let recovery_capability = self.model.recovery_capability(&iteration.request);
+                match self
+                    .journal
+                    .begin_model_outcome(&attempt, &iteration, recovery_capability)
+                    .await
+                {
+                    Ok(ModelBegin::Committed(started))
+                        if checkpoint_matches(&attempt, &started)
+                            && started.phase == LoopPhase::Cancelled =>
+                    {
+                        return AgentLoopExit::Cancelled {
+                            receipt: DurableExecutionReceipt::new(
+                                &attempt,
+                                DurableAttemptOutcome::Cancelled,
+                                DurableRunOutcome::Cancelled,
+                            ),
+                        };
+                    }
+                    Ok(ModelBegin::Committed(started)) => {
+                        start.mark("begin_model");
+                        start.first_step_done();
+                        break (iteration, started);
+                    }
+                    Ok(ModelBegin::ToolsClosed { code })
+                        if mode == ContextPlanMode::ToolCapable =>
+                    {
+                        tracing::info!(
+                            run_id = %attempt.run_id,
+                            code = code.as_str(),
+                            "the Run's Tools reached a loop bound; planning the final call without Tools"
+                        );
+                        mode = ContextPlanMode::FinalReply;
+                    }
+                    Ok(ModelBegin::ToolsClosed { .. }) => {
+                        return self
+                            .fail(
+                                &attempt,
+                                execution,
+                                AgentLoopFailureStage::BeginModel,
+                                ErrorCode::InternalInvariantViolated,
+                                false,
+                            )
+                            .await;
+                    }
+                    Err(error) => {
+                        return self
+                            .fail_port(
+                                &attempt,
+                                execution,
+                                AgentLoopFailureStage::BeginModel,
+                                error,
+                            )
+                            .await;
+                    }
                 }
             };
             if !checkpoint_matches(&attempt, &started)
@@ -698,6 +749,7 @@ impl DurableAgentLoop {
                     execution,
                     &supervisor,
                     &started,
+                    &mut cache_segments,
                 )
                 .await
             {
@@ -946,7 +998,24 @@ impl DurableAgentLoop {
         }
     }
 
-    async fn execute_tools(
+    /// Executes one planned Tool batch as a heap future: the batch's gate,
+    /// executions, result commits and suspensions stay out of the steps'
+    /// state machine and, unoptimized, out of their poll frames.
+    fn execute_tools<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        telemetry: &'a AttemptTelemetryContext,
+        supervisor: &'a InvocationSupervisor,
+        execution: PinnedRunExecutionPolicy,
+        checkpoint: &'a mut DurableLoopCheckpoint,
+        calls: Vec<PlannedToolCall>,
+    ) -> ApplicationFuture<'a, Option<AgentLoopExit>> {
+        Box::pin(
+            self.execute_tools_inner(attempt, telemetry, supervisor, execution, checkpoint, calls),
+        )
+    }
+
+    async fn execute_tools_inner(
         &self,
         attempt: &AttemptContext,
         telemetry: &AttemptTelemetryContext,
@@ -956,6 +1025,7 @@ impl DurableAgentLoop {
         calls: Vec<PlannedToolCall>,
     ) -> Option<AgentLoopExit> {
         let mut planned = Vec::with_capacity(calls.len());
+        let mut refused = Vec::new();
         for call in calls {
             let policy_context = StepContext {
                 attempt: attempt.clone(),
@@ -1001,16 +1071,21 @@ impl DurableAgentLoop {
                     );
                 }
                 Ok(Ok(ToolGate::Block { code, retryable })) => {
-                    return Some(
-                        self.fail(
-                            attempt,
-                            execution,
-                            AgentLoopFailureStage::PolicyGate,
-                            code,
-                            retryable,
-                        )
-                        .await,
-                    );
+                    match gate_refusal::gate_refusal(&call, code, retryable) {
+                        Ok(result) => refused.push(result),
+                        Err(error) => {
+                            return Some(
+                                self.fail_port(
+                                    attempt,
+                                    execution,
+                                    AgentLoopFailureStage::PolicyGate,
+                                    error,
+                                )
+                                .await,
+                            );
+                        }
+                    }
+                    continue;
                 }
             };
             // Runtime narration is public before any slower sibling starts.
@@ -1021,6 +1096,38 @@ impl DurableAgentLoop {
                     execution_mode
                 };
             planned.push((call, execution_mode));
+        }
+        // A refused call is answered as not run before any Tool of the batch
+        // starts; the batch's other calls still run.
+        for result in refused {
+            match self.journal.commit_tool_result(attempt, result).await {
+                Ok(committed) => {
+                    *checkpoint = committed;
+                }
+                Err(error) if error.code == ErrorCode::AttemptLeaseStale => {
+                    return self
+                        .finish_tool_step(
+                            attempt,
+                            supervisor,
+                            execution,
+                            ToolCommitStep::Cancelled(CancellationCause::LeaseLost),
+                        )
+                        .await;
+                }
+                Err(error) => {
+                    return self
+                        .finish_tool_step(
+                            attempt,
+                            supervisor,
+                            execution,
+                            ToolCommitStep::Failed {
+                                stage: AgentLoopFailureStage::CommitToolResult,
+                                error,
+                            },
+                        )
+                        .await;
+                }
+            }
         }
 
         let mut index = 0;
@@ -1368,3 +1475,77 @@ impl DurableAgentLoop {
 pub trait AgentLoopClock: Send + Sync {
     fn now(&self) -> UtcTimestamp;
 }
+
+/// What the read-only start of an Attempt found, applied only after the
+/// Worker confirmed the lease.
+enum AttemptStart {
+    Ready {
+        execution: PinnedRunExecutionPolicy,
+        loaded: DurableLoopCheckpoint,
+    },
+    Cancelled(CancellationCause),
+    PolicyFailure {
+        code: ErrorCode,
+        retryable: bool,
+    },
+    CheckpointFailure {
+        execution: PinnedRunExecutionPolicy,
+        error: LoopPortError,
+    },
+    CheckpointMismatch {
+        execution: PinnedRunExecutionPolicy,
+    },
+}
+
+impl DurableAgentLoop {
+    /// Loads the pinned execution policy and the checkpoint. Both are reads
+    /// under the Attempt fence; every outcome is applied by the caller.
+    async fn read_attempt_start(
+        &self,
+        attempt: &AttemptContext,
+        supervisor: &InvocationSupervisor,
+        start: &start_timing::StartTiming,
+    ) -> AttemptStart {
+        let execution = match supervisor
+            .run(
+                CancellationCause::UserRequested,
+                tool_failure::control_request(self.policy.load_execution_policy(attempt)),
+            )
+            .await
+        {
+            Err(aborted) => return AttemptStart::Cancelled(aborted.cause),
+            Ok(Ok(execution)) => execution,
+            Ok(Err(error)) => {
+                return AttemptStart::PolicyFailure {
+                    code: error.code,
+                    retryable: error.retryable,
+                };
+            }
+        };
+        // Archived snapshots remain readable, but the single execution engine
+        // cannot dispatch an obsolete timing contract. Publish the existing
+        // explicit compatibility failure instead of endlessly yielding shutdown.
+        if execution.snapshot.liveness.is_none() {
+            return AttemptStart::PolicyFailure {
+                code: ErrorCode::UnsupportedSchemaVersion,
+                retryable: false,
+            };
+        }
+        start.mark("policy");
+        if supervisor.is_cancelled() {
+            return AttemptStart::Cancelled(CancellationCause::UserRequested);
+        }
+        let loaded = match self.journal.load_checkpoint(attempt).await {
+            Ok(loaded) => loaded,
+            Err(error) => return AttemptStart::CheckpointFailure { execution, error },
+        };
+        if loaded.run_id != attempt.run_id || loaded.attempt_id != attempt.attempt_id {
+            return AttemptStart::CheckpointMismatch { execution };
+        }
+        start.mark("checkpoint");
+        AttemptStart::Ready { execution, loaded }
+    }
+}
+
+#[cfg(test)]
+mod future_size_tests;

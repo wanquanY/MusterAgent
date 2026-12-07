@@ -15,6 +15,13 @@ use crate::database_runtime::PostgresDatabaseRuntime;
 const MAX_REPLAY_ATTEMPTS: u8 = 4;
 const BASE_RETRY_BACKOFF: Duration = Duration::from_millis(10);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+/// `SET LOCAL` timeout literals are whole multiples of this step.
+///
+/// The bound is the smaller of the policy timeout and the deadline left after
+/// acquisition, which shrinks continuously; unrounded, almost every `BEGIN`
+/// carried a different literal and filled `pg_stat_statements` with variants
+/// of one statement.
+const TIMEOUT_LITERAL_STEP_MS: u64 = 100;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum TransactionReplaySafety {
@@ -259,6 +266,12 @@ impl AsMut<PgConnection> for GovernedPostgresTransaction<'_> {
 }
 
 impl GovernedPostgresTransaction<'_> {
+    /// The only handle to pass to code that runs while this transaction holds
+    /// a contended lock. See [`crate::LockScope`].
+    pub fn lock_scope(&mut self) -> crate::LockScope<'_> {
+        crate::LockScope::enter(self)
+    }
+
     /// Runs one recoverable SQL scope inside the governed Unit of Work.
     ///
     /// PostgreSQL aborts a transaction after a statement error. Callers that
@@ -469,13 +482,15 @@ pub async fn begin_transaction(
             });
         }
         Ok(Ok(connection)) => {
+            let waited = acquire_started.elapsed();
             observe(
                 database,
                 policy.kind,
                 DbTransactionPhase::Acquire,
                 DbTransactionResult::Success,
-                acquire_started.elapsed(),
+                waited,
             );
+            database.record_acquire(policy.kind, waited);
             connection
         }
         Ok(Err(error)) => {
@@ -613,8 +628,8 @@ fn begin_statement(policy: PostgresTransactionPolicy, now: tokio::time::Instant)
         .deadline
         .checked_duration_since(now)
         .filter(|remaining| !remaining.is_zero())?;
-    let statement_timeout = timeout_millis(policy.statement_timeout.min(remaining));
-    let lock_timeout = timeout_millis(policy.lock_timeout.min(remaining));
+    let statement_timeout = timeout_literal(policy.statement_timeout.min(remaining));
+    let lock_timeout = timeout_literal(policy.lock_timeout.min(remaining));
     Some(format!(
         "BEGIN ISOLATION LEVEL {isolation} {access}; \
          SET LOCAL statement_timeout = {statement_timeout}; \
@@ -622,11 +637,12 @@ fn begin_statement(policy: PostgresTransactionPolicy, now: tokio::time::Instant)
     ))
 }
 
-/// Whole milliseconds, never zero: PostgreSQL reads `0` as "no timeout".
-fn timeout_millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1)
+/// Milliseconds rounded down to a whole step, and never zero: PostgreSQL
+/// reads `0` as "no timeout". A budget below one step binds one step; the
+/// absolute deadline still bounds the caller, which stops waiting at it.
+fn timeout_literal(duration: Duration) -> u64 {
+    let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    (millis / TIMEOUT_LITERAL_STEP_MS * TIMEOUT_LITERAL_STEP_MS).max(TIMEOUT_LITERAL_STEP_MS)
 }
 
 /// Executes a SQL-only, deterministic and idempotent transaction closure.
@@ -969,11 +985,37 @@ mod tests {
         assert!(
             begin_statement(policy, now)
                 .expect("deadline is ahead")
-                .ends_with("SET LOCAL statement_timeout = 1; SET LOCAL lock_timeout = 1")
+                .ends_with("SET LOCAL statement_timeout = 100; SET LOCAL lock_timeout = 100")
         );
         policy.deadline = now;
         assert_eq!(begin_statement(policy, now), None);
         assert_eq!(begin_statement(policy, now + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn begin_statement_timeouts_are_whole_steps_so_statements_do_not_multiply() {
+        let now = tokio::time::Instant::now();
+        let mut policy = policy(TransactionReplaySafety::Never, 1);
+        // The deadline a policy was created with has shrunk by the time the
+        // connection is acquired; every such BEGIN reads the same.
+        let mut statements = std::collections::BTreeSet::new();
+        for elapsed_ms in [1, 7, 23, 64, 99] {
+            policy.deadline = now + Duration::from_secs(30) - Duration::from_millis(elapsed_ms);
+            statements.insert(begin_statement(policy, now).expect("deadline is ahead"));
+        }
+        assert_eq!(
+            statements.into_iter().collect::<Vec<_>>(),
+            ["BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; \
+              SET LOCAL statement_timeout = 29900; SET LOCAL lock_timeout = 5000"
+                .to_owned()]
+        );
+        // Rounding is down, never past the remaining budget.
+        policy.deadline = now + Duration::from_millis(1_234);
+        assert!(
+            begin_statement(policy, now)
+                .expect("deadline is ahead")
+                .ends_with("SET LOCAL statement_timeout = 1200; SET LOCAL lock_timeout = 1200")
+        );
     }
 
     #[test]

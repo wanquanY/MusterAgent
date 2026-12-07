@@ -80,7 +80,7 @@ impl PostgresContextMaterialSource {
                 .is_some();
             let (text, sequence, record_id) = if let Some(terminal) = terminal {
                 let reference = match &terminal.outcome {
-                    ToolTerminalSourceKind::Succeeded { result_ref } => Some(result_ref),
+                    ToolTerminalSourceKind::Succeeded { result_ref, .. } => Some(result_ref),
                     ToolTerminalSourceKind::Failed {
                         diagnostic_result_ref,
                     } => diagnostic_result_ref.as_ref(),

@@ -1882,5 +1882,18 @@ async fn postgres_ready_completion_does_not_override_pending_user_stop() {
 #[path = "postgres_agent_loop/model_rejection.rs"]
 mod model_rejection;
 
+#[path = "postgres_agent_loop/tool_verdict.rs"]
+mod tool_verdict;
+
+#[path = "postgres_agent_loop/held_resource.rs"]
+mod held_resource;
+#[tokio::test]
+async fn postgres_a_stopping_record_holds_its_workspace_until_the_stop_closes() {
+    held_resource::run().await;
+}
+
+#[path = "postgres_agent_loop/snapshot_store.rs"]
+mod snapshot_store;
+
 #[path = "support/execution_liveness.rs"]
 mod execution_liveness_support;

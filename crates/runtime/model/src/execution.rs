@@ -41,6 +41,12 @@ pub trait ModelExecution<'provider>: Send {
     /// when it arrives in the gap between preparation and the Journal marker.
     fn preflight(&mut self) -> ApplicationFuture<'_, Result<(), ProviderError>>;
 
+    /// Optional observation-only side-channel handle for per-call cache and
+    /// reasoning-drop diagnostics. Never affects control flow or billing.
+    fn observation_handle(&self) -> Option<crate::ModelCallObservationHandle> {
+        None
+    }
+
     /// Consume the prepared operation once, after the original dispatch marker
     /// commits. Failure must never silently prepare or dispatch a replacement.
     fn into_stream(self: Box<Self>) -> ModelEventStream<'provider>;
@@ -101,5 +107,6 @@ pub(crate) fn unsupported_model_execution() -> ProviderError {
         retryable: false,
         retry_after_ms: None,
         diagnostic_ref: None,
+        encoded_body_bytes: None,
     }
 }

@@ -245,13 +245,13 @@ async fn application_create_and_submit_are_atomic_authorized_and_idempotent() {
         .await
         .expect("admit Run");
     assert_eq!(admitted.disposition, CommandDisposition::Committed);
-    let encoded_snapshot: Vec<u8> = sqlx::query_scalar(
-        "SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE run_id = $1",
-    )
-    .bind(run_id.into_uuid())
-    .fetch_one(&pool)
-    .await
-    .expect("read persisted Product Snapshot");
+    let encoded_snapshot: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &pool,
+            run_id.into_uuid(),
+        )
+        .await
+        .expect("read persisted Product Snapshot");
     let snapshot = ProtobufSnapshotCodec
         .decode_runtime_snapshot(&encoded_snapshot)
         .expect("decode persisted Product Snapshot");

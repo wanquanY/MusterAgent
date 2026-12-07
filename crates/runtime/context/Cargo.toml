@@ -41,4 +41,5 @@ workspace = true
 [dev-dependencies]
 musteragent-event-envelope.workspace = true
 musteragent-memory.workspace = true
-tokio = { version = "1.53.1", features = ["macros", "rt"] }
+musteragent-runtime-model = { workspace = true, features = ["test-support"] }
+tokio = { version = "1.53.1", features = ["macros", "rt", "test-util"] }

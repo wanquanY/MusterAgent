@@ -31,23 +31,27 @@ pub(super) struct Source {
 }
 
 pub(super) async fn source(tx: &mut sqlx::PgConnection, run: RunId) -> Result<Source, Error> {
-    let row=sqlx::query("SELECT r.tenant_id,r.conversation_id,r.workspace_id,r.traceparent,r.tracestate,c.created_by,s.encoded_snapshot,s.content_hash,rc.policy AS sandbox_policy FROM runtime.runs r JOIN conversation.conversations c ON c.conversation_id=r.conversation_id AND c.tenant_id=r.tenant_id JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id LEFT JOIN runtime.sandbox_routing_contexts rc ON rc.run_id=r.run_id AND rc.tenant_id=r.tenant_id WHERE r.run_id=$1 AND r.execution_home_kind=1 AND r.control_home_kind=1 AND r.execution_scope_kind IN (1,2) AND c.lifecycle=1")
+    let row=sqlx::query("SELECT r.tenant_id,r.conversation_id,r.workspace_id,r.traceparent,r.tracestate,c.created_by,s.runtime_snapshot_id,s.content_hash,s.body_sha256,rc.policy AS sandbox_policy FROM runtime.runs r JOIN conversation.conversations c ON c.conversation_id=r.conversation_id AND c.tenant_id=r.tenant_id JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id LEFT JOIN runtime.sandbox_routing_contexts rc ON rc.run_id=r.run_id AND rc.tenant_id=r.tenant_id WHERE r.run_id=$1 AND r.execution_home_kind=1 AND r.control_home_kind=1 AND r.execution_scope_kind IN (1,2) AND c.lifecycle=1")
         .bind(run.into_uuid()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::NotFound)?;
-    let bytes: Vec<u8> = row.try_get("encoded_snapshot").map_err(db)?;
-    let hash = Sha256::digest(&bytes);
-    if row.try_get::<Vec<u8>, _>("content_hash").map_err(db)? != hash.into_bytes() {
-        return Err(Error::Corrupt);
-    }
-    let snapshot = musteragent_persistence_codec::ProtobufSnapshotCodec
-        .decode_content(&bytes)
-        .map_err(|error| {
-            tracing::warn!(error = ?error, "source decode rejected");
+    let tenant_id =
+        TenantId::from_uuid(row.try_get("tenant_id").map_err(db)?).map_err(|_| Error::Corrupt)?;
+    let reference = crate::sealed_snapshot_ref(tenant_id, &row, crate::SnapshotColumns::PLAIN)
+        .map_err(|_| Error::Corrupt)?;
+    let sealed = crate::load_sealed_snapshot(
+        tx,
+        &musteragent_persistence_codec::ProtobufSnapshotCodec,
+        reference,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::SnapshotStoreError::Database(error) => db(error),
+        other => {
+            tracing::warn!(error = ?other, "source snapshot load rejected");
             Error::Corrupt
-        })?;
-    snapshot.validate_sealed().map_err(|error| {
-        tracing::warn!(error = ?error, "source validate rejected");
-        Error::Corrupt
+        }
     })?;
+    let snapshot = sealed.content().clone();
+    let hash = reference.content_hash;
     if let Some(authority) = &snapshot.owner_goal_authority {
         crate::standing_goal::owner_goal::run::validate_derived_authority(tx, authority, true)
             .await
@@ -62,8 +66,7 @@ pub(super) async fn source(tx: &mut sqlx::PgConnection, run: RunId) -> Result<So
     Ok(Source {
         run_id: run,
         actor: Actor {
-            tenant_id: TenantId::from_uuid(row.try_get("tenant_id").map_err(db)?)
-                .map_err(|_| Error::Corrupt)?,
+            tenant_id,
             principal_id: PrincipalId::from_uuid(row.try_get("created_by").map_err(db)?)
                 .map_err(|_| Error::Corrupt)?,
             principal_kind: PrincipalKind::User,

@@ -3,6 +3,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 mod authority;
 mod capacity;
+pub use capacity::effective_max_body_bytes;
 mod compaction;
 mod compaction_chunks;
 mod compaction_resolution;
@@ -15,11 +16,11 @@ mod delegation_completion;
 mod delivery_repair;
 pub use delivery_repair::validate_public_delivery_repair_request;
 mod dialogue;
-mod dialogue_images;
 mod file_tool_guidance;
 mod incremental_material;
 mod instruction_rendering;
 mod material_validation;
+mod media_budget;
 mod model_capacity;
 mod native_publication;
 mod observation;
@@ -42,9 +43,7 @@ use crate::{
     ModelIteration, NoopRunProgressCoordinator, RunProgressCoordinator,
 };
 use crate::{ContextPlanContentKind, ContextPlanContentWriter};
-use musteragent_model::{
-    AuxiliaryModelRole, CredentialGrantRef, ModelRoute, ProviderStatePolicy, VisionInputProfile,
-};
+use musteragent_model::{AuxiliaryModelRole, CredentialGrantRef, ModelRoute, ProviderStatePolicy};
 use musteragent_run::{ExecutionPlanDocument, InvocationContext};
 use musteragent_runtime_content::{ContentStore, verify_content};
 use musteragent_runtime_memory::{render_instinct_context, render_memory_context};
@@ -81,9 +80,6 @@ use planning_budget::{
     can_fallback_to_uncompressed, compaction_summary_budget, estimate_context_tokens,
     estimate_entries, output_budget, planning_budgets, reasoning_policy, temperature,
 };
-use route_presentation::present_messages_for_route_with_vision_tool;
-#[cfg(test)]
-use route_presentation::{present_message_for_route, present_messages_for_route};
 use turn_order::order_entries_for_run_turn;
 const MAX_SUMMARY_ITEMS: usize = 128;
 const MAX_SUMMARY_EXCERPT_CHARS: usize = 256;
@@ -97,7 +93,28 @@ pub struct DurableContextPlanner {
     plans: Arc<dyn ContextPlanStore>,
     codec: Arc<dyn ContextCodec>,
     compactor: Arc<dyn ContextCompactor>,
+    request_sizer: Arc<dyn musteragent_runtime_model::EncodedRequestSizer>,
     progress: Arc<dyn RunProgressCoordinator>,
+}
+
+impl DurableContextPlanner {
+    pub(super) async fn encoded_request_body_bytes_with(
+        sizer: &dyn musteragent_runtime_model::EncodedRequestSizer,
+        request: &CanonicalModelRequest,
+    ) -> Result<u64, ContextPlanError> {
+        sizer
+            .encoded_body_bytes(request)
+            .await
+            .map_err(|error| match error {
+                musteragent_runtime_model::EncodedRequestSizeError::ContentUnavailable => {
+                    ContextPlanError::unavailable()
+                }
+                musteragent_runtime_model::EncodedRequestSizeError::UnsupportedMedia
+                | musteragent_runtime_model::EncodedRequestSizeError::InvalidRequest => {
+                    ContextPlanError::invariant()
+                }
+            })
+    }
 }
 
 impl ContextPlanner for DurableContextPlanner {

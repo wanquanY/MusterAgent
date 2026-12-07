@@ -25,6 +25,10 @@ mod wire;
 mod wire_body;
 pub use wire_body::{MAX_WIRE_BLOCK_BYTES, NativeWireBody, WIRE_BLOCK_LAYOUT_VERSION};
 
+pub use adapter::beta_headers::{
+    ANTHROPIC_THINKING_BINDING_CONTROLS_BETA, REASONING_BINDING_REPORT_CAPABILITY,
+    append_anthropic_beta_header, apply_anthropic_beta_capabilities,
+};
 pub use adapter::{DirectModelProvider, ProviderAdapterConfig};
 pub use auth::{
     AwsCredentialMaterial, CredentialMaterial, CredentialResolver, CredentialResolverError,
@@ -35,6 +39,14 @@ pub use content::{
 pub use endpoint::{
     EndpointFuture, EndpointRegistry, EndpointRegistryError, ProviderEndpoint,
     ProviderEndpointOrigin, StaticEndpointRegistry, VersionedEndpointFuture,
+};
+pub use mapping::sizing::{
+    ProviderEncodedRequestSizer, collect_non_media_sizing_refs, encoded_binary_part_bytes,
+    encoded_body_bytes_anthropic, encoded_body_bytes_bedrock_converse,
+    encoded_body_bytes_bedrock_invoke, encoded_body_bytes_google_generate,
+    encoded_body_bytes_google_interactions, encoded_body_bytes_openai_chat,
+    encoded_body_bytes_openai_responses, encoded_image_part_bytes, encoded_image_part_overhead,
+    estimate_encoded_request_bytes,
 };
 pub use mapping::{MappingError, map_request};
 pub use normalize::overflow::{
@@ -49,6 +61,7 @@ pub use request_transport::{
     FirstPartyPrepareFuture, FirstPartyRequestTransport, FirstPartySendFuture,
     PreparedFirstPartyRequest, PreparedModelHttpRequest,
 };
+pub use route_parameters::{RUNTIME_OWNED_ROUTE_PARAMETERS, RuntimeOwnedRouteParameter};
 
 mod host_headers;
 pub use host_headers::{HostRequestHeaders, ModelRequestHeaderHook};

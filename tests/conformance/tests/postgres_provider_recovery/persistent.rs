@@ -44,7 +44,6 @@ async fn persistent_recovery_case(semantic_repair: bool) {
             recovery_budget_cases::FailedStart::Preflight,
             recovery_budget_cases::FailedStart::PortAfterBegin,
             recovery_budget_cases::FailedStart::PortAfterDispatch,
-            recovery_budget_cases::FailedStart::ProcessRestart,
         ];
         let mode = if semantic_repair {
             recovery_budget_cases::FailedStart::EmptyResponse
@@ -55,7 +54,6 @@ async fn persistent_recovery_case(semantic_repair: bool) {
             mode,
             recovery_budget_cases::FailedStart::Provider
                 | recovery_budget_cases::FailedStart::PortAfterDispatch
-                | recovery_budget_cases::FailedStart::ProcessRestart
         );
         partial_count += i64::from(partial);
         let mut iteration = model_iteration(fixture, attempt.clone(), request.clone(), index + 1);

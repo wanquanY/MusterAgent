@@ -36,6 +36,7 @@ pub(super) struct JournalState {
     pub(super) conversation_offset: LedgerOffset,
     pub(super) last_run_sequence: RunSeq,
     pub(super) cancellation_requested: bool,
+    pub(super) orphan_closures: u32,
     pub(super) checkpoint_version: u64,
     pub(super) checkpoint: DurableLoopCheckpoint,
     pub(super) assistant_message_id: Option<musteragent_identity::MessageId>,
@@ -229,6 +230,8 @@ impl JournalState {
             last_run_sequence: RunSeq::new(parse_u64(row.try_get("last_run_sequence")?)?)
                 .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?,
             cancellation_requested: row.try_get("cancellation_requested")?,
+            orphan_closures: u32::try_from(row.try_get::<i32, _>("orphan_closures")?)
+                .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?,
             checkpoint_version: parse_u64(row.try_get("checkpoint_version")?)?,
             checkpoint,
             assistant_message_id: row

@@ -1,6 +1,7 @@
 mod google;
 use google::{google_generate, google_interactions};
 mod runtime_events;
+pub(crate) mod sizing;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use musteragent_content_ref::ContentRef;
@@ -12,6 +13,7 @@ use musteragent_runtime_model::{
 use secrecy::ExposeSecret as _;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
+use sizing::MappingContents;
 use thiserror::Error;
 
 use crate::content::{ContentResolverError, ResolvedContent, ResolvedContents};
@@ -33,6 +35,32 @@ pub fn map_request(
     request: &CanonicalModelRequest,
     contents: &ResolvedContents,
 ) -> Result<MappedRequest, MappingError> {
+    preflight_for_mapping(request)?;
+    let contents = MappingContents::Resolved(contents);
+    let body = match request.route.api_format {
+        ApiFormat::TypeSafeSystemOne | ApiFormat::OpenRouterDecisions => {
+            return Err(MappingError::InvalidCanonicalRequest);
+        }
+        ApiFormat::OpenAiChatCompletions => openai_chat(request, &contents)?,
+        ApiFormat::OpenAiResponses => openai_responses(request, &contents)?,
+        ApiFormat::AnthropicMessages => anthropic(request, &contents, false)?,
+        ApiFormat::GoogleGenerateContent => google_generate(request, &contents)?,
+        ApiFormat::GoogleInteractions => google_interactions(request, &contents)?,
+        ApiFormat::BedrockConverse => {
+            return Ok(MappedRequest::aws_event_stream(bedrock_converse(
+                request, &contents,
+            )?));
+        }
+        ApiFormat::BedrockInvokeModel => {
+            return Ok(MappedRequest::aws_event_stream(anthropic(
+                request, &contents, true,
+            )?));
+        }
+    };
+    Ok(MappedRequest::json_sse(body))
+}
+
+pub(super) fn preflight_for_mapping(request: &CanonicalModelRequest) -> Result<(), MappingError> {
     preflight_request(request)?;
     if request.response_schema.is_some() && !has_json_schema_output_capability(request) {
         return Err(MappingError::UnsupportedJsonSchemaOutput);
@@ -46,27 +74,7 @@ pub fn map_request(
     {
         return Err(MappingError::ExactProviderReplayRequired);
     }
-    let body = match request.route.api_format {
-        ApiFormat::TypeSafeSystemOne | ApiFormat::OpenRouterDecisions => {
-            return Err(MappingError::InvalidCanonicalRequest);
-        }
-        ApiFormat::OpenAiChatCompletions => openai_chat(request, contents)?,
-        ApiFormat::OpenAiResponses => openai_responses(request, contents)?,
-        ApiFormat::AnthropicMessages => anthropic(request, contents, false)?,
-        ApiFormat::GoogleGenerateContent => google_generate(request, contents)?,
-        ApiFormat::GoogleInteractions => google_interactions(request, contents)?,
-        ApiFormat::BedrockConverse => {
-            return Ok(MappedRequest::aws_event_stream(bedrock_converse(
-                request, contents,
-            )?));
-        }
-        ApiFormat::BedrockInvokeModel => {
-            return Ok(MappedRequest::aws_event_stream(anthropic(
-                request, contents, true,
-            )?));
-        }
-    };
-    Ok(MappedRequest::json_sse(body))
+    Ok(())
 }
 
 /// Content-independent validation that must run before endpoint lookup,
@@ -139,7 +147,7 @@ fn validate_input_modalities(request: &CanonicalModelRequest) -> Result<(), Mapp
 
 fn openai_chat(
     request: &CanonicalModelRequest,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     let mut messages = Vec::new();
     messages.push(json!({
@@ -293,7 +301,7 @@ fn flush_openai_tool_media(
     request: &CanonicalModelRequest,
     messages: &mut Vec<Value>,
     deferred: &mut Vec<CanonicalContentPart>,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<(), MappingError> {
     if deferred.is_empty() {
         return Ok(());
@@ -304,10 +312,9 @@ fn flush_openai_tool_media(
     })];
     for part in deferred.drain(..) {
         match part {
-            CanonicalContentPart::Image(reference) => content.push(json!({
-                "type": "image_url",
-                "image_url": {"url": data_or_url(&reference, contents)?},
-            })),
+            CanonicalContentPart::Image(reference) => {
+                content.push(openai_chat_image_part(data_or_url(&reference, contents)?))
+            }
             CanonicalContentPart::File(reference) => content.push(json!({
                 "type": "file",
                 "file": openai_file_payload(&reference, contents)?,
@@ -327,7 +334,7 @@ fn flush_openai_tool_media(
 
 fn openai_responses(
     request: &CanonicalModelRequest,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     let mut input = Vec::new();
     for message in &request.input {
@@ -432,7 +439,7 @@ fn openai_responses(
 
 fn anthropic(
     request: &CanonicalModelRequest,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
     bedrock_invoke: bool,
 ) -> Result<Value, MappingError> {
     let system = request
@@ -622,7 +629,7 @@ fn apply_anthropic_cache_breakpoints(body: &mut Value) {
 
 fn bedrock_converse(
     request: &CanonicalModelRequest,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     let mut messages = Vec::new();
     for message in &request.input {
@@ -749,6 +756,9 @@ fn validate_auxiliary_request_ownership(
         return Err(MappingError::UnsafeAuxiliaryRequest);
     }
     for (key, value) in &request.route.parameters {
+        if key.as_str() == musteragent_model::MAX_REQUEST_BODY_BYTES_PARAMETER {
+            continue;
+        }
         if key.as_str() == "reasoning_effort"
             && crate::reasoning::has_explicit_reasoning_disable(request)
         {
@@ -790,7 +800,9 @@ fn has_json_schema_output_capability(request: &CanonicalModelRequest) -> bool {
         || has_capability(request, "structured_output")
 }
 
-fn reasoning_echo_mode(request: &CanonicalModelRequest) -> Result<Option<&str>, MappingError> {
+pub(super) fn reasoning_echo_mode(
+    request: &CanonicalModelRequest,
+) -> Result<Option<&str>, MappingError> {
     let mut modes = request
         .route
         .capabilities
@@ -808,7 +820,7 @@ fn reasoning_echo_mode(request: &CanonicalModelRequest) -> Result<Option<&str>, 
 fn provider_reasoning_replay_items(
     request: &CanonicalModelRequest,
     message: &CanonicalMessage,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
     expected_format: ApiFormat,
 ) -> Result<Vec<Value>, MappingError> {
     let Some(reasoning) = message.reasoning.as_ref().filter(|reasoning| {
@@ -816,7 +828,8 @@ fn provider_reasoning_replay_items(
     }) else {
         return Ok(Vec::new());
     };
-    let bytes = match contents.get(&reasoning.content_ref)? {
+    let resolved = contents.get_exact(&reasoning.content_ref)?;
+    let bytes = match resolved {
         ResolvedContent::Inline { media_type, bytes }
             if media_type.as_str()
                 == "text/vnd.musteragent.legacy.provider-reasoning-replay;charset=utf-8" =>
@@ -825,6 +838,13 @@ fn provider_reasoning_replay_items(
         }
         _ => return Err(MappingError::InvalidReasoningReplay),
     };
+    let text = std::str::from_utf8(bytes).map_err(|_| MappingError::InvalidReasoningReplay)?;
+    if !text.trim_start().starts_with('{') {
+        // Plain-text private reasoning from `ReasoningDelta` (without structured
+        // `ProviderReasoningReplay` items) is stored under the same media type
+        // for `openai_chat_reasoning_content`, and carries no structured replay items.
+        return Ok(Vec::new());
+    }
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| MappingError::InvalidReasoningReplay)?;
     let Some(object) = value.as_object() else {
@@ -890,7 +910,7 @@ fn provider_reasoning_replay_items(
 fn openai_chat_reasoning_content(
     request: &CanonicalModelRequest,
     message: &CanonicalMessage,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Option<String>, MappingError> {
     let Some(mode) = reasoning_echo_mode(request)? else {
         return Ok(None);
@@ -981,10 +1001,15 @@ fn push_message_parts(
     Ok(())
 }
 
+/// Single wire-wrapper definition for an OpenAI Chat Completions image part.
+pub(super) fn openai_chat_image_part(url: String) -> Value {
+    json!({"type": "image_url", "image_url": {"url": url}})
+}
+
 fn openai_chat_content(
     request: &CanonicalModelRequest,
     parts: &[CanonicalContentPart],
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     if parts
         .iter()
@@ -1006,10 +1031,9 @@ fn openai_chat_content(
                 CanonicalContentPart::Text(text) => {
                     Ok(json!({"type": "text", "text": text.as_str()}))
                 }
-                CanonicalContentPart::Image(reference) => Ok(json!({
-                    "type": "image_url",
-                    "image_url": {"url": data_or_url(reference, contents)?}
-                })),
+                CanonicalContentPart::Image(reference) => {
+                    Ok(openai_chat_image_part(data_or_url(reference, contents)?))
+                }
                 CanonicalContentPart::File(reference) => Ok(json!({
                     "type": "file",
                     "file": openai_file_payload(reference, contents)?
@@ -1025,10 +1049,15 @@ fn openai_chat_content(
     ))
 }
 
+/// Single wire-wrapper definition for an OpenAI Responses image part.
+pub(super) fn openai_responses_image_part(url: String) -> Value {
+    json!({"type": "input_image", "image_url": url})
+}
+
 fn responses_part(
     request: &CanonicalModelRequest,
     part: &CanonicalContentPart,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
     assistant: bool,
 ) -> Result<Value, MappingError> {
     match part {
@@ -1036,9 +1065,9 @@ fn responses_part(
             "type": if assistant {"output_text"} else {"input_text"},
             "text": text.as_str()
         })),
-        CanonicalContentPart::Image(reference) => {
-            Ok(json!({"type": "input_image", "image_url": data_or_url(reference, contents)?}))
-        }
+        CanonicalContentPart::Image(reference) => Ok(openai_responses_image_part(data_or_url(
+            reference, contents,
+        )?)),
         CanonicalContentPart::File(reference) => {
             let mut payload = openai_file_payload(reference, contents)?;
             payload["type"] = Value::String("input_file".into());
@@ -1064,51 +1093,80 @@ fn responses_part(
     }
 }
 
+/// Single wire-wrapper definition for an Anthropic Messages / Bedrock Invoke image part.
+pub(super) fn anthropic_image_part(media_type: String, data: String) -> Value {
+    json!({"type": "image", "source": {
+        "type": "base64", "media_type": media_type, "data": data
+    }})
+}
+
 fn anthropic_part(
     part: &CanonicalContentPart,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     match part {
         CanonicalContentPart::Text(text) => Ok(json!({"type": "text", "text": text.as_str()})),
         CanonicalContentPart::Image(reference) => {
             let (media_type, data) = inline_base64(reference, contents)?;
-            Ok(json!({"type": "image", "source": {
-                "type": "base64", "media_type": media_type, "data": data
-            }}))
+            Ok(anthropic_image_part(media_type, data))
         }
-        CanonicalContentPart::File(reference) => match contents.get(reference)? {
-            ResolvedContent::Inline { media_type, bytes }
-                if media_type.as_str() == "application/pdf" =>
-            {
-                Ok(json!({"type": "document", "source": {
-                    "type": "base64",
-                    "media_type": "application/pdf",
-                    "data": BASE64_STANDARD.encode(bytes.expose_secret()),
-                }}))
+        CanonicalContentPart::File(reference) => {
+            if reference.media_type.as_str() == "text/plain" {
+                match contents.get_exact(reference)? {
+                    ResolvedContent::Inline { media_type, bytes }
+                        if media_type.as_str() == "text/plain" =>
+                    {
+                        let text = std::str::from_utf8(bytes.expose_secret())
+                            .map_err(|_| MappingError::InvalidUtf8)?;
+                        return Ok(json!({"type": "document", "source": {
+                            "type": "text",
+                            "media_type": "text/plain",
+                            "data": text,
+                        }}));
+                    }
+                    ResolvedContent::Inline { .. } => return Err(MappingError::UnsupportedMedia),
+                    ResolvedContent::PublicUrl { .. } => {
+                        return Err(MappingError::InlineContentRequired);
+                    }
+                }
             }
-            ResolvedContent::Inline { media_type, bytes }
-                if media_type.as_str() == "text/plain" =>
-            {
-                let text = std::str::from_utf8(bytes.expose_secret())
-                    .map_err(|_| MappingError::InvalidUtf8)?;
-                Ok(json!({"type": "document", "source": {
-                    "type": "text",
-                    "media_type": "text/plain",
-                    "data": text,
-                }}))
+            match contents.get(reference)? {
+                None if reference.media_type.as_str() == "application/pdf" => {
+                    contents.add_base64_len(reference.byte_length);
+                    Ok(json!({"type": "document", "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": "",
+                    }}))
+                }
+                None => Err(MappingError::UnsupportedMedia),
+                Some(ResolvedContent::Inline { media_type, bytes })
+                    if media_type.as_str() == "application/pdf" =>
+                {
+                    Ok(json!({"type": "document", "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": BASE64_STANDARD.encode(bytes.expose_secret()),
+                    }}))
+                }
+                Some(ResolvedContent::Inline { .. }) => Err(MappingError::UnsupportedMedia),
+                Some(ResolvedContent::PublicUrl { .. }) => Err(MappingError::InlineContentRequired),
             }
-            ResolvedContent::Inline { .. } => Err(MappingError::UnsupportedMedia),
-            ResolvedContent::PublicUrl { .. } => Err(MappingError::InlineContentRequired),
-        },
+        }
         CanonicalContentPart::Audio(_) | CanonicalContentPart::Video(_) => {
             Err(MappingError::UnsupportedInputModality)
         }
     }
 }
 
+/// Single wire-wrapper definition for a Google GenerateContent inline image part.
+pub(super) fn google_generate_image_part(media_type: &str, data: String) -> Value {
+    json!({"inlineData": {"mimeType": media_type, "data": data}})
+}
+
 fn google_part(
     part: &CanonicalContentPart,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     match part {
         CanonicalContentPart::Text(text) => Ok(json!({"text": text.as_str()})),
@@ -1116,20 +1174,32 @@ fn google_part(
         | CanonicalContentPart::Audio(reference)
         | CanonicalContentPart::Video(reference)
         | CanonicalContentPart::File(reference) => match contents.get(reference)? {
-            ResolvedContent::PublicUrl { media_type, url } => Ok(json!({"fileData": {
+            None => {
+                contents.add_base64_len(reference.byte_length);
+                Ok(google_generate_image_part(
+                    reference.media_type.as_str(),
+                    String::new(),
+                ))
+            }
+            Some(ResolvedContent::PublicUrl { media_type, url }) => Ok(json!({"fileData": {
                 "mimeType": media_type.as_str(), "fileUri": url.as_str()
             }})),
-            ResolvedContent::Inline { media_type, bytes } => Ok(json!({"inlineData": {
-                "mimeType": media_type.as_str(),
-                "data": BASE64_STANDARD.encode(bytes.expose_secret())
-            }})),
+            Some(ResolvedContent::Inline { media_type, bytes }) => Ok(google_generate_image_part(
+                media_type.as_str(),
+                BASE64_STANDARD.encode(bytes.expose_secret()),
+            )),
         },
     }
 }
 
+/// Single wire-wrapper definition for a Google Interactions inline image part.
+pub(super) fn google_interactions_image_part(media_type: &str, data: String) -> Value {
+    json!({"type": "image", "data": data, "mime_type": media_type})
+}
+
 fn interactions_part(
     part: &CanonicalContentPart,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     match part {
         CanonicalContentPart::Text(text) => Ok(json!({"type": "text", "text": text.as_str()})),
@@ -1145,27 +1215,52 @@ fn interactions_part(
                 CanonicalContentPart::Text(_) => unreachable!(),
             };
             match contents.get(reference)? {
-                ResolvedContent::PublicUrl { media_type, url } => {
+                None => {
+                    contents.add_base64_len(reference.byte_length);
+                    if kind == "image" {
+                        Ok(google_interactions_image_part(
+                            reference.media_type.as_str(),
+                            String::new(),
+                        ))
+                    } else {
+                        Ok(json!({
+                            "type": kind,
+                            "data": "",
+                            "mime_type": reference.media_type.as_str()
+                        }))
+                    }
+                }
+                Some(ResolvedContent::PublicUrl { media_type, url }) => {
                     Ok(json!({"type":kind, "uri":url.as_str(), "mime_type":media_type.as_str()}))
                 }
-                ResolvedContent::Inline { media_type, bytes } => Ok(
-                    json!({"type":kind, "data":BASE64_STANDARD.encode(bytes.expose_secret()), "mime_type":media_type.as_str()}),
-                ),
+                Some(ResolvedContent::Inline { media_type, bytes }) => {
+                    let encoded = BASE64_STANDARD.encode(bytes.expose_secret());
+                    if kind == "image" {
+                        Ok(google_interactions_image_part(media_type.as_str(), encoded))
+                    } else {
+                        Ok(json!({"type":kind, "data":encoded, "mime_type":media_type.as_str()}))
+                    }
+                }
             }
         }
     }
 }
 
+/// Single wire-wrapper definition for an AWS Bedrock Converse inline image part.
+pub(super) fn bedrock_converse_image_part(format: &str, data: String) -> Value {
+    json!({"image": {"format": format, "source": {"bytes": data}}})
+}
+
 fn bedrock_part(
     part: &CanonicalContentPart,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     match part {
         CanonicalContentPart::Text(text) => Ok(json!({"text": text.as_str()})),
         CanonicalContentPart::Image(reference) => {
             let (media_type, data) = inline_base64(reference, contents)?;
             let format = bedrock_image_format(&media_type)?;
-            Ok(json!({"image": {"format": format, "source": {"bytes": data}}}))
+            Ok(bedrock_converse_image_part(format, data))
         }
         CanonicalContentPart::File(reference) => {
             let (media_type, data) = inline_base64(reference, contents)?;
@@ -1198,7 +1293,7 @@ fn tool_text(parts: &[CanonicalContentPart]) -> String {
 fn responses_tool_output(
     request: &CanonicalModelRequest,
     parts: &[CanonicalContentPart],
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     if parts
         .iter()
@@ -1223,7 +1318,7 @@ fn responses_tool_output(
 
 fn anthropic_tool_output(
     parts: &[CanonicalContentPart],
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     if parts
         .iter()
@@ -1249,7 +1344,7 @@ fn anthropic_tool_output(
 fn google_function_response(
     request: &CanonicalModelRequest,
     message: &CanonicalMessage,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
     native_id: Option<&str>,
 ) -> Result<Value, MappingError> {
     let text = tool_text(&message.content);
@@ -1301,7 +1396,7 @@ fn uses_provider_tool_call_ids(request: &CanonicalModelRequest) -> bool {
 
 fn interactions_tool_result(
     parts: &[CanonicalContentPart],
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Vec<Value>, MappingError> {
     let mut result = parts
         .iter()
@@ -1315,7 +1410,7 @@ fn interactions_tool_result(
 
 fn bedrock_tool_result_content(
     parts: &[CanonicalContentPart],
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Vec<Value>, MappingError> {
     let mut result = parts
         .iter()
@@ -1420,9 +1515,9 @@ mod tests {
 
 fn resolved_utf8(
     reference: &ContentRef,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<String, MappingError> {
-    match contents.get(reference)? {
+    match contents.get_exact(reference)? {
         ResolvedContent::Inline { bytes, .. } => {
             String::from_utf8(bytes.expose_secret().to_vec()).map_err(|_| MappingError::InvalidUtf8)
         }
@@ -1433,9 +1528,10 @@ fn resolved_utf8(
 fn google_thought_signature(
     request: &CanonicalModelRequest,
     reference: &ContentRef,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Option<String>, MappingError> {
-    let ResolvedContent::Inline { media_type, bytes } = contents.get(reference)? else {
+    let resolved = contents.get_exact(reference)?;
+    let ResolvedContent::Inline { media_type, bytes } = resolved else {
         return Err(MappingError::InlineContentRequired);
     };
     if media_type.as_str() != "application/vnd.musteragent.legacy.provider-tool-replay+json" {
@@ -1485,15 +1581,22 @@ fn google_thought_signature(
 
 fn openai_file_payload(
     reference: &ContentRef,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     let filename = provider_filename(reference.media_type.as_str());
     Ok(match contents.get(reference)? {
-        ResolvedContent::PublicUrl { url, .. } => {
+        None => {
+            contents.add_base64_len(reference.byte_length);
+            json!({
+                "file_data": format!("data:{};base64,", reference.media_type.as_str()),
+                "filename": filename,
+            })
+        }
+        Some(ResolvedContent::PublicUrl { url, .. }) => {
             json!({"file_url": url.as_str(), "filename": filename})
         }
         // OpenAI documents `file_data` as a data URL, like image_url.
-        ResolvedContent::Inline { media_type, bytes } => json!({
+        Some(ResolvedContent::Inline { media_type, bytes }) => json!({
             "file_data": format!(
                 "data:{};base64,{}",
                 media_type.as_str(),
@@ -1507,7 +1610,7 @@ fn openai_file_payload(
 fn openai_chat_audio(
     request: &CanonicalModelRequest,
     reference: &ContentRef,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     if !has_capability(request, "multimodal_wire.openai_chat_qwen")
         && !has_capability(request, "multimodal_wire.openai_chat_volcano")
@@ -1526,7 +1629,7 @@ fn openai_chat_audio(
 fn openai_chat_video(
     request: &CanonicalModelRequest,
     reference: &ContentRef,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     if !has_capability(request, "multimodal_wire.openai_chat_qwen")
         && !has_capability(request, "multimodal_wire.openai_chat_volcano")
@@ -1541,17 +1644,22 @@ fn openai_chat_video(
 
 fn openai_responses_audio(
     reference: &ContentRef,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     let mut result = json!({
         "type": "input_audio",
         "format": media_format(reference.media_type.as_str())?,
     });
     match contents.get(reference)? {
-        ResolvedContent::PublicUrl { url, .. } => {
+        None => {
+            contents.add_base64_len(reference.byte_length);
+            result["data"] =
+                Value::String(format!("data:{};base64,", reference.media_type.as_str()));
+        }
+        Some(ResolvedContent::PublicUrl { url, .. }) => {
             result["audio_url"] = Value::String(url.as_str().to_owned());
         }
-        ResolvedContent::Inline { media_type, bytes } => {
+        Some(ResolvedContent::Inline { media_type, bytes }) => {
             result["data"] = Value::String(format!(
                 "data:{};base64,{}",
                 media_type.as_str(),
@@ -1562,7 +1670,7 @@ fn openai_responses_audio(
     Ok(result)
 }
 
-fn media_format(media_type: &str) -> Result<String, MappingError> {
+pub(super) fn media_format(media_type: &str) -> Result<String, MappingError> {
     let known = match media_type {
         "audio/mpeg" => Some("mp3"),
         "audio/wav" | "audio/x-wav" => Some("wav"),
@@ -1634,11 +1742,15 @@ fn bedrock_document_format(media_type: &str) -> Result<&'static str, MappingErro
 
 fn data_or_url(
     reference: &ContentRef,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<String, MappingError> {
     match contents.get(reference)? {
-        ResolvedContent::PublicUrl { url, .. } => Ok(url.as_str().into()),
-        ResolvedContent::Inline { media_type, bytes } => Ok(format!(
+        None => {
+            contents.add_base64_len(reference.byte_length);
+            Ok(format!("data:{};base64,", reference.media_type.as_str()))
+        }
+        Some(ResolvedContent::PublicUrl { url, .. }) => Ok(url.as_str().into()),
+        Some(ResolvedContent::Inline { media_type, bytes }) => Ok(format!(
             "data:{};base64,{}",
             media_type.as_str(),
             BASE64_STANDARD.encode(bytes.expose_secret())
@@ -1648,14 +1760,18 @@ fn data_or_url(
 
 fn inline_base64(
     reference: &ContentRef,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<(String, String), MappingError> {
     match contents.get(reference)? {
-        ResolvedContent::Inline { media_type, bytes } => Ok((
+        None => {
+            contents.add_base64_len(reference.byte_length);
+            Ok((reference.media_type.as_str().to_owned(), String::new()))
+        }
+        Some(ResolvedContent::Inline { media_type, bytes }) => Ok((
             media_type.as_str().to_owned(),
             BASE64_STANDARD.encode(bytes.expose_secret()),
         )),
-        ResolvedContent::PublicUrl { .. } => Err(MappingError::InlineContentRequired),
+        Some(ResolvedContent::PublicUrl { .. }) => Err(MappingError::InlineContentRequired),
     }
 }
 

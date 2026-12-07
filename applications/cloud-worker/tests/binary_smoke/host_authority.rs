@@ -168,12 +168,12 @@ async fn frozen_authority_survives_renewal_sigkill_and_pending_lookups() -> Resu
     smoke.wait_completed(fixture, &mut replacement).await;
     terminate(&mut replacement).await;
 
-    let encoded: Vec<u8> = sqlx::query_scalar(
-        "SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE run_id=$1",
-    )
-    .bind(fixture.run_id.into_uuid())
-    .fetch_one(&smoke.pool)
-    .await?;
+    let encoded: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &smoke.pool,
+            fixture.run_id.into_uuid(),
+        )
+        .await?;
     let snapshot = musteragent_wire::ProtobufSnapshotCodec.decode_content(&encoded)?;
     assert!(
         snapshot

@@ -65,12 +65,15 @@ use musteragent_identity::{
 use musteragent_ledger::{DomainEvent, LedgerPayload};
 use musteragent_projection::LedgerPayloadDecoder;
 use musteragent_run::RunContext;
-use musteragent_runtime_content::{ContentBatch, ContentStore, verify_content};
+use musteragent_runtime_content::{
+    ContentBatch, ContentStore, ModelImageRenditionBackfillSender, ModelImageRenditions,
+    verify_content,
+};
 use musteragent_runtime_model::{
     CanonicalContentPart, CanonicalMessage, CanonicalRole, CanonicalToolCall, JsonValue,
     ModelEvent, ModelRouteRef, ModelText, ReasoningReplay,
 };
-use musteragent_runtime_snapshot::{RuntimeSnapshotContent, SealedSnapshotCache};
+use musteragent_runtime_snapshot::RuntimeSnapshotContent;
 use musteragent_tool::{ToolEvent, ToolKey, WireName};
 use sqlx::{PgPool, Row};
 
@@ -87,6 +90,10 @@ pub struct PostgresContextMaterialSource {
     content: Arc<dyn ContentStore>,
     snapshots: Arc<dyn RuntimeSnapshotDecoder>,
     ledger_decoder: Arc<dyn LedgerPayloadDecoder>,
+    /// Optional `model-image@1` rendition index.
+    image_renditions: Option<Arc<dyn ModelImageRenditions>>,
+    /// Non-blocking backfill handle for historical images missing renditions.
+    image_rendition_backfill: Option<ModelImageRenditionBackfillSender>,
 }
 
 impl PostgresContextMaterialSource {
@@ -95,6 +102,21 @@ impl PostgresContextMaterialSource {
         source: Option<Arc<dyn musteragent_runtime_snapshot::application_catalog::ApplicationCatalogMaterialSource>>,
     ) -> Self {
         self.application_catalogs = source;
+        self
+    }
+
+    #[must_use]
+    pub fn with_image_renditions(mut self, renditions: Arc<dyn ModelImageRenditions>) -> Self {
+        self.image_renditions = Some(renditions);
+        self
+    }
+
+    #[must_use]
+    pub fn with_image_rendition_backfill(
+        mut self,
+        backfill: ModelImageRenditionBackfillSender,
+    ) -> Self {
+        self.image_rendition_backfill = Some(backfill);
         self
     }
 
@@ -114,6 +136,8 @@ impl PostgresContextMaterialSource {
             content,
             snapshots,
             ledger_decoder,
+            image_renditions: None,
+            image_rendition_backfill: None,
         }
     }
 
@@ -169,8 +193,12 @@ impl PostgresContextMaterialSource {
         admission: Option<&dyn musteragent_context::ContextBaselineAdmission>,
     ) -> Result<ContextMaterial, PostgresContextMaterialError> {
         let run_id = input.attempt.run_id;
-        let (source, dialogue_window) =
-            slow_stage(run_id, "material_run_source", self.load_run_source(input)).await?;
+        let (source, dialogue_window) = slow_stage(
+            run_id,
+            "material_run_source",
+            Box::pin(self.load_run_source(input)),
+        )
+        .await?;
         // Current Dialogue instructions/approvals need not wait for immutable
         // content and Ledger material. They are read under the Dialogue cut
         // this plan resolved with its window (read once per plan); the plan
@@ -184,12 +212,12 @@ impl PostgresContextMaterialSource {
             slow_stage(
                 run_id,
                 "material_history",
-                self.load_material_for_source(input, source, dialogue_window, admission),
+                Box::pin(self.load_material_for_source(input, source, dialogue_window, admission)),
             ),
             slow_stage(
                 run_id,
                 "material_dialogue_context",
-                self.current_dialogue_context(input, cut),
+                Box::pin(self.current_dialogue_context(input, cut)),
             ),
         )?;
         material.agent_instructions = dialogue.instructions;
@@ -210,40 +238,20 @@ impl PostgresContextMaterialSource {
         load_latest_model_action_rejection(&self.pool, tenant_id, run_id).await
     }
 
-    /// The fenced Run row names the sealed Snapshot digest. Decoded content is
-    /// shared process-wide by `(id, digest)`; bytes are read, hashed, decoded
-    /// and sealed-validated only on the first step that needs them.
+    /// The fenced Run row names the sealed Snapshot; the store decodes it at
+    /// most once per process.
     async fn sealed_runtime_snapshot(
         &self,
-        tenant_id: TenantId,
-        runtime_snapshot_id: RuntimeSnapshotId,
-        content_hash: Sha256,
+        reference: musteragent_runtime_snapshot::SealedSnapshotRef,
     ) -> Result<Arc<RuntimeSnapshotContent>, PostgresContextMaterialError> {
-        let cache = SealedSnapshotCache::global();
-        if let Some(snapshot) = cache.get(runtime_snapshot_id, content_hash) {
-            return Ok(snapshot);
-        }
-        let encoded_snapshot: Vec<u8> = sqlx::query_scalar(
-            "SELECT encoded_snapshot
-             FROM capability.runtime_snapshots
-             WHERE runtime_snapshot_id = $1
-               AND tenant_id = $2",
-        )
-        .bind(runtime_snapshot_id.into_uuid())
-        .bind(tenant_id.into_uuid())
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(PostgresContextMaterialError::CorruptState)?;
-        if Sha256::digest(&encoded_snapshot) != content_hash {
-            return Err(PostgresContextMaterialError::CorruptState);
-        }
-        let snapshot = self
-            .snapshots
-            .decode_runtime_snapshot(&encoded_snapshot)
-            .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-        cache
-            .admit(runtime_snapshot_id, content_hash, snapshot)
-            .map_err(|_| PostgresContextMaterialError::CorruptState)
+        let mut connection = self.pool.acquire().await?;
+        crate::load_sealed_snapshot(&mut connection, self.snapshots.as_ref(), reference)
+            .await
+            .map(|sealed| sealed.shared_content())
+            .map_err(|error| match error {
+                crate::SnapshotStoreError::Database(error) => error.into(),
+                _ => PostgresContextMaterialError::CorruptState,
+            })
     }
 
     /// Read the admitted run identity under the current worker lease fence.
@@ -259,7 +267,15 @@ impl PostgresContextMaterialSource {
     async fn load_fenced_header(
         &self,
         attempt: &musteragent_run::AttemptContext,
-    ) -> Result<(RunContext, Sha256, ConversationSeq, u64), PostgresContextMaterialError> {
+    ) -> Result<
+        (
+            RunContext,
+            musteragent_runtime_snapshot::SealedSnapshotRef,
+            ConversationSeq,
+            u64,
+        ),
+        PostgresContextMaterialError,
+    > {
         let row = sqlx::query(
             "SELECT run.tenant_id, run.conversation_id, run.activity_id,
                     run.activity_kind, run.executor_participant_id,
@@ -269,7 +285,7 @@ impl PostgresContextMaterialSource {
                     run.control_device_id, run.execution_home_kind,
                     run.execution_device_id,
                     run.home_epoch::text AS home_epoch,
-                    run.runtime_snapshot_id, snapshot.content_hash,
+                    run.runtime_snapshot_id, snapshot.content_hash, snapshot.body_sha256,
                     run.admitted_sequence::text AS admitted_sequence,
                     stream.last_sequence::text AS ledger_head
              FROM runtime.runs AS run
@@ -345,11 +361,17 @@ impl PostgresContextMaterialSource {
             .map_err(|_| PostgresContextMaterialError::CorruptState)?,
             runtime_snapshot_id: id(row.try_get("runtime_snapshot_id")?)?,
         };
+        let reference =
+            crate::sealed_snapshot_ref(run_context.tenant_id, &row, crate::SnapshotColumns::PLAIN)
+                .map_err(|_| PostgresContextMaterialError::CorruptState)?;
+        if reference.content_hash != content_hash {
+            return Err(PostgresContextMaterialError::CorruptState);
+        }
         let admitted_sequence = parse_u64(row.try_get("admitted_sequence")?)?;
         let ledger_head = parse_u64(row.try_get("ledger_head")?)?;
         let admitted_sequence = ConversationSeq::new(admitted_sequence)
             .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-        Ok((run_context, content_hash, admitted_sequence, ledger_head))
+        Ok((run_context, reference, admitted_sequence, ledger_head))
     }
 
     async fn load_run_source(
@@ -359,17 +381,14 @@ impl PostgresContextMaterialSource {
         if let Some(preparation) = &self.preparation {
             preparation.require(input)?;
         }
-        let (run_context, content_hash, admitted_sequence, ledger_head) =
+        let (run_context, reference, admitted_sequence, ledger_head) =
             self.load_fenced_header(&input.attempt).await?;
-        let tenant_id = run_context.tenant_id;
         let activity_kind = run_context.activity_kind;
         let parent_run_id = run_context.parent_run_id;
         let ledger_cutoff = ledger_head;
-        let sealed = self
-            .sealed_runtime_snapshot(tenant_id, run_context.runtime_snapshot_id, content_hash)
-            .await?;
+        let sealed = self.sealed_runtime_snapshot(reference).await?;
         let snapshot = match &self.preparation {
-            Some(preparation) => preparation.snapshot(content_hash, sealed)?,
+            Some(preparation) => preparation.snapshot(reference.content_hash, sealed)?,
             None => sealed,
         };
         let mut source = RunSource {
@@ -804,12 +823,15 @@ fn map_attachment_error(error: AttachmentMaterializationError) -> PostgresContex
 struct LedgerFacts {
     approval_observations: musteragent_context::ApprovalContextCollector,
     context_capacity_exceeded: bool,
+    context_capacity_cause: Option<musteragent_context::ContextCapacityCause>,
+    inline_content_unavailable: bool,
     model_recovery: Option<InvocationId>,
     failed_primary: Option<InvocationId>,
     primary_invocation_id: Option<InvocationId>,
     retry_source_message_id: Option<MessageId>,
     consumed_control_cuts: BTreeMap<MessageId, (ConversationSeq, musteragent_run::RunControlKind)>,
     messages: BTreeMap<MessageId, MessageSource>,
+    attachment_display_names: BTreeMap<ContentId, String>,
     retracted_messages: BTreeSet<MessageId>,
     retracted_runs: BTreeSet<RunId>,
     model_completions: BTreeMap<InvocationId, ModelCompletionSource>,
@@ -965,8 +987,27 @@ impl LedgerFacts {
             DomainEvent::Run(musteragent_run::RunEvent::RetryScheduled { error, .. })
                 if run_id == Some(target_run_id) && error.retryable =>
             {
-                self.context_capacity_exceeded =
-                    error.code == musteragent_runtime_contract::ErrorCode::ModelContextExceeded;
+                // Preserve an active capacity cause across unrelated transient
+                // retries (e.g., a 503 during compaction after a 413 or
+                // context-window overflow). Only a newly started Primary
+                // invocation clears the active capacity-recovery state.
+                match error.code {
+                    musteragent_runtime_contract::ErrorCode::ModelContextExceeded => {
+                        self.context_capacity_cause =
+                            Some(musteragent_context::ContextCapacityCause::ContextWindowExceeded);
+                        self.context_capacity_exceeded = true;
+                    }
+                    musteragent_runtime_contract::ErrorCode::RequestTooLarge => {
+                        self.context_capacity_cause =
+                            Some(musteragent_context::ContextCapacityCause::RequestBodyTooLarge);
+                        self.context_capacity_exceeded = true;
+                    }
+                    musteragent_runtime_contract::ErrorCode::ResourceFileUnavailable
+                    | musteragent_runtime_contract::ErrorCode::ContentIntegrityFailed => {
+                        self.inline_content_unavailable = true;
+                    }
+                    _ => {}
+                }
                 self.model_recovery = self.failed_primary;
             }
             DomainEvent::Run(musteragent_run::RunEvent::RecoveryRequested { .. })
@@ -980,6 +1021,8 @@ impl LedgerFacts {
                 ..
             }) if run_id == Some(target_run_id) => {
                 self.context_capacity_exceeded = false;
+                self.context_capacity_cause = None;
+                self.inline_content_unavailable = false;
                 self.model_recovery = None;
                 self.failed_primary = None;
                 self.primary_invocation_id = Some(invocation_id);
@@ -1112,6 +1155,14 @@ impl LedgerFacts {
                     return Err(PostgresContextMaterialError::CorruptState);
                 }
                 let (role, system_notice) = canonical_role(role);
+                let mut attachments = Vec::with_capacity(attachment_refs.len());
+                for reference in attachment_refs {
+                    self.attachment_display_names.insert(
+                        reference.content_ref.content_id,
+                        reference.display_name.as_str().to_owned(),
+                    );
+                    attachments.push(reference.content_ref);
+                }
                 self.messages.insert(
                     message_id,
                     MessageSource {
@@ -1123,10 +1174,7 @@ impl LedgerFacts {
                         system_notice,
                         partial_reason: None,
                         content_ref,
-                        attachments: attachment_refs
-                            .into_iter()
-                            .map(|reference| reference.content_ref)
-                            .collect(),
+                        attachments,
                         branch_id: self.active_branch_id,
                     },
                 );
@@ -1208,6 +1256,14 @@ impl LedgerFacts {
                     return Err(PostgresContextMaterialError::CorruptState);
                 }
                 let (role, system_notice) = canonical_role(role);
+                let mut attachments = Vec::with_capacity(attachment_refs.len());
+                for reference in attachment_refs {
+                    self.attachment_display_names.insert(
+                        reference.content_ref.content_id,
+                        reference.display_name.as_str().to_owned(),
+                    );
+                    attachments.push(reference.content_ref);
+                }
                 self.messages.insert(
                     message_id,
                     MessageSource {
@@ -1219,10 +1275,7 @@ impl LedgerFacts {
                         system_notice,
                         partial_reason: None,
                         content_ref,
-                        attachments: attachment_refs
-                            .into_iter()
-                            .map(|reference| reference.content_ref)
-                            .collect(),
+                        attachments,
                         branch_id: self.active_branch_id,
                     },
                 );
@@ -1287,6 +1340,7 @@ impl LedgerFacts {
                         ToolTerminalSource {
                             sequence,
                             record_id,
+                            run_id,
                             outcome: ToolTerminalSourceKind::Indeterminate {
                                 diagnostic_result_ref,
                                 reason,
@@ -1309,6 +1363,7 @@ impl LedgerFacts {
                 invocation_id,
                 result_ref,
                 result_hash,
+                authorized_content,
                 ..
             }) => {
                 if result_ref.sha256 != result_hash
@@ -1319,7 +1374,11 @@ impl LedgerFacts {
                             ToolTerminalSource {
                                 sequence,
                                 record_id,
-                                outcome: ToolTerminalSourceKind::Succeeded { result_ref },
+                                run_id,
+                                outcome: ToolTerminalSourceKind::Succeeded {
+                                    result_ref,
+                                    authorized_content,
+                                },
                                 branch_id: self.active_branch_id,
                             },
                         )
@@ -1355,6 +1414,7 @@ impl LedgerFacts {
                         ToolTerminalSource {
                             sequence,
                             record_id,
+                            run_id,
                             outcome: ToolTerminalSourceKind::Failed {
                                 diagnostic_result_ref,
                             },
@@ -1379,6 +1439,7 @@ impl LedgerFacts {
                         ToolTerminalSource {
                             sequence,
                             record_id,
+                            run_id,
                             outcome: ToolTerminalSourceKind::Cancelled,
                             branch_id: self.active_branch_id,
                         },
@@ -1637,10 +1698,13 @@ fn application_material_error(
 
 /// Logs a Context material stage in production when it is slow enough to
 /// explain a slow plan; no material, only the stage name and its duration.
+/// The stage is a heap future: this wrapper keeps its operation and a moved
+/// copy, and an unoptimized build copies an inline stage into the poll frame
+/// of every stage around it.
 async fn slow_stage<T>(
     run_id: RunId,
     stage: &'static str,
-    operation: impl std::future::Future<Output = T>,
+    operation: musteragent_runtime_contract::ApplicationFuture<'_, T>,
 ) -> T {
     let started = std::time::Instant::now();
     let value = operation.await;

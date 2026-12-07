@@ -362,6 +362,7 @@ pub(super) async fn run_context_compaction_restarts_deterministically_with_fileo
             )),
             Arc::new(CanonicalJsonContextCodec),
             compactor.clone(),
+            Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
         )
     };
     let input = ContextPlanInput {

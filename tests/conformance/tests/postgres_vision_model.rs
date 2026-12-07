@@ -79,6 +79,7 @@ impl ModelProvider for PartialVisionProvider {
                     retryable: true,
                     retry_after_ms: None,
                     diagnostic_ref: None,
+                    encoded_body_bytes: None,
                 },
             )),
             other => other,
@@ -146,6 +147,7 @@ async fn successful_vision_commits_response_usage_and_audit_before_returning() {
         stream_budget: RunExecutionPolicySnapshot::production_defaults().model_stream,
         images: vec![VisionModelImage {
             image_ref,
+            source_content_id: None,
             label: Some("test_image".into()),
         }],
         question: "描述图片".into(),
@@ -210,6 +212,7 @@ async fn successful_vision_commits_response_usage_and_audit_before_returning() {
                     retryable: true,
                     retry_after_ms: Some(180_000),
                     diagnostic_ref: None,
+                    encoded_body_bytes: None,
                 },
             ))),
             PostgresModelInvocationStore::new(pool.clone(), keys.clone()),
@@ -294,6 +297,8 @@ async fn successful_vision_commits_response_usage_and_audit_before_returning() {
 
 #[path = "postgres_vision_model/activity.rs"]
 mod activity;
+#[path = "postgres_vision_model/media_budget.rs"]
+mod media_budget;
 #[tokio::test]
 async fn progressing_auxiliary_vision_outlives_idle_windows_and_commits_usage_with_liveness() {
     activity::vision_uses_shared_supervision(false).await;

@@ -60,7 +60,7 @@ impl PostgresFencedExecutionLivenessJournal {
             )
         };
         if current != result.next {
-            self.commit(tx, &state, owner, Some(&current), &result.next)
+            self.commit(tx, &state, owner, Some(&current), &result.next, None)
                 .await?;
         } else {
             tx.rollback().await?;

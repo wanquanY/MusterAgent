@@ -9,7 +9,9 @@ use musteragent_execution_liveness::{
 use musteragent_runtime_contract::{
     ApplicationFuture, ErrorCode, execution_liveness::ExecutionBinding,
 };
-use musteragent_runtime_model::{ModelExecution, validate_model_execution_binding};
+use musteragent_runtime_model::{
+    ModelCallObservationHandle, ModelExecution, validate_model_execution_binding,
+};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +22,7 @@ pub(super) struct DirectModelExecution<'provider> {
     annotations: musteragent_runtime_model::ModelRequestAnnotations,
     preflight_called: bool,
     control: Arc<ModelControl>,
+    observation: ModelCallObservationHandle,
 }
 impl<'provider> DirectModelExecution<'provider> {
     pub(super) fn new(
@@ -52,6 +55,7 @@ impl<'provider> DirectModelExecution<'provider> {
             annotations: Default::default(),
             preflight_called: false,
             control: ModelControl::new(binding),
+            observation: ModelCallObservationHandle::new(),
         }
     }
 }
@@ -88,9 +92,12 @@ impl<'provider> ModelExecution<'provider> for DirectModelExecution<'provider> {
             Ok(())
         })
     }
+    fn observation_handle(&self) -> Option<ModelCallObservationHandle> {
+        Some(self.observation.clone())
+    }
     fn into_stream(self: Box<Self>) -> ModelEventStream<'provider> {
         Box::pin(stream! {
-            let Self { provider, request, prepared, control, .. } = *self;
+            let Self { provider, request, prepared, control, observation, .. } = *self;
             let _work = match control.begin_work() {
                 Ok(work) => work,
                 Err(error) => { yield Err(error); return; }
@@ -99,7 +106,10 @@ impl<'provider> ModelExecution<'provider> for DirectModelExecution<'provider> {
                 yield Err(protocol_error());
                 return;
             };
-            let mut inner = provider.stream_prepared(request, prepared, Some(control.clone()));
+            if let Some(segments) = prepared.wire_segments.clone() {
+                let _ = observation.record_wire_segments(segments);
+            }
+            let mut inner = provider.stream_prepared(request, prepared, Some(control.clone()), Some(observation));
             loop {
                 let next = tokio::select! {
                     biased;

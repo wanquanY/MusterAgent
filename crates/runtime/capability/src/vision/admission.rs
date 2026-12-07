@@ -11,6 +11,7 @@ pub struct VisionAdmissionBasis<'a> {
     pub arguments: &'a serde_json::Value,
     pub authorized_content: &'a [ContentRef],
     pub task_context_refs: &'a [ContentRef],
+    pub sizer: &'a dyn EncodedRequestSizer,
 }
 
 pub async fn validate_vision_admission(
@@ -54,24 +55,65 @@ pub async fn validate_vision_admission(
             .ok_or(VisionCapabilityError::UnauthorizedContent)?;
         images.push(VisionModelImage {
             image_ref: reference.clone(),
+            source_content_id: None,
             label: image.label.clone(),
         });
     }
+
+    let task_context =
+        load_task_context(content, invocation.tenant_id, basis.task_context_refs).await?;
+
     let mut predecessors = Vec::new();
     for (ordinal, previous) in basis.earlier_models.iter().enumerate() {
-        match candidate_partitions(previous, &images, &input) {
+        let previous_context = candidate_context(basis.context, previous, ordinal)?;
+        let previous_probe = VisionModelInvocation {
+            capture_provider_failure: false,
+            invocation_context: previous_context.clone(),
+            model: (*previous).clone(),
+            stream_budget: basis.stream_budget,
+            images: Vec::new(),
+            question: input.question.clone(),
+            detail: input.detail,
+            analysis_mode: input.analysis_mode,
+            task_context: task_context.clone(),
+        };
+        match budget::partition_auxiliary_images(
+            previous,
+            &previous_probe,
+            &images,
+            &input,
+            basis.sizer,
+        )
+        .await
+        {
             Ok(_) => {
-                let previous_context = candidate_context(basis.context, previous, ordinal)?;
                 let hash = musteragent_model::SignedModelRouteHash::digest(&previous.route)
                     .map_err(|_| VisionCapabilityError::AuxiliaryRouteInvalid)?;
                 predecessors.push((previous_context.invocation_id, hash));
             }
-            Err(VisionCapabilityError::InputLimit | VisionCapabilityError::JointInputLimit) => {}
+            Err(
+                VisionCapabilityError::InputLimit { .. }
+                | VisionCapabilityError::JointInputLimit { .. },
+            ) => {}
             Err(error) => return Err(error),
         }
     }
-    let partitions = candidate_partitions(basis.model, &images, &input)?;
+
     let candidate = candidate_context(basis.context, basis.model, basis.earlier_models.len())?;
+    let probe = VisionModelInvocation {
+        capture_provider_failure: false,
+        invocation_context: candidate.clone(),
+        model: basis.model.clone(),
+        stream_budget: basis.stream_budget,
+        images: Vec::new(),
+        question: input.question.clone(),
+        detail: input.detail,
+        analysis_mode: input.analysis_mode,
+        task_context: task_context.clone(),
+    };
+    let partitions =
+        budget::partition_auxiliary_images(basis.model, &probe, &images, &input, basis.sizer)
+            .await?;
     let mut selected = None;
     for (index, partition) in partitions.iter().enumerate() {
         let context = partition_invocation_context(&candidate, index)?;
@@ -81,8 +123,6 @@ pub async fn validate_vision_admission(
         }
     }
     let (context, partition) = selected.ok_or(VisionCapabilityError::InvalidInput)?;
-    let task_context =
-        load_task_context(content, invocation.tenant_id, basis.task_context_refs).await?;
     let request = VisionModelInvocation {
         capture_provider_failure: false,
         invocation_context: context,

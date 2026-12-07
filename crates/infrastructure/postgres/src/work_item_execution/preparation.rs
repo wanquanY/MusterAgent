@@ -1,6 +1,5 @@
 use super::*;
 use musteragent_capability::CapabilityEntitlement;
-use musteragent_content_ref::Sha256;
 
 pub(super) async fn load(
     tx: &mut PgConnection,
@@ -165,20 +164,21 @@ pub(super) async fn load(
         // The immutable ceiling is reconstructed from the actual admitted source
         // snapshot, with exact invocation/run/owner provenance. Reservation data alone
         // cannot invent a capability or cross an Agent boundary.
-        let snapshot=sqlx::query("SELECT s.source_intent_id AS execution_source_intent_id,snap.encoded_snapshot,snap.content_hash FROM capability.runtime_snapshots snap JOIN tool.tool_invocations i ON i.tenant_id=snap.tenant_id AND i.run_id=snap.run_id JOIN agent.dialogue_sessions s ON s.tenant_id=snap.tenant_id AND s.conversation_id=snap.conversation_id WHERE snap.runtime_snapshot_id=$1 AND snap.tenant_id=$2 AND snap.run_id=$3 AND i.invocation_id=$4 AND s.owner_id=$5 AND s.agent_id=$6 AND (s.subject_kind='intent' OR (s.subject_kind='work_item_report' AND s.work_item_id=$7))")
+        let snapshot=sqlx::query("SELECT s.source_intent_id AS execution_source_intent_id,snap.runtime_snapshot_id,snap.content_hash,snap.body_sha256 FROM capability.runtime_snapshots snap JOIN tool.tool_invocations i ON i.tenant_id=snap.tenant_id AND i.run_id=snap.run_id JOIN agent.dialogue_sessions s ON s.tenant_id=snap.tenant_id AND s.conversation_id=snap.conversation_id WHERE snap.runtime_snapshot_id=$1 AND snap.tenant_id=$2 AND snap.run_id=$3 AND i.invocation_id=$4 AND s.owner_id=$5 AND s.agent_id=$6 AND (s.subject_kind='intent' OR (s.subject_kind='work_item_report' AND s.work_item_id=$7))")
  .bind(source_snapshot_id.into_uuid()).bind(request.actor.tenant_id.into_uuid()).bind(source_run_id.into_uuid()).bind(source_invocation_id.into_uuid()).bind(request.actor.principal_id.into_uuid()).bind(scope.agent_id.into_uuid()).bind(request.work_item_id.into_uuid()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(DialogueStoreError::Unavailable)?;
-        let bytes: Vec<u8> = snapshot.try_get("encoded_snapshot").map_err(db)?;
-        if Sha256::digest(&bytes).into_bytes().as_slice()
-            != snapshot
-                .try_get::<Vec<u8>, _>("content_hash")
-                .map_err(db)?
-                .as_slice()
-        {
-            return Err(DialogueStoreError::Corrupt);
-        }
-        let source = decoder
-            .decode_runtime_snapshot(&bytes)
-            .map_err(|_| DialogueStoreError::Corrupt)?;
+        let reference = crate::sealed_snapshot_ref(
+            request.actor.tenant_id,
+            &snapshot,
+            crate::SnapshotColumns::PLAIN,
+        )
+        .map_err(|_| DialogueStoreError::Corrupt)?;
+        let sealed = crate::load_sealed_snapshot(tx, decoder, reference)
+            .await
+            .map_err(|error| match error {
+                crate::SnapshotStoreError::Database(error) => db(error),
+                _ => DialogueStoreError::Corrupt,
+            })?;
+        let source = sealed.content();
         let capabilities = source
             .capabilities
             .iter()

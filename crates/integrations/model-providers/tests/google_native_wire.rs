@@ -193,3 +193,109 @@ async fn provider_continuation_proof_cannot_expand_an_ordinary_admitted_request(
         );
     }
 }
+
+#[tokio::test]
+async fn google_continuation_413_records_continuation_body_bytes() {
+    use axum::{body::Bytes, http::StatusCode, response::IntoResponse};
+    use musteragent_runtime_model::ProviderErrorCode;
+
+    for format in [
+        ApiFormat::GoogleGenerateContent,
+        ApiFormat::GoogleInteractions,
+    ] {
+        let recorded_lengths = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let lengths_for_handler = recorded_lengths.clone();
+        let router = Router::new().route(
+            "/generate",
+            post(move |body: Bytes| {
+                let lengths = lengths_for_handler.clone();
+                async move {
+                    let hop = {
+                        let mut guard = lengths.lock().expect("lengths lock");
+                        guard.push(body.len() as u64);
+                        guard.len()
+                    };
+                    if hop == 2 {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            [("content-type", "application/json")],
+                            r#"{"error":{"message":"continuation body too large"}}"#.to_owned(),
+                        )
+                            .into_response();
+                    }
+                    if format == ApiFormat::GoogleGenerateContent {
+                        let value = json!({
+                            "responseId": "hop-1",
+                            "candidates": [{
+                                "content": {"role": "model", "parts": [{"text": "first"}]},
+                                "finishReason": "CONTINUATION",
+                                "continuationToken": "hop-proof-413-distinct-length"
+                            }],
+                            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12}
+                        });
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            format!("data: {value}\n\n"),
+                        )
+                            .into_response()
+                    } else {
+                        let interaction = json!({
+                            "id": "hop-1",
+                            "status": "requires_continuation",
+                            "continuation_token": "hop-proof-413-distinct-length",
+                            "usage": {"total_input_tokens": 10, "total_output_tokens": 2, "total_tokens": 12}
+                        });
+                        let body = format!(
+                            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\n",
+                            json!({"event_type":"interaction.created","interaction":{"id":"hop-1","status":"in_progress"}}),
+                            json!({"event_type":"step.start","index":0,"step":{"type":"model_output"}}),
+                            json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":"first"}}),
+                            json!({"event_type":"interaction.completed","interaction":interaction})
+                        );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            body,
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve");
+        });
+        let provider = support::provider(&format!("http://{address}/generate"), format);
+        let mut request = support::request(format);
+        request.route.context_window = NonZeroU64::new(1_048_576).expect("ctx");
+        request.route.max_output_tokens = NonZeroU64::new(262_144).expect("out");
+        request.max_output_tokens = request.route.max_output_tokens;
+        request
+            .route
+            .capabilities
+            .insert(DottedKey::new("usage_aggregates_requests").expect("cap"));
+        let events = provider.stream(request).collect::<Vec<_>>().await;
+        server.abort();
+        let error = events
+            .into_iter()
+            .find_map(Result::err)
+            .expect("continuation hop must return 413 error");
+        let lengths = recorded_lengths.lock().expect("lengths lock");
+        assert_eq!(lengths.len(), 2, "{format:?} should have sent 2 hops");
+        assert_ne!(
+            lengths[0], lengths[1],
+            "{format:?} continuation body length should differ from initial request length"
+        );
+        assert_eq!(error.safe_code, ProviderErrorCode::RequestTooLarge);
+        assert_eq!(
+            error.encoded_body_bytes,
+            Some(lengths[1]),
+            "{format:?} 413 must carry the continuation body's own encoded size"
+        );
+    }
+}

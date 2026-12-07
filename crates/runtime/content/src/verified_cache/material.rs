@@ -1,5 +1,5 @@
-//! Typed derived material shares the byte cache's budget, LRU and deletion
-//! generation. Owners must use complete dependency fingerprints and perform
+//! Typed derived material shares the byte cache's budget, LRU and tenant
+//! fences. Owners must use complete dependency fingerprints and perform
 //! current source authorization before lookup, exactly as for raw bytes.
 use super::*;
 
@@ -17,14 +17,13 @@ impl VerifiedContentCache {
         purpose: &'static str,
         digest: Sha256,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, ContentCacheError> {
-        use std::hash::{Hash, Hasher};
         let key = material_key::<T>(read, purpose, digest)?;
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut hash = DefaultHasher::new();
         key.hash(&mut hash);
         let guard = self.decode_locks[hash.finish() as usize % self.decode_locks.len()]
             .lock()
             .await;
-        self.lock()?.check_read(read)?;
+        drop(self.admitted(read)?);
         Ok(guard)
     }
 
@@ -34,12 +33,18 @@ impl VerifiedContentCache {
         purpose: &'static str,
         digest: Sha256,
     ) -> Result<Option<Arc<T>>, ContentCacheError> {
-        let mut state = self.lock()?;
-        state.check_read(read)?;
         let key = material_key::<T>(read, purpose, digest)?;
-        match state.get(&key) {
+        let _fences = self.admitted(read)?;
+        let found = self.entries.as_ref().and_then(|entries| entries.get(&key));
+        let counter = if found.is_some() {
+            &self.material_hits
+        } else {
+            &self.material_misses
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        match found.as_deref() {
             None => Ok(None),
-            Some(CacheValue::Material(value)) => value
+            Some(CacheValue::Material(value)) => Arc::clone(value)
                 .downcast::<T>()
                 .map(Some)
                 .map_err(|_| ContentStoreError::Invariant.into()),
@@ -68,25 +73,20 @@ impl VerifiedContentCache {
             .retained_bytes()
             .checked_add(ENTRY_OVERHEAD_BYTES)
             .ok_or(ContentStoreError::TooLarge)?;
-        let mut state = self.lock()?;
-        state.check_read(read)?;
         let key = material_key::<T>(read, purpose, digest)?;
-        if !self.admits(&state, weight) {
+        let _fences = self.admitted(read)?;
+        let Some(entries) = &self.entries else {
             return Ok(value);
-        }
-        let retained = state.publish(
-            key,
-            CacheValue::Material(value),
-            weight,
-            self.max_entries,
-            self.max_bytes,
-        )?;
-        let CacheValue::Material(retained) = retained else {
-            return Err(ContentStoreError::Invariant.into());
         };
-        retained
-            .downcast::<T>()
-            .map_err(|_| ContentStoreError::Invariant.into())
+        match entries
+            .insert(key, CacheValue::Material(value), weight)
+            .as_ref()
+        {
+            CacheValue::Material(retained) => Arc::clone(retained)
+                .downcast::<T>()
+                .map_err(|_| ContentStoreError::Invariant.into()),
+            CacheValue::Bytes(_) => Err(ContentStoreError::Invariant.into()),
+        }
     }
 }
 

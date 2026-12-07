@@ -76,7 +76,7 @@ async fn scenario(cancel: bool, restart: bool, handoff: Handoff) {
         Arc::new(initial.policy().clone()),
     )
     .await;
-    sqlx::query("UPDATE capability.runtime_snapshots SET schema_version=$1,content_hash=$2,encoded_snapshot=$3 WHERE runtime_snapshot_id=$4")
+    sqlx::query("WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $2, $3, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$4 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version = $1, content_hash = $2, body_sha256 = $2, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id=$4")
         .bind(snapshot.content.schema_version.as_str()).bind(snapshot.content_hash.into_bytes().to_vec())
         .bind(&snapshot.encoded_content).bind(fixture.runtime_snapshot_id.into_uuid()).execute(&pool).await.expect("full Snapshot");
     let bare = super::support::bare_loop_journal(
@@ -581,6 +581,7 @@ async fn scenario(cancel: bool, restart: bool, handoff: Handoff) {
                     recovery_policy:
                         musteragent_runtime_snapshot::RecoveryPolicySnapshot::production_default(),
                     retry_after_ms: None,
+                    rejected_encoded_body_bytes: None,
                     resolution: musteragent_loop::ModelFailureResolution::RetryNewAttempt,
                 }
             )
@@ -1062,6 +1063,7 @@ async fn scenario(cancel: bool, restart: bool, handoff: Handoff) {
             retryable: true,
         },
         retry_after_ms: None,
+        rejected_encoded_body_bytes: None,
         resolution: musteragent_loop::ModelFailureResolution::RetryNewAttempt,
     };
     assert_eq!(unknown_commit.observation, durable_observation);
@@ -1176,8 +1178,8 @@ async fn scenario(cancel: bool, restart: bool, handoff: Handoff) {
                 },
             )
             .await
-            .expect("successor seals original closed model without endless lease reclaim");
-        assert!(recovered.replacement_attempt_scheduled);
+            .expect("successor seals original closed model and continues on the same Attempt");
+        assert!(!recovered.replacement_attempt_scheduled);
         recovered.checkpoint
     } else {
         journal
@@ -1204,7 +1206,7 @@ async fn scenario(cancel: bool, restart: bool, handoff: Handoff) {
             .fetch_one(&pool)
             .await
             .expect("model status");
-    assert_eq!(model_status, 3);
+    assert_eq!(model_status, if restart { 4 } else { 3 });
 }
 
 async fn count(pool: &sqlx::PgPool) -> i64 {

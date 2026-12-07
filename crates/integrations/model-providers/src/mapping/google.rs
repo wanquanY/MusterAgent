@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 pub(super) fn google_generate(
     request: &CanonicalModelRequest,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     let mut messages = Vec::new();
     let mut native_call_ids = BTreeSet::<String>::new();
@@ -123,7 +123,7 @@ pub(super) fn google_generate(
 
 pub(super) fn google_interactions(
     request: &CanonicalModelRequest,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     let mut input = Vec::new();
     let mut native_call_ids = BTreeSet::<String>::new();

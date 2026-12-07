@@ -366,8 +366,6 @@ pub enum LivenessError {
     RecoveryProofMismatch,
     #[error("the committed recovery verification window expired")]
     RecoveryWindowExpired,
-    #[error("recovery verification is still pending in the same clock epoch")]
-    RecoveryStillPending,
     #[error("persisted liveness checkpoint violates the closed contract")]
     InvalidCheckpoint,
     #[error("execution scope, operation, producer or owner does not match")]
@@ -396,6 +394,10 @@ pub enum LivenessError {
     SourceNotAdmitted,
     #[error("replayed evidence cannot renew current execution")]
     ReplayCannotRenew,
+    /// A stopped operation still holds the resource this one would occupy
+    /// (`HeldResource`); the start may succeed once that stop closes.
+    #[error("a stopping operation still holds this workspace")]
+    ResourceStillStopping,
     #[error("observation exceeded its admitted delivery lag")]
     StaleObservation,
     #[error("observation belongs to a previous execution phase")]

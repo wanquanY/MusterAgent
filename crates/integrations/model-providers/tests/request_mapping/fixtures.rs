@@ -187,6 +187,7 @@ pub(super) fn request(format: ApiFormat) -> CanonicalModelRequest {
                 .model_stream,
         max_output_tokens: non_zero(256),
         temperature: None,
+        effective_max_body_bytes: None,
     }
 }
 

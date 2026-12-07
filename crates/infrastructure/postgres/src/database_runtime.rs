@@ -1,5 +1,6 @@
 use std::str::FromStr as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use musteragent_telemetry::{
@@ -35,6 +36,19 @@ pub const LIVENESS_PROBE_AFTER_IDLE: Duration = Duration::from_secs(1);
 /// and extra round trips to re-prepare statements. 384 holds the full working
 /// set with headroom.
 pub const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 384;
+/// Planning policy every governed connection sets in its session.
+///
+/// PostgreSQL switches a named prepared statement to a cached generic plan
+/// after five executions when the generic plan's estimate looks no worse.
+/// For the Runtime's tenant- and conversation-scoped statements that estimate
+/// is blind to the bound values, so latency ends up depending on a
+/// connection's statement history. Every governed connection plans each
+/// execution with its own parameters; parsing stays cached in the prepared
+/// statement.
+pub const PLAN_CACHE_MODE: &str = "force_custom_plan";
+/// A governed transaction that waited this long for a connection is logged
+/// with `db.acquire_us`: the pool was saturated, not the database slow.
+pub const SLOW_ACQUIRE_WAIT: Duration = Duration::from_millis(20);
 const POSTGRES_APPLICATION_NAME_MAX_BYTES: usize = 63;
 const POSTGRES_APPLICATION_NAME_HASH_BYTES: usize = 16;
 
@@ -86,16 +100,79 @@ impl PostgresTransactionObserver for TracingTransactionObserver {
     }
 }
 
+/// Which work a governed pool serves.
+///
+/// A process whose background work would otherwise compete with its
+/// foreground work for a handful of connections gives it a pool of its own:
+/// the Worker's request pool serves foreground claims, gates and heartbeats,
+/// while its maintenance pool serves background loops.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum PostgresPoolClass {
+    Request,
+    Maintenance,
+}
+
+impl PostgresPoolClass {
+    /// The closed `db.pool` log value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Maintenance => "maintenance",
+        }
+    }
+}
+
+/// Cumulative wait of the governed transactions of one pool for a connection.
+///
+/// Measured where the transaction kernel takes the connection, so it covers
+/// every governed Unit of Work; an autocommit statement executed directly on
+/// [`PostgresDatabaseRuntime::pool`] borrows inside the driver and is not
+/// counted.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct PostgresAcquireWait {
+    pub acquisitions: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+#[derive(Debug, Default)]
+struct AcquireWaitMeter {
+    acquisitions: AtomicU64,
+    total_us: AtomicU64,
+    max_us: AtomicU64,
+}
+
+impl AcquireWaitMeter {
+    fn record(&self, waited_us: u64) {
+        self.acquisitions.fetch_add(1, Ordering::Relaxed);
+        self.total_us.fetch_add(waited_us, Ordering::Relaxed);
+        self.max_us.fetch_max(waited_us, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> PostgresAcquireWait {
+        PostgresAcquireWait {
+            acquisitions: self.acquisitions.load(Ordering::Relaxed),
+            total_us: self.total_us.load(Ordering::Relaxed),
+            max_us: self.max_us.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Cloneable owner of one governed PostgreSQL pool and its transaction policy.
 ///
 /// Production composition constructs this value with machine telemetry. Tests
 /// and local fixtures that start from an isolated SQLx pool still receive the
 /// same deadline and tracing contract through [`Self::from_pool`]. Stores may
 /// expose the underlying pool only for query execution; transaction creation
-/// remains owned by the transaction kernel.
+/// remains owned by the transaction kernel. A process with a maintenance pool
+/// holds two values, one per [`PostgresPoolClass`], built from the same
+/// [`PostgresPoolConfig`] identity.
 #[derive(Clone)]
 pub struct PostgresDatabaseRuntime {
     pool: PgPool,
+    class: PostgresPoolClass,
+    acquire_wait: Arc<AcquireWaitMeter>,
     observer: Arc<dyn PostgresTransactionObserver>,
     statement_timeout: Duration,
     lock_timeout: Duration,
@@ -106,6 +183,7 @@ impl std::fmt::Debug for PostgresDatabaseRuntime {
         formatter
             .debug_struct("PostgresDatabaseRuntime")
             .field("pool", &"[REDACTED]")
+            .field("class", &self.class)
             .field("statement_timeout", &self.statement_timeout)
             .field("lock_timeout", &self.lock_timeout)
             .finish_non_exhaustive()
@@ -113,10 +191,20 @@ impl std::fmt::Debug for PostgresDatabaseRuntime {
 }
 
 impl PostgresDatabaseRuntime {
+    /// A request-class Runtime over a fixture pool.
     #[must_use]
     pub fn from_pool(pool: PgPool) -> Self {
+        Self::from_pool_as(pool, PostgresPoolClass::Request)
+    }
+
+    /// A Runtime of `class` over a fixture pool, for tests that compose a
+    /// process with separate request and maintenance pools.
+    #[must_use]
+    pub fn from_pool_as(pool: PgPool, class: PostgresPoolClass) -> Self {
         Self {
             pool,
+            class,
+            acquire_wait: Arc::default(),
             observer: Arc::new(TracingTransactionObserver),
             statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
@@ -125,12 +213,15 @@ impl PostgresDatabaseRuntime {
 
     fn observed(
         pool: PgPool,
+        class: PostgresPoolClass,
         telemetry: DbCommitTelemetry,
         statement_timeout: Duration,
         lock_timeout: Duration,
     ) -> Self {
         Self {
             pool,
+            class,
+            acquire_wait: Arc::default(),
             observer: Arc::new(MachineTransactionObserver { telemetry }),
             statement_timeout,
             lock_timeout,
@@ -140,6 +231,37 @@ impl PostgresDatabaseRuntime {
     #[must_use]
     pub const fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    #[must_use]
+    pub const fn class(&self) -> PostgresPoolClass {
+        self.class
+    }
+
+    /// The pool's connection ceiling, the bound for fanning reads out over it.
+    #[must_use]
+    pub fn max_connections(&self) -> u32 {
+        self.pool.options().get_max_connections()
+    }
+
+    /// Wait for connections since this Runtime was built (shared by clones).
+    #[must_use]
+    pub fn acquire_wait(&self) -> PostgresAcquireWait {
+        self.acquire_wait.snapshot()
+    }
+
+    /// Records how long a governed transaction waited for its connection.
+    pub(crate) fn record_acquire(&self, kind: DbCommitKind, waited: Duration) {
+        let waited_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.acquire_wait.record(waited_us);
+        if waited >= SLOW_ACQUIRE_WAIT {
+            tracing::info!(
+                db.pool = self.class.as_str(),
+                commit.kind = kind.as_str(),
+                db.acquire_us = waited_us,
+                "PostgreSQL connection acquisition waited"
+            );
+        }
     }
 
     #[must_use]
@@ -253,10 +375,14 @@ pub async fn observe_postgres_pool<Observer>(
 /// Closed, validated configuration for one Runtime-owned PostgreSQL pool.
 ///
 /// Application composition roots may select values, but they cannot construct
-/// SQLx pools directly. This keeps connection identity, lifecycle and session
-/// timeouts identical across API, Worker and Projector processes.
+/// SQLx pools directly. This keeps connection identity, lifecycle, session
+/// timeouts and planning policy identical across API, Worker and Projector
+/// processes and across a process's request and maintenance pools.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PostgresPoolConfig {
+    service: String,
+    instance: String,
+    class: PostgresPoolClass,
     application_name: String,
     min_connections: u32,
     max_connections: u32,
@@ -283,9 +409,43 @@ impl PostgresPoolConfig {
         )
     }
 
+    /// A request-class pool.
     pub fn new(
         service: &str,
         instance: &str,
+        min_connections: u32,
+        max_connections: u32,
+        timeouts: PostgresTimeouts,
+    ) -> Result<Self, PostgresPoolConfigError> {
+        Self::with_class(
+            service,
+            instance,
+            PostgresPoolClass::Request,
+            min_connections,
+            max_connections,
+            timeouts,
+        )
+    }
+
+    /// The maintenance pool of the same process: the same identity, timeouts
+    /// and planning policy, `max_connections` of its own and an
+    /// `application_name` that names the class
+    /// (`musteragent-runtime/{service}-maintenance/{instance}`).
+    pub fn maintenance(&self, max_connections: u32) -> Result<Self, PostgresPoolConfigError> {
+        Self::with_class(
+            &self.service,
+            &self.instance,
+            PostgresPoolClass::Maintenance,
+            1,
+            max_connections,
+            self.timeouts(),
+        )
+    }
+
+    fn with_class(
+        service: &str,
+        instance: &str,
+        class: PostgresPoolClass,
         min_connections: u32,
         max_connections: u32,
         timeouts: PostgresTimeouts,
@@ -296,8 +456,17 @@ impl PostgresPoolConfig {
             return Err(PostgresPoolConfigError::InvalidConnectionBounds);
         }
         timeouts.validate()?;
+        let application_name = match class {
+            PostgresPoolClass::Request => postgres_application_name(service, instance),
+            PostgresPoolClass::Maintenance => {
+                postgres_application_name(&format!("{service}-maintenance"), instance)
+            }
+        };
         Ok(Self {
-            application_name: postgres_application_name(service, instance),
+            service: service.to_owned(),
+            instance: instance.to_owned(),
+            class,
+            application_name,
             min_connections,
             max_connections,
             acquire_timeout: timeouts.acquire,
@@ -319,6 +488,22 @@ impl PostgresPoolConfig {
         self.max_connections
     }
 
+    #[must_use]
+    pub const fn class(&self) -> PostgresPoolClass {
+        self.class
+    }
+
+    const fn timeouts(&self) -> PostgresTimeouts {
+        PostgresTimeouts {
+            acquire: self.acquire_timeout,
+            idle: self.idle_timeout,
+            max_lifetime: self.max_lifetime,
+            statement: self.statement_timeout,
+            lock: self.lock_timeout,
+            idle_in_transaction: self.idle_in_transaction_timeout,
+        }
+    }
+
     pub async fn connect_runtime(
         &self,
         database_url: &str,
@@ -327,6 +512,7 @@ impl PostgresPoolConfig {
         let pool = self.connect_pool(database_url).await?;
         Ok(PostgresDatabaseRuntime::observed(
             pool,
+            self.class,
             telemetry,
             self.statement_timeout,
             self.lock_timeout,
@@ -341,6 +527,7 @@ impl PostgresPoolConfig {
         let lock_timeout = postgres_duration(self.lock_timeout);
         let idle_in_transaction_timeout = postgres_duration(self.idle_in_transaction_timeout);
         let expected_application_name = self.application_name.clone();
+        let class = self.class;
         let pool = PgPoolOptions::new()
             .min_connections(self.min_connections)
             .max_connections(self.max_connections)
@@ -348,7 +535,12 @@ impl PostgresPoolConfig {
             .idle_timeout(Some(self.idle_timeout))
             .max_lifetime(Some(self.max_lifetime))
             .test_before_acquire(false)
-            .before_acquire(|connection, metadata| {
+            // Every borrow passes through exactly one of the two callbacks, in
+            // the borrowing task: an idle connection through `before_acquire`,
+            // a new one through `after_connect`. Lock-scope observation (test
+            // builds) uses that to see a second connection under a lock.
+            .before_acquire(move |connection, metadata| {
+                crate::lock_scope::connection_acquired(class);
                 Box::pin(async move {
                     if metadata.idle_for >= LIVENESS_PROBE_AFTER_IDLE {
                         // An error closes this connection and lends another.
@@ -358,26 +550,35 @@ impl PostgresPoolConfig {
                 })
             })
             .after_connect(move |connection, _metadata| {
+                crate::lock_scope::connection_acquired(class);
                 let statement_timeout = statement_timeout.clone();
                 let lock_timeout = lock_timeout.clone();
                 let idle_in_transaction_timeout = idle_in_transaction_timeout.clone();
                 let expected_application_name = expected_application_name.clone();
                 Box::pin(async move {
+                    // One round trip binds the whole session policy.
                     let row = sqlx::query(
                         "SELECT set_config('statement_timeout', $1, false) AS statement_timeout,
                                 set_config('lock_timeout', $2, false) AS lock_timeout,
                                 set_config('idle_in_transaction_session_timeout', $3, false)
                                     AS idle_in_transaction_timeout,
+                                set_config('plan_cache_mode', $4, false) AS plan_cache_mode,
                                 current_setting('application_name') AS application_name",
                     )
                     .bind(&statement_timeout)
                     .bind(&lock_timeout)
                     .bind(&idle_in_transaction_timeout)
+                    .bind(PLAN_CACHE_MODE)
                     .fetch_one(&mut *connection)
                     .await?;
                     if row.try_get::<String, _>("application_name")? != expected_application_name {
                         return Err(sqlx::Error::Protocol(
                             "PostgreSQL application_name initialization drift".to_owned(),
+                        ));
+                    }
+                    if row.try_get::<String, _>("plan_cache_mode")? != PLAN_CACHE_MODE {
+                        return Err(sqlx::Error::Protocol(
+                            "PostgreSQL plan_cache_mode initialization drift".to_owned(),
                         ));
                     }
                     Ok(())
@@ -556,6 +757,55 @@ mod tests {
             config
                 .application_name()
                 .is_char_boundary(config.application_name().len())
+        );
+    }
+
+    #[test]
+    fn maintenance_pool_shares_identity_and_policy_but_names_its_class() {
+        let request = PostgresPoolConfig::new(
+            "cloud-worker",
+            "worker-1",
+            2,
+            6,
+            PostgresTimeouts {
+                lock: Duration::from_secs(3),
+                ..PostgresTimeouts::default()
+            },
+        )
+        .expect("valid request pool");
+        let maintenance = request.maintenance(2).expect("valid maintenance pool");
+
+        assert_eq!(request.class(), PostgresPoolClass::Request);
+        assert_eq!(maintenance.class(), PostgresPoolClass::Maintenance);
+        assert_eq!(
+            maintenance.application_name(),
+            "musteragent-runtime/cloud-worker-maintenance/worker-1"
+        );
+        assert_eq!(maintenance.max_connections(), 2);
+        assert_eq!(maintenance.timeouts(), request.timeouts());
+        // Deriving again from a maintenance config keeps the process identity.
+        assert_eq!(maintenance.maintenance(2), Ok(maintenance.clone()));
+        assert_eq!(
+            request.maintenance(0),
+            Err(PostgresPoolConfigError::InvalidConnectionBounds)
+        );
+        assert_eq!(PostgresPoolClass::Request.as_str(), "request");
+        assert_eq!(PostgresPoolClass::Maintenance.as_str(), "maintenance");
+    }
+
+    #[test]
+    fn acquire_wait_meter_accumulates_count_total_and_maximum() {
+        let meter = AcquireWaitMeter::default();
+        meter.record(1_500);
+        meter.record(40_000);
+        meter.record(0);
+        assert_eq!(
+            meter.snapshot(),
+            PostgresAcquireWait {
+                acquisitions: 3,
+                total_us: 41_500,
+                max_us: 40_000,
+            }
         );
     }
 

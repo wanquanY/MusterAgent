@@ -116,26 +116,26 @@ impl PostgresContentStore {
                 self.verify_stage_material(&stage).await?;
             }
             AdmissionContentSource::Inline { bytes, .. } => {
+                // The bytes are verified here, once: both tiers check the
+                // digest before they keep anything, so publication trusts the
+                // locator recorded below.
                 verify_content(&stage.content, bytes)?;
                 let identity = BlobIdentity {
                     tenant_id: stage.tenant_id,
                     content_id: stage.content.content_id,
                 };
                 let expected = self.blobs.derive_locator(identity)?;
-                let receipt = self
-                    .blobs
-                    .put(PutBlob {
+                let locator = self
+                    .put_bytes(PutBlob {
                         identity,
                         sha256: stage.content.sha256,
                         bytes: bytes.clone(),
                     })
                     .await?;
-                if receipt.locator != expected {
+                if locator != expected {
                     return Err(ContentStoreError::Invariant.into());
                 }
-                let persisted = self.blobs.read(identity, &receipt.locator).await?;
-                verify_content(&stage.content, &persisted)?;
-                self.persist_stage_locator(&stage, &receipt.locator).await?;
+                self.persist_stage_locator(&stage, &locator).await?;
             }
             AdmissionContentSource::CarryForward(_) => {
                 self.verify_stage_material(&stage).await?;
@@ -185,9 +185,9 @@ impl PostgresContentStore {
                     .open(&protection_context(identity), &protected)?,
             )?;
             self.blobs.validate_locator(identity, &decoded)?;
-            let persisted = self.blobs.read(identity, &decoded).await?;
-            verify_content(&stage.content, &persisted)?;
             transaction.rollback().await?;
+            let persisted = self.read_bytes(identity, &decoded).await?;
+            verify_content(&stage.content, &persisted)?;
             return Ok(());
         }
         let protected = self
@@ -240,8 +240,7 @@ impl PostgresContentStore {
             self.reference_keys
                 .open(&protection_context(identity), &protected)?,
         )?;
-        self.blobs.validate_locator(identity, &decoded)?;
-        let bytes = self.blobs.read(identity, &decoded).await?;
+        let bytes = self.read_bytes(identity, &decoded).await?;
         verify_content(&stage.content, &bytes)?;
         Ok(decoded)
     }
@@ -303,6 +302,12 @@ impl PostgresContentStore {
         Ok(())
     }
 
+    /// Publishes a staged admission ContentRef inside the caller's
+    /// transaction, which holds the lane and account locks. Everything here
+    /// runs on `transaction` itself: no second connection, no object-tier
+    /// call. The bytes were verified once, at staging, before the stage
+    /// recorded its locator; this checks that the stage and the reference row
+    /// agree on that locator.
     pub(crate) async fn publish_admission_stage(
         &self,
         transaction: &mut sqlx::PgConnection,
@@ -311,13 +316,18 @@ impl PostgresContentStore {
         let persisted = load_stage(transaction, stage.tenant_id, stage.command_id, stage.slot)
             .await?
             .ok_or(ContentStoreError::Invariant)?;
-        if persisted.receipt != *stage || persisted.protected_locator.is_none() {
+        if persisted.receipt != *stage {
             return Err(ContentStoreError::Invariant.into());
         }
-        let locator = self.verify_stage_material(stage).await?;
         let protected = persisted
             .protected_locator
             .ok_or(ContentStoreError::Invariant)?;
+        let staged_identity = resolve_stage_blob(transaction, stage).await?;
+        let locator = StorageLocator::new(self.reference_keys.open(
+            &protection_context(staged_identity),
+            &ProtectedOpaqueRef::from_bytes(protected.clone())?,
+        )?)?;
+        self.blobs.validate_locator(staged_identity, &locator)?;
         sqlx::query(
             "INSERT INTO artifact.content_refs (
                  content_id, tenant_id, media_type, byte_length, content_hash,
@@ -629,3 +639,6 @@ fn decode_reference(
 fn digest(bytes: Vec<u8>) -> Result<Sha256, PostgresContentError> {
     Sha256::from_bytes(bytes).map_err(|_| PostgresContentError::Corrupt)
 }
+
+#[cfg(test)]
+mod tests;

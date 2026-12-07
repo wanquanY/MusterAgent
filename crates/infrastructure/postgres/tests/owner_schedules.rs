@@ -6,8 +6,8 @@ use fixture::*;
 use musteragent_goal::ScheduleSpec;
 use musteragent_identity::*;
 use musteragent_postgres::{
-    PostgresContentStore, PostgresOwnedAgentStore, PostgresOwnerScheduleStore,
-    PostgresTieredBlobStore, migrate,
+    ObservedObjectTier, PostgresContentStore, PostgresOwnedAgentStore, PostgresOwnerScheduleStore,
+    migrate,
 };
 use musteragent_runtime_session::*;
 use musteragent_storage_protection::OpaqueRefKeyring;
@@ -30,10 +30,7 @@ async fn schedules_are_owned_idempotent_fenced_and_accept_once_across_restarts()
     let store = PostgresOwnerScheduleStore::new(pool.clone());
     let key = DottedKey::new("test.schedules").unwrap();
     let keys = Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [47; 32])]).unwrap());
-    let blobs = Arc::new(PostgresTieredBlobStore::new(
-        pool.clone(),
-        Arc::new(MemoryBlobs::default()),
-    ));
+    let blobs = Arc::new(ObservedObjectTier::new(Arc::new(MemoryBlobs::default())));
     let content = PostgresContentStore::new(pool.clone(), blobs, keys);
     let create = ChangeOwnerSchedule {
         actor: owner,
@@ -197,10 +194,7 @@ async fn schedules_frozen_on_a_retired_publication_continue_on_the_current_one()
         .agent;
     let key = DottedKey::new("test.schedules").unwrap();
     let keys = Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [47; 32])]).unwrap());
-    let blobs = Arc::new(PostgresTieredBlobStore::new(
-        pool.clone(),
-        Arc::new(MemoryBlobs::default()),
-    ));
+    let blobs = Arc::new(ObservedObjectTier::new(Arc::new(MemoryBlobs::default())));
     let content = PostgresContentStore::new(pool.clone(), blobs, keys);
     let current = musteragent_persistence_codec::encode_product_release(
         &musteragent_skill::ProductSkillRelease::for_product(ProductId::KERNEL).reference(),

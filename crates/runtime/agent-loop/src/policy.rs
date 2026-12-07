@@ -8,8 +8,8 @@ use musteragent_context::{
 use musteragent_identity::UtcTimestamp;
 use musteragent_run::AttemptContext;
 use musteragent_runtime_contract::{ApplicationFuture, ErrorCode};
-use musteragent_runtime_snapshot::RunExecutionPolicySnapshot;
 use musteragent_runtime_snapshot::ToolExecutionMode;
+use musteragent_runtime_snapshot::{RunExecutionPolicySnapshot, SealedSnapshotRef};
 use musteragent_telemetry::AttemptTelemetryContext;
 use musteragent_tool::WireName;
 
@@ -25,6 +25,11 @@ pub struct PinnedRunExecutionPolicy {
     /// Primary route plus every complete fallback candidate sealed in the
     /// exact Runtime Snapshot.
     pub model_route_count: NonZeroU32,
+    /// The Snapshot the store decoded for this Attempt when it loaded the
+    /// policy. Ports resolve it through the store's process memory instead of
+    /// reading the Run row again; a source without stored Snapshots (fixtures,
+    /// remote executors) leaves it empty.
+    pub sealed_snapshot: Option<SealedSnapshotRef>,
 }
 
 impl PinnedRunExecutionPolicy {
@@ -56,9 +61,12 @@ pub trait ExecutionPolicySource: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Decides one Tool call of the Attempt from the Snapshot the policy was
+    /// loaded with (`execution.sealed_snapshot`), without reading the Run again.
     fn tool_execution_policy(
         &self,
         _attempt: &AttemptContext,
+        _execution: &PinnedRunExecutionPolicy,
         _wire_name: &WireName,
         default_mode: ToolExecutionMode,
     ) -> ApplicationFuture<'_, Result<ToolExecutionPolicyDecision, LoopPortError>> {
@@ -164,10 +172,13 @@ impl ModelFailure {
     /// Frozen Runtime-core allowlist for scheduling a replacement Attempt.
     /// Provider-supplied retryability is necessary but never sufficient.
     ///
-    /// `ModelContextExceeded` enters the table only for a failure the Loop
-    /// itself marked retryable after verifying an explicit overflow signal
-    /// against the admission-sealed @7 compaction policy; legacy admissions
-    /// never construct such a failure, so their behavior is unchanged.
+    /// `ModelContextExceeded`, `RequestTooLarge`, `ResourceFileUnavailable` and
+    /// `ContentIntegrityFailed` enter the table only for a failure the Loop
+    /// itself marked retryable after verifying the Provider signal (explicit
+    /// overflow, request body too large, or an inline attachment that could not
+    /// load) against the admission-sealed @7+ compaction policy; legacy
+    /// admissions never construct such a failure, so their behavior is
+    /// unchanged.
     #[must_use]
     pub const fn permits_new_attempt(self) -> bool {
         self.retryable
@@ -179,6 +190,9 @@ impl ModelFailure {
                     | ErrorCode::ContentUnavailable
                     | ErrorCode::ModelResponseInvalid
                     | ErrorCode::ModelContextExceeded
+                    | ErrorCode::RequestTooLarge
+                    | ErrorCode::ResourceFileUnavailable
+                    | ErrorCode::ContentIntegrityFailed
             )
     }
 
@@ -499,13 +513,14 @@ impl LoopPolicy for DefaultLoopPolicy {
         context: &StepContext,
     ) -> ApplicationFuture<'_, Result<ToolGate, LoopPortError>> {
         let attempt = context.attempt.clone();
+        let execution = context.execution;
         let wire_name = call.name.clone();
         let default_mode = context.execution.snapshot.default_tool_execution_mode;
         Box::pin(async move {
             Ok(
                 match self
                     .execution
-                    .tool_execution_policy(&attempt, &wire_name, default_mode)
+                    .tool_execution_policy(&attempt, &execution, &wire_name, default_mode)
                     .await?
                 {
                     ToolExecutionPolicyDecision::Allowed(execution_mode) => {
@@ -673,7 +688,6 @@ mod tests {
             musteragent_runtime_contract::ErrorCode::PolicyDenied,
             musteragent_runtime_contract::ErrorCode::Unauthenticated,
             musteragent_runtime_contract::ErrorCode::InvalidCommand,
-            musteragent_runtime_contract::ErrorCode::ContentIntegrityFailed,
             musteragent_runtime_contract::ErrorCode::ModelRouteUnavailable,
         ] {
             let failure = ModelFailure {
@@ -681,6 +695,37 @@ mod tests {
                 retryable: true,
             };
             assert!(!failure.permits_new_attempt(), "{code:?}");
+        }
+        // An unloadable inline attachment gets a replacement Attempt only
+        // when the Loop marked it retryable (the Provider never does).
+        for code in [
+            musteragent_runtime_contract::ErrorCode::ResourceFileUnavailable,
+            musteragent_runtime_contract::ErrorCode::ContentIntegrityFailed,
+        ] {
+            assert!(
+                ModelFailure {
+                    code,
+                    retryable: true
+                }
+                .permits_new_attempt(),
+                "{code:?}"
+            );
+            assert!(
+                !ModelFailure {
+                    code,
+                    retryable: false
+                }
+                .permits_new_attempt(),
+                "{code:?}"
+            );
+            assert!(
+                !ModelFailure {
+                    code,
+                    retryable: true
+                }
+                .permits_dependency_recovery(),
+                "{code:?}"
+            );
         }
         for code in [
             musteragent_runtime_contract::ErrorCode::QuotaExceeded,
@@ -730,6 +775,7 @@ mod tests {
             snapshot,
             admitted_at: UtcTimestamp::from_unix_millis(1_000),
             model_route_count: NonZeroU32::MIN,
+            sealed_snapshot: None,
         };
         let context = StepContext {
             attempt: AttemptContext {

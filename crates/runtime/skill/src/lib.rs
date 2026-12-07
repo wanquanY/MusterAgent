@@ -26,6 +26,7 @@ mod official_catalog;
 mod package;
 mod product_import;
 mod product_plugin;
+mod projection_restore;
 #[cfg(test)]
 mod publication_audit_tests;
 mod surface_policy;
@@ -35,6 +36,10 @@ pub use product_plugin::{
     PRODUCT_PLUGIN_RELEASE_SCHEMA, ProductPluginConnectionRelease,
     ProductPluginIntegrationCapability, ProductPluginRelease, ProductPluginReleaseError,
     ProductPluginSkillRelease, decode_product_plugin_releases, select_current_plugin_releases,
+};
+pub use projection_restore::{
+    ReclaimedSkillVersion, ReclaimedSkillVersionSource, SkillProjectionRestoreError,
+    SkillProjectionRestoreReport, restore_reclaimed_skill_projections,
 };
 mod resource_reader;
 #[cfg(test)]

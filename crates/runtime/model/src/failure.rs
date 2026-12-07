@@ -38,6 +38,8 @@ impl ProviderErrorCode {
             Self::ExistingInvocationTimeout => 27,
             Self::ExistingInvocationFailed => 28,
             Self::ExistingInvocationLookupFailed => 29,
+            Self::RequestTooLarge => 30,
+            Self::RequestBudgetViolation => 31,
         }
     }
 
@@ -68,6 +70,8 @@ impl ProviderErrorCode {
             Self::ContentCapacityExceeded | Self::ContextWindowExceeded => {
                 ErrorCode::ModelContextExceeded
             }
+            Self::RequestTooLarge => ErrorCode::RequestTooLarge,
+            Self::RequestBudgetViolation => ErrorCode::InternalInvariantViolated,
             Self::CredentialResolutionFailed | Self::RouteConfigurationInvalid => {
                 ErrorCode::ModelRouteUnavailable
             }
@@ -155,6 +159,7 @@ mod tests {
                 retryable: true,
                 retry_after_ms: Some(1),
                 diagnostic_ref: None,
+                encoded_body_bytes: None,
             };
             assert!(!error.permits_dependency_recovery());
             assert!(!code.permits_alternate_provider());
@@ -181,6 +186,7 @@ mod tests {
                 retryable: true,
                 retry_after_ms: None,
                 diagnostic_ref: None,
+                encoded_body_bytes: None,
             };
             assert!(!error.permits_dependency_recovery());
         }
@@ -225,5 +231,34 @@ mod tests {
             ProviderErrorCode::ContentResolutionFailed.runtime_code(),
             ErrorCode::ContentIntegrityFailed
         );
+    }
+
+    #[test]
+    fn request_too_large_and_budget_violation_have_distinct_stable_codes() {
+        assert_eq!(
+            ProviderErrorCode::RequestTooLarge.runtime_code(),
+            ErrorCode::RequestTooLarge
+        );
+        assert_eq!(
+            ProviderErrorCode::RequestTooLarge.as_str(),
+            "request_too_large"
+        );
+        assert_eq!(ProviderErrorCode::RequestTooLarge.canonical_code(), 30);
+        assert!(!ProviderErrorCode::RequestTooLarge.permits_dependency_recovery());
+        assert!(!ProviderErrorCode::RequestTooLarge.permits_alternate_provider());
+
+        assert_eq!(
+            ProviderErrorCode::RequestBudgetViolation.runtime_code(),
+            ErrorCode::InternalInvariantViolated
+        );
+        assert_eq!(
+            ProviderErrorCode::RequestBudgetViolation.as_str(),
+            "request_budget_violation"
+        );
+        assert_eq!(
+            ProviderErrorCode::RequestBudgetViolation.canonical_code(),
+            31
+        );
+        assert!(!ProviderErrorCode::RequestBudgetViolation.permits_dependency_recovery());
     }
 }

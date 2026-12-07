@@ -50,9 +50,7 @@ async fn fault_must_join_other_attempts(during_shutdown: bool) {
         executor.clone(),
     )
     .expect("runner");
-    let (tx, rx) = mpsc::channel(2);
-    tx.send(receipt()).await.expect("first dispatch");
-    tx.send(receipt()).await.expect("second dispatch");
+    let (tx, rx) = claimed(2, [receipt(), receipt()]);
     let cancellation = CancellationToken::new();
     let child = cancellation.clone();
     let mut task = tokio::spawn(async move { runner.run(rx, child).await });

@@ -15,6 +15,16 @@ pub(crate) fn hard_quota(code: &str) -> bool {
     )
 }
 
+pub(crate) fn request_too_large_code(code: &str) -> bool {
+    matches!(
+        code,
+        "request_too_large"
+            | "payload_too_large"
+            | "request_entity_too_large"
+            | "content_too_large"
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct FailureMetadata {
     code: Option<String>,
@@ -74,6 +84,9 @@ impl FailureMetadata {
             Some("billing_model_route_unavailable") => {
                 return Some((Kind::InvalidRequest, Code::RouteConfigurationInvalid, false));
             }
+            Some(code) if request_too_large_code(code) => {
+                return Some((Kind::InvalidRequest, Code::RequestTooLarge, false));
+            }
             _ => {}
         }
         if gateway {
@@ -90,6 +103,7 @@ impl FailureMetadata {
                 return Some(match status {
                     401 | 403 => (Kind::Authorization, Code::AuthorizationFailed, false),
                     408 | 429 | 500..=599 => (Kind::Server, Code::GatewayUnavailable, true),
+                    413 => (Kind::InvalidRequest, Code::RequestTooLarge, false),
                     _ => (Kind::InvalidRequest, Code::InvalidRequest, false),
                 });
             }
@@ -122,6 +136,7 @@ impl FailureMetadata {
             402 => (Kind::Quota, Code::PaymentRequired, false),
             403 => (Kind::Authorization, Code::AuthorizationFailed, false),
             408 => (Kind::Timeout, Code::DeadlineExceeded, true),
+            413 => (Kind::InvalidRequest, Code::RequestTooLarge, false),
             429 => (Kind::RateLimited, Code::RateLimited, true),
             400..=499 => (Kind::InvalidRequest, Code::InvalidRequest, false),
             _ => (Kind::Server, Code::ProviderServer, true),
@@ -175,11 +190,48 @@ mod tests {
                 Code::GatewayUnavailable,
             ),
             (json!({}), Some(400), Code::InvalidRequest),
+            (json!({}), Some(413), Code::RequestTooLarge),
+            (
+                json!({"detail":{"details":{"upstream_status":413}}}),
+                Some(502),
+                Code::RequestTooLarge,
+            ),
+            (
+                json!({"error":{"type":"request_too_large"}}),
+                Some(400),
+                Code::RequestTooLarge,
+            ),
         ] {
             assert_eq!(
                 FailureMetadata::from_body(&value)
                     .classify(true, status)
-                    .expect("valid test fixture")
+                    .expect("classified gateway error")
+                    .1,
+                expected
+            );
+        }
+        for (value, status, expected) in [
+            (json!({}), Some(413), Code::RequestTooLarge),
+            (
+                json!({"error":{"type":"request_too_large"}}),
+                Some(413),
+                Code::RequestTooLarge,
+            ),
+            (
+                json!({"error":{"type":"request_too_large"}}),
+                Some(400),
+                Code::RequestTooLarge,
+            ),
+            (
+                json!({"error":{"code":"payload_too_large"}}),
+                None,
+                Code::RequestTooLarge,
+            ),
+        ] {
+            assert_eq!(
+                FailureMetadata::from_body(&value)
+                    .classify(false, status)
+                    .expect("classified direct error")
                     .1,
                 expected
             );

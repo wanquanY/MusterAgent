@@ -204,6 +204,7 @@ impl LoopPolicy for DreamAgentLoopPolicy {
                 // the shared Loop continues an incomplete response.
                 max_output_tokens: state.material.snapshot.evolution_route.max_output_tokens,
                 temperature: state.material.snapshot.evolution_route.temperature(),
+                effective_max_body_bytes: None,
             };
             request.validate().map_err(invariant)?;
             let request_bytes =
@@ -234,6 +235,7 @@ impl LoopPolicy for DreamAgentLoopPolicy {
                 reasoning_output_id: ids.reasoning_output_id,
                 request_ref,
                 request,
+                tools_closed: false,
             })
         })
     }
@@ -390,6 +392,7 @@ fn dream_execution_policy(
         snapshot,
         admitted_at: material.admitted_at,
         model_route_count: NonZeroU32::MIN,
+        sealed_snapshot: None,
     })
 }
 

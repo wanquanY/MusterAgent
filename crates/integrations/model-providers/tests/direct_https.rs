@@ -10,6 +10,11 @@ mod credential_recovery;
 #[path = "direct_https/reasoning_replay.rs"]
 mod reasoning_replay;
 
+#[path = "direct_https/body_limit_and_413.rs"]
+mod body_limit_and_413;
+
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -1479,6 +1484,7 @@ fn request(
                 .model_stream,
         max_output_tokens: non_zero(256),
         temperature: Some(0.2),
+        effective_max_body_bytes: None,
     }
 }
 

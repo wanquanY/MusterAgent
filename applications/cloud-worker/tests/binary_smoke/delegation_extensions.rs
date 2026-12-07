@@ -281,7 +281,17 @@ async fn real_extension_spawner_uses_hidden_definition_and_dispatches_both_lifec
             running_loop::database_now(&smoke.pool).await,
         )
         .await?;
-    let bytes:Vec<u8>=sqlx::query_scalar("SELECT s.encoded_snapshot FROM runtime.delegations d JOIN runtime.runs r ON r.run_id=d.child_run_id JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE d.parent_run_id=$1").bind(parent.run_id.into_uuid()).fetch_one(&smoke.pool).await?;
+    let child_run_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT child_run_id FROM runtime.delegations WHERE parent_run_id=$1")
+            .bind(parent.run_id.into_uuid())
+            .fetch_one(&smoke.pool)
+            .await?;
+    let bytes: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &smoke.pool,
+            child_run_id,
+        )
+        .await?;
     let snapshot = musteragent_wire::ProtobufSnapshotCodec.decode_content(&bytes)?;
     assert_eq!(snapshot.agent.agent_id, agent);
     assert_eq!(snapshot.model.route.model_entry_id, model.model_entry_id);

@@ -62,6 +62,7 @@ musteragent-activity.workspace = true
 musteragent-definition.workspace = true
 musteragent-ledger.workspace = true
 musteragent-resource.workspace = true
+musteragent-runtime-model = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

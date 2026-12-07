@@ -94,6 +94,7 @@ async fn incomplete_tool_lifecycle_stays_private_and_allows_sealed_fallback() {
                 retryable: true,
                 retry_after_ms: None,
                 diagnostic_ref: None,
+                encoded_body_bytes: None,
             }),
         ]),
         Script::Events(vec![
@@ -381,6 +382,7 @@ async fn retryable_flag_cannot_expand_the_default_new_attempt_code_table() {
                 retryable: true,
                 retry_after_ms: None,
                 diagnostic_ref: None,
+                encoded_body_bytes: None,
             },
         )])]));
         let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));
@@ -428,6 +430,7 @@ async fn reasoning_summary_is_preserved_and_allows_sealed_fallback() {
                 retryable: true,
                 retry_after_ms: None,
                 diagnostic_ref: None,
+                encoded_body_bytes: None,
             }),
         ]),
         Script::Events(vec![

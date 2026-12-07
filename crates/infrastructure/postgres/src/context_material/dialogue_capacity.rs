@@ -49,7 +49,8 @@ impl PostgresContextMaterialSource {
         }
         let entries = self
             .materialize_dialogue_history_after(input, Some(&window), Some(basis.through_seq))
-            .await?;
+            .await?
+            .entries;
         Ok(Some(DialogueCapacityDelta {
             ledger_cutoff: ConversationSeq::new(source.ledger_cutoff)
                 .map_err(|_| PostgresContextMaterialError::CorruptState)?,

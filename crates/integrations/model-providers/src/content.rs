@@ -76,6 +76,11 @@ impl ResolvedContents {
         Ok(())
     }
 
+    #[must_use]
+    pub fn contains(&self, content_ref: &ContentRef) -> bool {
+        self.0.contains_key(&content_ref.content_id)
+    }
+
     pub fn get(&self, content_ref: &ContentRef) -> Result<&ResolvedContent, ContentResolverError> {
         self.0
             .get(&content_ref.content_id)

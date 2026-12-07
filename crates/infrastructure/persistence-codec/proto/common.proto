@@ -176,6 +176,8 @@ enum ErrorCode {
   ERROR_CODE_NATIVE_PERMISSION_REDUCED = 55;
   // No browser execution provider is available for the routed work; retryable.
   ERROR_CODE_BROWSER_EXECUTION_UNAVAILABLE = 56;
+  // Provider or gateway rejected the serialized request body as too large.
+  ERROR_CODE_REQUEST_TOO_LARGE = 57;
 }
 
 message ErrorInfo {

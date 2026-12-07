@@ -5,13 +5,29 @@
 //! so an append or removal cannot reuse half of an atomic Tool exchange.
 use super::*;
 use crate::provider_context::{HandoffProjection, compile_provider_context};
-use musteragent_identity::TenantId;
+use musteragent_identity::{ConversationSeq, TenantId};
 use musteragent_model::SignedModelRouteHash;
 use musteragent_runtime_model::CanonicalRole;
+
+/// Raw per-message media provenance derived from the source [`ContextEntry`]
+/// before [`crate::planner::media_budget`] resolves the latest Tool batch.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(in crate::planner) enum EntryMediaTier {
+    /// Current user turn (the Run's assigned input or a steering/follow-up
+    /// user message belonging to this Run).
+    CurrentUserTurn,
+    /// A Tool result (or Assistant+Tool exchange) produced inside the current
+    /// Run, grouped by the anchor `source_sequence` of its Tool batch.
+    CurrentRunTool { anchor_sequence: ConversationSeq },
+    /// Earlier turn in this session or foreign dialogue history.
+    History,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::planner) struct HistoryProjection {
     pub messages: Vec<CanonicalMessage>,
+    pub kept_indices: Vec<usize>,
+    pub message_tiers: Vec<EntryMediaTier>,
     pub projection: HandoffProjection,
     pub exact_assistant_entries: usize,
     pub portable_assistant_entries: usize,
@@ -33,11 +49,22 @@ impl HistoryProjection {
 impl RetainedContentMaterial for HistoryProjection {
     fn retained_bytes(&self) -> usize {
         self.messages.iter().fold(
-            std::mem::size_of::<Self>().saturating_add(
-                self.messages
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<CanonicalMessage>()),
-            ),
+            std::mem::size_of::<Self>()
+                .saturating_add(
+                    self.messages
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<CanonicalMessage>()),
+                )
+                .saturating_add(
+                    self.kept_indices
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<usize>()),
+                )
+                .saturating_add(
+                    self.message_tiers
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<EntryMediaTier>()),
+                ),
             |n, message| n.saturating_add(message_identity::message_allocations(message)),
         )
     }
@@ -89,6 +116,7 @@ impl MaterialReuse {
             target,
             compacted,
         )?;
+        result.message_tiers = compute_message_tiers(material, &messages, &result.kept_indices)?;
         let mut prefix = Vec::new();
         let mut pending = Vec::new();
         // Material arrives in ledger order. Source-history pages precede the
@@ -169,8 +197,12 @@ impl MaterialReuse {
             )?;
             result.portable_assistant_entries += history.portable_assistant_entries;
             result.exact_assistant_entries += history.exact_assistant_entries;
+            let prefix_len = history.messages.len();
             history.messages.append(&mut result.messages);
             result.messages = history.messages;
+            let mut tiers = vec![EntryMediaTier::History; prefix_len];
+            tiers.append(&mut result.message_tiers);
+            result.message_tiers = tiers;
             result.set_projection(compacted);
         }
         Ok(result)
@@ -199,6 +231,8 @@ impl MaterialReuse {
         let dependencies = dependencies.finish();
         let mut result = HistoryProjection {
             messages: Vec::with_capacity(entries.len()),
+            kept_indices: Vec::with_capacity(entries.len()),
+            message_tiers: Vec::new(),
             projection: HandoffProjection::ExactReplay,
             exact_assistant_entries: 0,
             portable_assistant_entries: 0,
@@ -215,9 +249,9 @@ impl MaterialReuse {
             let segment = &entries[start..end];
             let projected = self.memo(
                 tenant_id,
-                "context.history.v1",
+                "context.history.v2",
                 || {
-                    let mut key = Fingerprint::new(b"musteragent.context.history-segment.v1\0");
+                    let mut key = Fingerprint::new(b"musteragent.context.history-segment.v2\0");
                     key.field(&dependencies.into_bytes());
                     key.number(segment.len() as u64);
                     for entry in segment {
@@ -228,6 +262,9 @@ impl MaterialReuse {
                 || project(segment, target),
             )?;
             result.messages.extend(projected.messages.iter().cloned());
+            result
+                .kept_indices
+                .extend(projected.kept_indices.iter().map(|idx| start + idx));
             result.exact_assistant_entries = result
                 .exact_assistant_entries
                 .saturating_add(projected.exact_assistant_entries);
@@ -241,6 +278,69 @@ impl MaterialReuse {
     }
 }
 
+fn compute_message_tiers(
+    material: &ContextMaterial,
+    entries: &[&ContextEntry],
+    kept_indices: &[usize],
+) -> Result<Vec<EntryMediaTier>, ContextPlanError> {
+    let run_id = material.run_context.run_id;
+    let mut current_batch_anchor: Option<ConversationSeq> = None;
+    let mut entry_tiers = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !entry.runtime_events.is_empty() {
+            current_batch_anchor = None;
+            entry_tiers.push(EntryMediaTier::History);
+            continue;
+        }
+        let in_current_run = entry.source_run_id == Some(run_id)
+            || super::super::authority::assigned_input(material, entry);
+        let tier = if !in_current_run {
+            current_batch_anchor = None;
+            EntryMediaTier::History
+        } else {
+            match entry.message.role {
+                CanonicalRole::User => {
+                    current_batch_anchor = None;
+                    EntryMediaTier::CurrentUserTurn
+                }
+                CanonicalRole::Assistant if !entry.message.tool_calls.is_empty() => {
+                    current_batch_anchor = Some(entry.source_sequence);
+                    EntryMediaTier::CurrentRunTool {
+                        anchor_sequence: entry.source_sequence,
+                    }
+                }
+                CanonicalRole::Tool => {
+                    let anchor = current_batch_anchor.unwrap_or(entry.source_sequence);
+                    EntryMediaTier::CurrentRunTool {
+                        anchor_sequence: anchor,
+                    }
+                }
+                _ => {
+                    current_batch_anchor = None;
+                    EntryMediaTier::History
+                }
+            }
+        };
+        entry_tiers.push(tier);
+    }
+    resolve_kept_tiers(&entry_tiers, kept_indices)
+}
+
+fn resolve_kept_tiers(
+    entry_tiers: &[EntryMediaTier],
+    kept_indices: &[usize],
+) -> Result<Vec<EntryMediaTier>, ContextPlanError> {
+    kept_indices
+        .iter()
+        .map(|&index| {
+            entry_tiers
+                .get(index)
+                .copied()
+                .ok_or_else(ContextPlanError::invariant)
+        })
+        .collect()
+}
+
 fn project(
     entries: &[&ContextEntry],
     target: &ModelRoute,
@@ -248,6 +348,8 @@ fn project(
     let provider = compile_provider_context(entries, target, false)?;
     Ok(HistoryProjection {
         messages: provider.messages,
+        kept_indices: provider.kept_indices,
+        message_tiers: Vec::new(),
         projection: provider.projection,
         exact_assistant_entries: provider.exact_assistant_entries,
         portable_assistant_entries: provider.portable_assistant_entries,

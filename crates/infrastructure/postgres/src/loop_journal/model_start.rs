@@ -7,76 +7,106 @@ impl PostgresAgentLoopJournal {
         attempt: &AttemptContext,
         iteration: &ModelIteration,
         recovery_capability: ProviderRecoveryCapability,
-    ) -> Result<DurableLoopCheckpoint, PostgresAgentLoopJournalError> {
+    ) -> Result<musteragent_loop::ModelBegin, PostgresAgentLoopJournalError> {
         let intent_hash =
             musteragent_persistence_codec::model_begin_intent_hash(iteration, recovery_capability)
                 .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
-        let request_bytes = self
-            .content
-            .read(
-                iteration.request.invocation.run_context.tenant_id,
-                &iteration.request_ref,
+        // The request is encoded in memory, never read back: a planner request
+        // is not stored at all and must be the one its plan recorded; a
+        // maintenance request's stored row is checked by its metadata before
+        // the insert.
+        let codec = musteragent_persistence_codec::CanonicalJsonContextCodec;
+        let request_bytes =
+            musteragent_context::ContextCodec::encode_model_request(&codec, &iteration.request)
+                .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
+        let retain_request_for_recovery =
+            recovery_capability == ProviderRecoveryCapability::IdempotentRequest;
+        let mut ensured_recovery_request = false;
+        let (mut transaction, state, content_backed) = loop {
+            let (mut transaction, state) = self.load_state_in_commit_lane(attempt).await?;
+            musteragent_persistence_codec::validate_model_begin_timing(
+                iteration,
+                &state.snapshot_schema,
+                iteration.named_request_bytes(&request_bytes),
             )
-            .await?;
-        let (mut transaction, state) = self.load_state_in_commit_lane(attempt).await?;
-        musteragent_persistence_codec::validate_model_begin_timing(
-            iteration,
-            &state.snapshot_schema,
-            &request_bytes,
-        )
-        .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
-        let stored_plan_request = crate::context_plan::lifecycle::validate_model_begin(
-            &mut transaction,
-            state.tenant_id,
-            iteration,
-            musteragent_identity::ConversationSeq::new(state.conversation_offset.get())
-                .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?,
-        )
-        .await
-        .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
-        if let Some(reference) = stored_plan_request {
-            verify_content(&iteration.request_ref, &request_bytes)
-                .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
-            let codec = musteragent_persistence_codec::CanonicalJsonContextCodec;
-            let decoded = codec
-                .decode_model_request(
-                    &request_bytes,
-                    std::num::NonZeroUsize::new(request_bytes.len())
-                        .ok_or(PostgresAgentLoopJournalError::InvalidModelBatch)?,
-                )
-                .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
-            if decoded != iteration.request {
-                return Err(PostgresAgentLoopJournalError::InvalidModelBatch);
-            }
-            if reference != iteration.request_ref {
-                let original_bytes = self.content.read(state.tenant_id, &reference).await?;
-                verify_content(&reference, &original_bytes)
-                    .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?;
-                codec
-                    .decode_model_request(
-                        &original_bytes,
-                        std::num::NonZeroUsize::new(original_bytes.len())
-                            .ok_or(PostgresAgentLoopJournalError::CorruptState)?,
+            .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
+            let stored_plan_request = crate::context_plan::lifecycle::validate_model_begin(
+                &mut transaction,
+                state.tenant_id,
+                iteration,
+                musteragent_identity::ConversationSeq::new(state.conversation_offset.get())
+                    .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?,
+            )
+            .await
+            .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
+            // A planner iteration begins the request its plan recorded: the same
+            // bytes within one Attempt, or (takeover) the same logical request
+            // re-planned under a new Attempt. A plan recorded before migration
+            // 0013 has no fingerprint, so its takeover fails closed here.
+            let content_backed = match stored_plan_request {
+                Some(stored) => {
+                    let planned = musteragent_context::ModelRequestRecord::from_canonical_bytes(
+                        &codec,
+                        &request_bytes,
                     )
-                    .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?;
-                musteragent_context::validate_context_plan_request(
-                    &codec,
-                    &original_bytes,
-                    &request_bytes,
-                )
-                .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
+                    .map_err(|_| PostgresAgentLoopJournalError::InvalidModelBatch)?;
+                    let same_bytes = stored.sha256 == planned.sha256
+                        && stored.byte_length == planned.byte_length;
+                    if !planned.names(iteration.invocation_id, &iteration.request_ref)
+                        || (!same_bytes && stored.logical_sha256 != Some(planned.logical_sha256))
+                    {
+                        return Err(PostgresAgentLoopJournalError::InvalidModelBatch);
+                    }
+                    false
+                }
+                None => true,
+            };
+            if content_backed {
+                stored_request(&mut transaction, state.tenant_id, &iteration.request_ref).await?;
+                break (transaction, state, true);
             }
-        }
-        public_delivery::validate_request(&mut transaction, &state, iteration, &request_bytes)
-            .await?;
+            if retain_request_for_recovery
+                && stored_request(&mut transaction, state.tenant_id, &iteration.request_ref)
+                    .await
+                    .is_err()
+            {
+                if ensured_recovery_request {
+                    return Err(PostgresAgentLoopJournalError::CorruptState);
+                }
+                let tenant_id = state.tenant_id;
+                transaction.rollback().await?;
+                let stored = self
+                    .content
+                    .put_at(
+                        iteration.request_ref.content_id,
+                        musteragent_runtime_content::PutContent {
+                            tenant_id,
+                            media_type: iteration.request_ref.media_type.clone(),
+                            bytes: request_bytes.clone(),
+                        },
+                    )
+                    .await?;
+                if stored != iteration.request_ref {
+                    return Err(PostgresAgentLoopJournalError::InvalidModelBatch);
+                }
+                ensured_recovery_request = true;
+                continue;
+            }
+            break (transaction, state, false);
+        };
+        public_delivery::validate_request(
+            &mut transaction,
+            &state,
+            iteration,
+            iteration.named_request_bytes(&request_bytes),
+        )
+        .await?;
         public_delivery_repair::validate_model_begin(self, &mut transaction, &state, iteration)
             .await?;
         let (purpose, route_role) = model_profile(state.activity_kind, &state.snapshot_schema)?;
         if iteration.invocation_id != iteration.request.invocation.invocation_id
             || iteration.request.invocation.attempt_context != *attempt
             || iteration.request.route_role != route_role
-            || request_bytes.is_empty()
-            || iteration.request_ref.sha256 != Sha256::digest(&request_bytes)
         {
             return Err(PostgresAgentLoopJournalError::InvalidModelBatch);
         }
@@ -90,7 +120,7 @@ impl PostgresAgentLoopJournal {
             if existing.flatten().as_deref() != Some(intent_hash.into_bytes().as_slice()) {
                 return Err(PostgresAgentLoopJournalError::CheckpointConflict);
             }
-            return Ok(state.checkpoint);
+            return Ok(musteragent_loop::ModelBegin::Committed(state.checkpoint));
         }
         if state.checkpoint.phase != LoopPhase::ReadyForModel
             || iteration.iteration != state.checkpoint.iteration.saturating_add(1)
@@ -99,10 +129,19 @@ impl PostgresAgentLoopJournal {
         }
         if state.cancellation_requested {
             transaction.rollback().await?;
-            return self.finish_run(attempt, TerminalMutation::Cancelled).await;
+            return self
+                .finish_run(attempt, TerminalMutation::Cancelled)
+                .await
+                .map(musteragent_loop::ModelBegin::Committed);
         }
-        super::tool_recovery::require_permit(&mut transaction, state.tenant_id, attempt.run_id)
-            .await?;
+        if !iteration.tools_closed
+            && let Some(stop) =
+                super::tool_recovery::read_stop(&mut transaction, state.tenant_id, attempt.run_id)
+                    .await?
+        {
+            transaction.rollback().await?;
+            return Ok(musteragent_loop::ModelBegin::ToolsClosed { code: stop.code });
+        }
         let event = DomainEvent::Model(ModelEvent::InvocationStarted {
             invocation_id: iteration.invocation_id,
             purpose,
@@ -138,7 +177,12 @@ impl PostgresAgentLoopJournal {
             .begin_append_in_transaction(transaction, &append)
             .await?
         {
-            BeginAppend::Duplicate(_) => return self.load_checkpoint_value(attempt).await,
+            BeginAppend::Duplicate(_) => {
+                return self
+                    .load_checkpoint_value(attempt)
+                    .await
+                    .map(musteragent_loop::ModelBegin::Committed);
+            }
             BeginAppend::Ready(prepared) => prepared,
         };
         let started_sequence = prepared.sequences()[0];
@@ -170,10 +214,12 @@ impl PostgresAgentLoopJournal {
                  request_content_id, request_hash, continuation_input_ref, started_at_ms,
                  assistant_message_id, assistant_output_id, reasoning_output_id,
                  started_conversation_seq, public_output_observed, replay_barrier_observed,
-                 provider_state_policy, provider_recovery_capability, begin_intent_hash
+                 provider_state_policy, provider_recovery_capability, begin_intent_hash,
+                 request_byte_length
              ) VALUES (
                  $1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11, $12, $13,
-                 $14, $15, $16, $17, $18, $19, $20, $21::bigint, FALSE, FALSE, $22, $23, $24
+                 $14, $15, $16, $17, $18, $19, $20, $21::bigint, FALSE, FALSE, $22, $23, $24,
+                 $25
              )",
         )
         .bind(iteration.invocation_id.into_uuid())
@@ -194,7 +240,13 @@ impl PostgresAgentLoopJournal {
         .bind(&iteration.request.route.resolved_model_key)
         .bind(iteration.request.route.pricing_version_ref.as_str())
         .bind(format!("model:{}:{}", attempt.run_id, iteration.iteration))
-        .bind(iteration.request_ref.content_id.into_uuid())
+        // Planner requests are identified by request_hash and their plan row;
+        // maintenance requests and idempotent-request recovery routes retain
+        // their resolvable content id so same-invocation recovery can reattach.
+        .bind(
+            (content_backed || retain_request_for_recovery)
+                .then(|| iteration.request_ref.content_id.into_uuid()),
+        )
         .bind(iteration.request_ref.sha256.into_bytes().to_vec())
         .bind(continuation_input)
         .bind(now.unix_millis())
@@ -208,6 +260,7 @@ impl PostgresAgentLoopJournal {
         })
         .bind(encode_recovery_capability(recovery_capability))
         .bind(intent_hash.into_bytes().to_vec())
+        .bind(i64::try_from(iteration.request_ref.byte_length)?)
         .execute(&mut *staged.transaction_mut())
         .await?;
         let changed = sqlx::query(
@@ -252,6 +305,35 @@ impl PostgresAgentLoopJournal {
         started.phase = LoopPhase::ModelInFlight {
             invocation_id: iteration.invocation_id,
         };
-        Ok(started)
+        Ok(musteragent_loop::ModelBegin::Committed(started))
     }
+}
+
+/// A maintenance request (no ContextPlan) keeps its stored, FK-retained
+/// content: its READY row must carry the reference's exact identity. The
+/// bytes are not read.
+async fn stored_request(
+    connection: &mut sqlx::PgConnection,
+    tenant: musteragent_identity::TenantId,
+    reference: &musteragent_content_ref::ContentRef,
+) -> Result<(), PostgresAgentLoopJournalError> {
+    let row: Option<(String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT media_type, byte_length::text, content_hash FROM artifact.content_refs
+         WHERE tenant_id=$1 AND content_id=$2 AND state=2",
+    )
+    .bind(tenant.into_uuid())
+    .bind(reference.content_id.into_uuid())
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some((media_type, byte_length, content_hash)) = row else {
+        return Err(musteragent_runtime_content::ContentStoreError::NotFound.into());
+    };
+    if byte_length != reference.byte_length.to_string() {
+        return Err(musteragent_runtime_content::ContentStoreError::LengthMismatch.into());
+    }
+    if media_type != reference.media_type.as_str() || content_hash != reference.sha256.into_bytes()
+    {
+        return Err(musteragent_runtime_content::ContentStoreError::HashMismatch.into());
+    }
+    Ok(())
 }

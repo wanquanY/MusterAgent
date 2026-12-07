@@ -4,6 +4,7 @@
 
 mod auxiliary_routes;
 mod preset_catalog;
+mod request_body;
 mod vision_input;
 
 pub use auxiliary_routes::{MAX_AUXILIARY_MODEL_CANDIDATES, valid_auxiliary_model_routes};
@@ -12,6 +13,10 @@ pub use preset_catalog::{
     MODEL_PRESET_CATALOG_SCHEMA_VERSION, ModelPresetCatalogSnapshot, ModelProviderPreset,
     PresetApiFormat, PresetModel, model_provider_presets, preset_catalog_snapshot,
     preset_catalog_snapshot_json,
+};
+pub use request_body::{
+    DEFAULT_MAX_REQUEST_BODY_BYTES, MAX_MAX_REQUEST_BODY_BYTES, MAX_REQUEST_BODY_BYTES_PARAMETER,
+    MIN_MAX_REQUEST_BODY_BYTES, RequestBodyProfile, RequestBodyProfileError,
 };
 pub use vision_input::{
     MAX_LOGICAL_VISION_IMAGES, MAX_VISION_BATCH_BYTES, MAX_VISION_IMAGE_BYTES, VisionInputProfile,
@@ -312,6 +317,8 @@ impl ModelRoute {
         }
         VisionInputProfile::from_route(self)
             .map_err(|_| ModelContractError::InvalidVisionInputProfile)?;
+        RequestBodyProfile::from_route(self)
+            .map_err(|_| ModelContractError::InvalidRequestBodyProfile)?;
         Ok(())
     }
 
@@ -580,6 +587,8 @@ pub enum ModelContractError {
     NonFiniteParameter,
     #[error("model vision input profile is incomplete, malformed, or outside Runtime bounds")]
     InvalidVisionInputProfile,
+    #[error("model request body profile is malformed or outside Runtime bounds")]
+    InvalidRequestBodyProfile,
     #[error("credential grant reference must be a bounded opaque grant_ reference")]
     InvalidCredentialGrantRef,
     #[error("model API format is not supported by the Rust Runtime")]

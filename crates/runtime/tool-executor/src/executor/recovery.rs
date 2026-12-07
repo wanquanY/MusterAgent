@@ -6,7 +6,23 @@ use musteragent_loop::InvocationAborted;
 use musteragent_runtime_contract::execution_liveness::ExecutionScope;
 
 impl DurableToolExecutor {
-    pub(super) async fn recover_retained_result(
+    /// The retained-result recovery of a Running call, as a heap future: a
+    /// phase of the boxed execution (`execute_activity_loaded`) that keeps
+    /// its state out of that execution's state and poll frames.
+    pub(super) fn recover_retained_result<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        call: &'a PlannedToolCall,
+        material: &'a ToolExecutionMaterial,
+        durable: &'a DurableToolInvocation,
+    ) -> ApplicationFuture<
+        'a,
+        Result<Option<Result<ToolExecutionOutcome, LoopPortError>>, InvocationAborted>,
+    > {
+        Box::pin(self.recover_retained_result_inner(attempt, call, material, durable))
+    }
+
+    async fn recover_retained_result_inner(
         &self,
         attempt: &AttemptContext,
         call: &PlannedToolCall,
@@ -84,17 +100,20 @@ impl DurableToolExecutor {
             return Ok(None);
         };
         // Original outcome and recovery closure share the Tool journal transaction.
-        let completed = match super::activity::control_request(window, async {
-            self.journal
-                .complete(
-                    attempt,
-                    durable.invocation.invocation_id,
-                    outcome.clone(),
-                    self.clock.now(),
-                )
-                .await
-                .map_err(port_from_tool)
-        })
+        let completed = match super::activity::control_request(
+            window,
+            Box::pin(async {
+                self.journal
+                    .complete(
+                        attempt,
+                        durable.invocation.invocation_id,
+                        outcome.clone(),
+                        self.clock.now(),
+                    )
+                    .await
+                    .map_err(port_from_tool)
+            }),
+        )
         .await
         {
             Ok(value) => value,
@@ -103,7 +122,7 @@ impl DurableToolExecutor {
         Ok(Some(
             super::activity::control_request(
                 window,
-                self.message_for_outcome(call, material, &completed, &outcome),
+                Box::pin(self.message_for_outcome(call, material, &completed, &outcome)),
             )
             .await,
         ))

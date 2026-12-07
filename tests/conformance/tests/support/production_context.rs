@@ -66,9 +66,7 @@ pub async fn install_production_context_with_compactor(
     )
     .expect("seal production Context Runtime Snapshot");
     sqlx::query(
-        "UPDATE capability.runtime_snapshots
-         SET schema_version = $2, encoded_snapshot = $3, content_hash = $4
-         WHERE runtime_snapshot_id = $1",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $4, $3, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id = $1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version = $2, content_hash = $4, body_sha256 = $4, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id = $1",
     )
     .bind(fixture.runtime_snapshot_id.into_uuid())
     .bind(snapshot.content.schema_version.as_str())
@@ -151,5 +149,6 @@ pub async fn install_production_context_with_compactor(
         Arc::new(PostgresContextPlanStore::new(pool.clone(), codec)),
         Arc::new(CanonicalJsonContextCodec),
         compactor,
+        Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
     ))
 }

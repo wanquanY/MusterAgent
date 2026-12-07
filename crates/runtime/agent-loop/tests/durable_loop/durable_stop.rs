@@ -49,6 +49,7 @@ async fn check(boundary: Boundary) {
             retryable: false,
             retry_after_ms: None,
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         },
     )])]));
     let runtime = if boundary == Boundary::PortFailure {

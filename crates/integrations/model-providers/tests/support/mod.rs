@@ -219,6 +219,7 @@ pub(crate) fn request(api_format: ApiFormat) -> CanonicalModelRequest {
                 .model_stream,
         max_output_tokens: non_zero(256),
         temperature: Some(0.2),
+        effective_max_body_bytes: None,
     }
 }
 
@@ -293,13 +294,13 @@ fn aws_event(api_format: ApiFormat, frame: &SourceFrame) -> Vec<u8> {
     output
 }
 
-fn model_provider_id() -> ModelProviderId {
+pub fn model_provider_id() -> ModelProviderId {
     "019fa6de-38fd-7000-8000-000000000401"
         .parse()
         .expect("provider ID")
 }
 
-fn model_entry_id() -> ModelEntryId {
+pub fn model_entry_id() -> ModelEntryId {
     "019fa6de-38fd-7000-8000-000000000402"
         .parse()
         .expect("entry ID")

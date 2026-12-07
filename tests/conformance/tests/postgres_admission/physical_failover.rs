@@ -236,6 +236,7 @@ async fn exercise_switch(
         Arc::new(PostgresContextPlanStore::new(pool.clone(), codec.clone())),
         Arc::new(CanonicalJsonContextCodec),
         Arc::new(FixtureAccess),
+        Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
     ));
     let policy = Arc::new(DefaultLoopPolicy::new(
         policy_owner,

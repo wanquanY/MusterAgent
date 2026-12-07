@@ -104,7 +104,9 @@ impl Api {
         )?);
         let content = Arc::new(PostgresContentStore::new(
             database.clone(),
-            Arc::new(settings.object_store.build()?),
+            Arc::new(ObservedObjectTier::new(Arc::new(
+                settings.object_store.build()?,
+            ))),
             keys.clone(),
         ));
         musteragent_runtime_skill::OfficialSkillCatalogMaterialApplication::new(content.clone())

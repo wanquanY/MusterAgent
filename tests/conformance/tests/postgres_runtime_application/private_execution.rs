@@ -549,7 +549,7 @@ async fn dialogue_admission_is_atomic_pinned_replayable_and_private() {
         !raw.records.is_empty(),
         "worker retains native private context access"
     );
-    let retained:i64=sqlx::query_scalar("SELECT count(*) FROM capability.runtime_snapshot_content_references WHERE runtime_snapshot_id=$1").bind(ids.runtime_snapshot_id.into_uuid()).fetch_one(&pool).await.expect("private execution fixture");
+    let retained:i64=sqlx::query_scalar("SELECT count(*) FROM capability.runtime_snapshot_body_content_references refs JOIN capability.runtime_snapshots snap ON snap.tenant_id=refs.tenant_id AND snap.body_sha256=refs.body_sha256 WHERE snap.runtime_snapshot_id=$1").bind(ids.runtime_snapshot_id.into_uuid()).fetch_one(&pool).await.expect("private execution fixture");
     assert!(
         retained >= 3,
         "source commitment, instructions and host policy are retained"

@@ -79,13 +79,8 @@ impl PostgresToolExecutionMaterialSource {
         wire_name: &WireName,
     ) -> Result<ToolExecutionMaterial, MaterialError> {
         let source = self.load_run(attempt).await?;
-        let snapshot = self
-            .snapshots
-            .decode_runtime_snapshot(&source.encoded_snapshot)
-            .map_err(|_| MaterialError::Corrupt)?;
-        snapshot
-            .validate_sealed()
-            .map_err(|_| MaterialError::Corrupt)?;
+        let sealed = Arc::clone(&source.snapshot);
+        let snapshot = sealed.content();
         if source
             .owned_agent_id
             .is_some_and(|agent| agent != snapshot.agent.agent_id)
@@ -93,7 +88,7 @@ impl PostgresToolExecutionMaterialSource {
             return Err(MaterialError::Corrupt);
         }
         let resolved = musteragent_runtime_snapshot::application_catalog::resolve_tool_catalog(
-            &snapshot,
+            snapshot,
             self.application_catalogs.as_deref(),
         )
         .await
@@ -131,7 +126,7 @@ impl PostgresToolExecutionMaterialSource {
             .tool_ref
             .clone();
         let tool = resolved
-            .executable(&snapshot, self.application_catalogs.as_deref(), &key)
+            .executable(snapshot, self.application_catalogs.as_deref(), &key)
             .await
             .map_err(MaterialError::application)?;
         if ledger_material
@@ -277,12 +272,12 @@ impl PostgresToolExecutionMaterialSource {
             run_context: source.run_context,
             actor: source.actor,
             agent_id: snapshot.agent.agent_id,
-            model: snapshot.model,
+            model: snapshot.model.clone(),
             active_model_route_ordinal: source.active_model_route_ordinal,
-            auxiliary_models: snapshot.auxiliary_models,
+            auxiliary_models: snapshot.auxiliary_models.clone(),
             model_stream_budget: snapshot.execution_policy.model_stream,
             authorized_tools,
-            discovery: snapshot.discovery,
+            discovery: snapshot.discovery.clone(),
             exposure_state: ledger_material.exposure_state,
             authorization: InvocationAuthorization {
                 actor_scopes: capability_grant.allowed_scopes.clone(),
@@ -299,6 +294,8 @@ impl PostgresToolExecutionMaterialSource {
             authorized_content,
             prior_tool_results: ledger_material.prior_tool_results,
             execution_grant_proof: source.execution_grant_proof,
+            request_base_bytes: source.request_base_bytes,
+            effective_max_body_bytes: source.effective_max_body_bytes,
         })
     }
 
@@ -314,14 +311,16 @@ impl PostgresToolExecutionMaterialSource {
                     run.execution_device_id,
                     run.home_epoch::text AS home_epoch,
                     run.runtime_snapshot_id, checkpoint.active_model_route_ordinal,
-                    snapshot.encoded_snapshot,
+                    snapshot.body_sha256,
                     snapshot.execution_grant_proof_schema, snapshot.execution_grant_proof,
                     snapshot.execution_grant_proof_hash, snapshot.execution_grant_claims_hash,
                     snapshot.content_hash, conversation.purpose AS conversation_purpose, dialogue_session.source_intent_id,
                     CASE WHEN conversation.purpose <> 'standard'
                       THEN dialogue_session.agent_id ELSE NULL END AS owned_agent_id,
                     CASE WHEN conversation.purpose <> 'standard'
-                      THEN dialogue_user.principal_ref ELSE participant.principal_ref END AS principal_ref
+                      THEN dialogue_user.principal_ref ELSE participant.principal_ref END AS principal_ref,
+                    plan.request_base_bytes AS plan_request_base_bytes,
+                    plan.effective_max_body_bytes AS plan_effective_max_body_bytes
              FROM runtime.runs AS run
              JOIN runtime.attempts AS attempt
                ON attempt.tenant_id = run.tenant_id
@@ -362,6 +361,13 @@ impl PostgresToolExecutionMaterialSource {
                ON dialogue_executor.tenant_id=dialogue_session.tenant_id AND dialogue_executor.conversation_id=dialogue_session.conversation_id
                AND dialogue_executor.participant_id=run.executor_participant_id AND dialogue_executor.kind=2
                AND dialogue_executor.agent_ref=dialogue_session.agent_id AND dialogue_executor.left_at_ms IS NULL
+             LEFT JOIN LATERAL (
+                 SELECT latest.request_base_bytes, latest.effective_max_body_bytes
+                 FROM runtime.context_plans AS latest
+                 WHERE latest.tenant_id = run.tenant_id AND latest.run_id = run.run_id
+                 ORDER BY latest.iteration DESC, latest.committed_sequence DESC
+                 LIMIT 1
+             ) AS plan ON true
              WHERE run.run_id = $1
                AND ((conversation.purpose='standard' AND participant.kind=1)
                  OR (conversation.purpose IN ('dialogue_intent_coordination','agent_work_item_execution','agent_work_item_report','owner_goal_execution') AND conversation.kind=4
@@ -388,14 +394,15 @@ impl PostgresToolExecutionMaterialSource {
         .fetch_optional(&mut *conn)
         .await?
         .ok_or(MaterialError::StaleFence)?;
-        let encoded_snapshot: Vec<u8> = row.try_get("encoded_snapshot")?;
-        let persisted_hash =
-            musteragent_content_ref::Sha256::from_bytes(row.try_get::<Vec<u8>, _>("content_hash")?)
-                .map_err(|_| MaterialError::Corrupt)?;
-        if musteragent_content_ref::Sha256::digest(&encoded_snapshot) != persisted_hash {
-            return Err(MaterialError::Corrupt);
-        }
         let tenant_id: TenantId = id(row.try_get("tenant_id")?)?;
+        let reference = crate::sealed_snapshot_ref(tenant_id, &row, crate::SnapshotColumns::PLAIN)
+            .map_err(|_| MaterialError::Corrupt)?;
+        let snapshot = crate::load_sealed_snapshot(&mut conn, self.snapshots.as_ref(), reference)
+            .await
+            .map_err(|error| match error {
+                crate::SnapshotStoreError::Database(error) => MaterialError::Database(error),
+                _ => MaterialError::Corrupt,
+            })?;
         let run_context = RunContext {
             tenant_id,
             conversation_id: id(row.try_get("conversation_id")?)?,
@@ -463,12 +470,30 @@ impl PostgresToolExecutionMaterialSource {
         } else {
             None
         };
+        let request_base_bytes = row
+            .try_get::<Option<i64>, _>("plan_request_base_bytes")?
+            .map(|value| {
+                u64::try_from(value)
+                    .ok()
+                    .filter(|bytes| *bytes > 0)
+                    .ok_or(MaterialError::Corrupt)
+            })
+            .transpose()?;
+        let effective_max_body_bytes = row
+            .try_get::<Option<i64>, _>("plan_effective_max_body_bytes")?
+            .map(|value| {
+                u64::try_from(value)
+                    .ok()
+                    .filter(|bytes| *bytes > 0)
+                    .ok_or(MaterialError::Corrupt)
+            })
+            .transpose()?;
         Ok(RunMaterialSource {
             owned_agent_id,
             dialogue_input,
             run_context,
             actor,
-            encoded_snapshot,
+            snapshot,
             execution_grant_proof: crate::execution_grant_proof::from_row(&row).map_err(
                 |error| match error {
                     crate::execution_grant_proof::StoredGrantProofError::Database(error) => {
@@ -483,6 +508,8 @@ impl PostgresToolExecutionMaterialSource {
                 row.try_get::<i32, _>("active_model_route_ordinal")?,
             )
             .map_err(|_| MaterialError::Corrupt)?,
+            request_base_bytes,
+            effective_max_body_bytes,
         })
     }
 
@@ -724,9 +751,11 @@ struct RunMaterialSource {
     dialogue_input: Option<crate::dialogue_input_provenance::DialogueRunInput>,
     run_context: RunContext,
     actor: Actor,
-    encoded_snapshot: Vec<u8>,
+    snapshot: Arc<musteragent_runtime_snapshot::SealedRunSnapshot>,
     execution_grant_proof: Option<EncodedExecutionGrantProof>,
     active_model_route_ordinal: u32,
+    request_base_bytes: Option<u64>,
+    effective_max_body_bytes: Option<u64>,
 }
 
 /// Shared decoder for immutable prior-Run material. Skill discovery owns its

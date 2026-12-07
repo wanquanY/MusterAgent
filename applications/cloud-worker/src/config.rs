@@ -105,7 +105,6 @@ impl CloudWorkerSettings {
     pub fn policy(&self) -> Result<WorkerPolicy, BuildError> {
         let concurrency = NonZeroUsize::new(self.concurrency).ok_or("zero concurrency")?;
         let policy = musteragent_runtime_worker::WorkerRunnerPolicy {
-            max_inflight_runs: concurrency,
             lease_duration: Duration::from_millis(self.lease_ms),
             heartbeat_interval: Duration::from_millis(self.heartbeat_ms),
             shutdown_drain_timeout: Duration::from_millis(self.drain_ms),
@@ -340,6 +339,7 @@ impl ModelRequestHeaderHook for ConfiguredModelHeaders {
                     retryable: false,
                     retry_after_ms: None,
                     diagnostic_ref: None,
+                    encoded_body_bytes: None,
                 })
         })
     }

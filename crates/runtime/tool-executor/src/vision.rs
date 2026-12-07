@@ -69,6 +69,8 @@ impl VisionCapabilityHandler {
                                     .collect()
                             })
                             .unwrap_or_default(),
+                        request_base_bytes: material.request_base_bytes,
+                        effective_max_body_bytes: material.effective_max_body_bytes,
                     },
                     parent,
                 )
@@ -278,6 +280,7 @@ fn workspace_id(
 }
 
 fn vision_failure(error: VisionCapabilityError) -> Result<CapabilityOutcome, LoopPortError> {
+    let owned_message: String;
     let (code, retryable, message) = match error {
         VisionCapabilityError::InvalidInput => (
             ErrorCode::InvalidCommand,
@@ -289,16 +292,46 @@ fn vision_failure(error: VisionCapabilityError) -> Result<CapabilityOutcome, Loo
             false,
             "Vision analysis returned an invalid result",
         ),
-        VisionCapabilityError::InputLimit => (
-            ErrorCode::InvalidCommand,
-            false,
-            "The image batch exceeds the frozen visual input limits",
-        ),
-        VisionCapabilityError::JointInputLimit => (
-            ErrorCode::InvalidCommand,
-            false,
-            "Joint visual analysis requires more images in one request than the frozen route supports",
-        ),
+        VisionCapabilityError::InputLimit {
+            max_fit,
+            oversized_single,
+        } => {
+            owned_message = if oversized_single && max_fit > 0 {
+                format!(
+                    "At least one image in this batch is individually too large for the current request budget or per-image limit (only the first {max_fit} image(s) fit); remove or resize the oversized image before retrying"
+                )
+            } else if oversized_single {
+                "The image is individually too large for the current request budget or per-image visual input limit and cannot fit even in a single-image call".to_owned()
+            } else if max_fit > 0 {
+                format!(
+                    "The image batch exceeds the current request budget; at most {max_fit} image(s) fit in one vision_analyze call—split into smaller batches"
+                )
+            } else {
+                "The image batch exceeds the current request budget or visual input limit"
+                    .to_owned()
+            };
+            (ErrorCode::InvalidCommand, false, owned_message.as_str())
+        }
+        VisionCapabilityError::JointInputLimit {
+            max_fit,
+            oversized_single,
+        } => {
+            owned_message = if oversized_single && max_fit > 0 {
+                format!(
+                    "At least one image in this joint visual analysis request is individually too large for the current budget or per-image limit (only the first {max_fit} image(s) fit); remove or resize the oversized image before retrying"
+                )
+            } else if oversized_single {
+                "An image in this joint visual analysis request is individually too large for the current budget or per-image limit and cannot fit even in a single-image call".to_owned()
+            } else if max_fit > 0 {
+                format!(
+                    "Joint visual analysis requires more images in one request than fit in the current budget (at most {max_fit} image(s) fit per call); split into batches of at most {max_fit} or use analysis_mode=independent"
+                )
+            } else {
+                "Joint visual analysis exceeds the current request budget or visual input limit"
+                    .to_owned()
+            };
+            (ErrorCode::InvalidCommand, false, owned_message.as_str())
+        }
         VisionCapabilityError::UnauthorizedContent => (
             ErrorCode::PolicyDenied,
             false,
@@ -459,5 +492,64 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidCommand);
         assert!(!error.retryable);
         assert!(error.safe_message.as_str().contains("non-image"));
+    }
+
+    #[test]
+    fn vision_failure_messages_distinguish_single_oversized_image_from_batch_split() {
+        let batch_split = failed(VisionCapabilityError::InputLimit {
+            max_fit: 2,
+            oversized_single: false,
+        });
+        assert!(
+            batch_split
+                .safe_message
+                .as_str()
+                .contains("split into smaller batches")
+        );
+
+        let single_with_prefix = failed(VisionCapabilityError::InputLimit {
+            max_fit: 2,
+            oversized_single: true,
+        });
+        assert!(
+            single_with_prefix
+                .safe_message
+                .as_str()
+                .contains("individually too large")
+        );
+        assert!(
+            !single_with_prefix
+                .safe_message
+                .as_str()
+                .contains("split into smaller batches")
+        );
+
+        let joint_batch = failed(VisionCapabilityError::JointInputLimit {
+            max_fit: 2,
+            oversized_single: false,
+        });
+        assert!(
+            joint_batch
+                .safe_message
+                .as_str()
+                .contains("analysis_mode=independent")
+        );
+
+        let joint_single = failed(VisionCapabilityError::JointInputLimit {
+            max_fit: 2,
+            oversized_single: true,
+        });
+        assert!(
+            joint_single
+                .safe_message
+                .as_str()
+                .contains("individually too large")
+        );
+        assert!(
+            !joint_single
+                .safe_message
+                .as_str()
+                .contains("analysis_mode=independent")
+        );
     }
 }

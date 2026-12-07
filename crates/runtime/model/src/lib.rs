@@ -10,8 +10,14 @@ pub use recovery::{model_retry_not_before, remaining_model_retry_delay};
 
 mod approval_observation;
 mod argument_diagnostic;
+mod cache_observation;
 mod canonical;
 pub use approval_observation::{ToolApprovalObservation, ToolApprovalResolution};
+pub use cache_observation::{
+    CacheObservation, ModelCallObservation, ModelCallObservationHandle, ReasoningDropKind,
+    ReasoningDropObservation, ReasoningDropReason, ReasoningDropSource, UsageDecoderKey,
+    WireSegmentHashes,
+};
 mod dialogue_input;
 mod native_publication;
 mod public_delivery_repair;
@@ -25,6 +31,7 @@ mod execution;
 mod failure;
 mod fallback;
 mod port;
+mod sizer;
 mod stream_state;
 pub mod transport_authority;
 
@@ -44,6 +51,11 @@ pub use execution::{
 };
 pub use fallback::{FallbackContractError, ModelFallbackPlan};
 pub use port::{ModelEventStream, ModelProvider};
+#[cfg(feature = "test-support")]
+pub use sizer::FixtureEncodedRequestSizer;
+pub use sizer::{
+    EncodedRequestSizeError, EncodedRequestSizer, base64_encoded_len, media_body_budget_cap,
+};
 pub use stream_state::{ModelStreamProgress, ModelStreamState, ModelStreamStateError};
 
 /// Canonical media type for every newly sealed provider-neutral model request.

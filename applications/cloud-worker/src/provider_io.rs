@@ -1,7 +1,10 @@
 use crate::WorkerTraceContextSource;
+use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 use musteragent_identity::{TenantId, ToolCallId};
 use musteragent_loop::LoopPortError;
-use musteragent_model_providers::{ContentResolver, ContentResolverError, ResolvedContent};
+use musteragent_model_providers::{
+    ContentBatchFuture, ContentResolver, ContentResolverError, ResolvedContent,
+};
 use musteragent_run::AttemptContext;
 use musteragent_runtime_content::{ContentStore, ContentStoreError};
 use musteragent_runtime_contract::{
@@ -10,6 +13,9 @@ use musteragent_runtime_contract::{
 use secrecy::SecretSlice;
 use sqlx::{PgPool, Row as _};
 use std::{future::Future, pin::Pin, sync::Arc};
+
+/// Bounded concurrency for Cloud batch content reads per model request.
+const RESOLVE_BATCH_CONCURRENCY: usize = 4;
 
 /// Tenant-authorized adapter from Runtime ContentStore to Provider content.
 pub struct RuntimeModelContentResolver {
@@ -49,6 +55,23 @@ impl ContentResolver for RuntimeModelContentResolver {
                 media_type: content_ref.media_type.clone(),
                 bytes: SecretSlice::new(bytes.into_boxed_slice()),
             })
+        })
+    }
+
+    fn resolve_batch<'a>(
+        &'a self,
+        tenant_id: TenantId,
+        content_refs: &'a [&'a musteragent_content_ref::ContentRef],
+    ) -> ContentBatchFuture<'a> {
+        let reads: Vec<_> = content_refs
+            .iter()
+            .map(|content_ref| self.resolve(tenant_id, content_ref))
+            .collect();
+        Box::pin(async move {
+            stream::iter(reads)
+                .buffered(RESOLVE_BATCH_CONCURRENCY)
+                .try_collect()
+                .await
         })
     }
 }

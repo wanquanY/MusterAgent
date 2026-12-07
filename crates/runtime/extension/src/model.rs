@@ -145,6 +145,9 @@ impl<'a> ModelExecution<'a> for ObservedExecution<'a> {
     fn stop_control(&self) -> Arc<dyn ExecutionStopControl> {
         self.inner.stop_control()
     }
+    fn observation_handle(&self) -> Option<ModelCallObservationHandle> {
+        self.inner.observation_handle()
+    }
     fn annotate(&mut self, annotations: ModelRequestAnnotations) -> Result<(), ProviderError> {
         if self.prepared {
             return Err(provider_error());
@@ -283,5 +286,6 @@ fn provider_error() -> ProviderError {
         retryable: false,
         retry_after_ms: None,
         diagnostic_ref: None,
+        encoded_body_bytes: None,
     }
 }

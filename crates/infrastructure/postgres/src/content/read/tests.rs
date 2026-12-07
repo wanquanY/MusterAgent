@@ -5,19 +5,19 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use musteragent_content_ref::{ContentRef, MediaType};
+use musteragent_content_ref::{ContentRef, MediaType, Sha256};
 use musteragent_identity::{DottedKey, TenantId};
 use musteragent_runtime_content::{
     ApplicationFuture, BlobIdentity, BlobPutDisposition, BlobStore, BlobStoreError, ContentStore,
     ContentStoreError, PutBlob, PutBlobReceipt, PutContent, StorageLocator,
 };
 use musteragent_storage_protection::OpaqueRefKeyring;
-use musteragent_testkit::IsolatedPostgres;
+use musteragent_testkit::{IsolatedPostgres, PostgresRoundTripMeter};
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::{PostgresContentStore, PostgresTieredBlobStore, migrate};
+use crate::{ObservedObjectTier, PostgresContentStore, migrate};
 
 struct Blobs {
     bodies: Mutex<HashMap<BlobIdentity, Vec<u8>>>,
@@ -152,7 +152,7 @@ impl Fixture {
             OpaqueRefKeyring::new(key_id.clone(), [(key_id, [31; 32])]).expect("read new fixture"),
         );
         let blobs = Arc::new(Blobs::default());
-        let tiered = Arc::new(PostgresTieredBlobStore::new(pool.clone(), blobs.clone()));
+        let tiered = Arc::new(ObservedObjectTier::new(blobs.clone()));
         Self {
             store: PostgresContentStore::new(pool.clone(), tiered, keys),
             pool,
@@ -183,9 +183,6 @@ impl Fixture {
 #[tokio::test]
 async fn hot_batch_preserves_144_items_duplicates_and_fresh_full_reference_authorization() {
     let f = Fixture::new().await;
-    let watch = f.store.connect_cache_watch().await.expect(
-        "hot batch preserves 144 items duplicates and fresh full reference authorization fixture",
-    );
     let mut refs = Vec::new();
     let mut expected = Vec::new();
     for n in 0_u32..144 {
@@ -197,26 +194,32 @@ async fn hot_batch_preserves_144_items_duplicates_and_fresh_full_reference_autho
     expected.reverse();
     refs.push(refs[1].clone());
     expected.push(expected[1].clone());
-    assert_eq!(f.store.read_batch(f.tenant, &refs).await.expect("hot batch preserves 144 items duplicates and fresh full reference authorization fixture"), expected);
+    assert_eq!(
+        f.store
+            .read_batch(f.tenant, &refs)
+            .await
+            .expect("first batch"),
+        expected
+    );
     let reads = f.blobs.reads.load(Ordering::SeqCst);
     assert_eq!(reads, 1);
-    assert_eq!(f.store.cache_stats().expect("hot batch preserves 144 items duplicates and fresh full reference authorization fixture").entries, 144);
-    let revision: i64 = sqlx::query_scalar("SELECT revision FROM artifact.content_cache_revision")
-        .fetch_one(&f.pool)
-        .await
-        .expect("hot batch preserves 144 items duplicates and fresh full reference authorization fixture");
+    let stats = f.store.cache_stats().expect("stats");
+    assert_eq!(stats.entries, 144);
+    // Inline puts left their bytes in the cache: only the object-tier item
+    // was read.
+    assert_eq!(stats.hits, 143);
+    // A new publication changes no row an earlier read authorized.
     f.put(b"new publication does not invalidate history".to_vec())
         .await;
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT revision FROM artifact.content_cache_revision")
-            .fetch_one(&f.pool)
+        f.store
+            .read_batch(f.tenant, &refs)
             .await
-            .expect("hot batch preserves 144 items duplicates and fresh full reference authorization fixture"),
-        revision
+            .expect("second batch"),
+        expected
     );
-    assert_eq!(f.store.read_batch(f.tenant, &refs).await.expect("hot batch preserves 144 items duplicates and fresh full reference authorization fixture"), expected);
     assert_eq!(f.blobs.reads.load(Ordering::SeqCst), reads);
-    assert_eq!(f.store.cache_stats().expect("hot batch preserves 144 items duplicates and fresh full reference authorization fixture").hits, 144);
+    assert_eq!(f.store.cache_stats().expect("stats").hits, stats.hits + 144);
     assert_eq!(
         f.store.read(TenantId::generate(), &refs[0]).await,
         Err(ContentStoreError::Unauthorized)
@@ -227,14 +230,11 @@ async fn hot_batch_preserves_144_items_duplicates_and_fresh_full_reference_autho
         f.store.read(f.tenant, &forged).await,
         Err(ContentStoreError::Invariant)
     );
-    drop(watch);
-    assert_eq!(f.store.cache_stats().expect("hot batch preserves 144 items duplicates and fresh full reference authorization fixture").entries, 0);
 }
 
 #[tokio::test]
 async fn public_release_batches_preserve_storage_scope_and_fresh_revocation() {
     let f = Fixture::new().await;
-    let _watch = f.store.connect_cache_watch().await.expect("cache watch");
     let public_inline_bytes = b"public inline release".to_vec();
     let public_external_bytes = vec![29; 300_000];
     let mut public = Vec::new();
@@ -294,7 +294,8 @@ async fn public_release_batches_preserve_storage_scope_and_fresh_revocation() {
         Err(ContentStoreError::Invariant)
     );
 
-    // An unconsumed invalidation must not expose either cached public body.
+    // Without any notification, a changed inline row has a new version: the
+    // cached public body is not served and the stored one fails verification.
     sqlx::query("UPDATE artifact.inline_content_blobs SET content_bytes=$1 WHERE content_id=$2")
         .bind(vec![0_u8; public[0].byte_length as usize])
         .bind(public[0].content_id.into_uuid())
@@ -310,61 +311,52 @@ async fn public_release_batches_preserve_storage_scope_and_fresh_revocation() {
 }
 
 #[tokio::test]
-async fn a_deletion_holding_the_revision_row_does_not_stall_or_fail_reads() {
+async fn a_read_takes_no_lock_a_deletion_could_hold() {
     let f = Fixture::new().await;
-    let _watch = f.store.connect_cache_watch().await.expect("cache watch");
     let reference = f.put(b"bounded cache publication".to_vec()).await;
-    // A deletion in progress holds the revision row until it commits.
-    let mut blocker = f.pool.begin().await.expect("isolated revision lock owner");
-    sqlx::query("SELECT revision FROM artifact.content_cache_revision WHERE singleton FOR UPDATE")
+    // A deletion in progress holds the reference row until it commits.
+    let mut blocker = f.pool.begin().await.expect("deletion transaction");
+    sqlx::query("SELECT 1 FROM artifact.content_refs WHERE content_id=$1 FOR UPDATE")
+        .bind(reference.content_id.into_uuid())
         .fetch_one(&mut *blocker)
         .await
-        .expect("hold the revision row");
+        .expect("hold the reference row");
 
     let result = tokio::time::timeout(Duration::from_secs(2), f.store.read(f.tenant, &reference))
         .await
         .expect("a read takes no lock a deletion could hold");
     assert_eq!(result.expect("read"), b"bounded cache publication");
     assert_eq!(f.store.cache_stats().expect("cache stats").entries, 1);
-    blocker.rollback().await.expect("release revision lock");
+    blocker.rollback().await.expect("release the row");
 }
 
 #[tokio::test]
-async fn deletion_is_authoritative_even_when_notification_has_not_been_consumed() {
+async fn deletion_is_authoritative_even_when_no_notification_was_consumed() {
     let f = Fixture::new().await;
-    let _watch =
-        f.store.connect_cache_watch().await.expect(
-            "deletion is authoritative even when notification has not been consumed fixture",
-        );
     let reference = f.put(b"original".to_vec()).await;
     f.store
         .read(f.tenant, &reference)
         .await
-        .expect("deletion is authoritative even when notification has not been consumed fixture");
+        .expect("cached read");
+    let cached = f.store.cache_stats().expect("stats");
+    assert_eq!(cached.entries, 1);
+    // No listener runs: the cached entry stays in memory, never served.
     f.tombstone(&reference).await;
     assert_eq!(
         f.store.read(f.tenant, &reference).await,
         Err(ContentStoreError::NotFound)
     );
+    let stats = f.store.cache_stats().expect("stats");
+    assert_eq!(stats.invalidations, 0);
     assert_eq!(
-        f.store
-            .cache_stats()
-            .expect(
-                "deletion is authoritative even when notification has not been consumed fixture"
-            )
-            .entries,
-        0
+        stats.hits, cached.hits,
+        "the metadata refused the read before any lookup"
     );
 }
 
 #[tokio::test]
-async fn late_external_read_cannot_publish_across_committed_deletion() {
+async fn an_external_read_concurrent_with_a_deletion_leaves_nothing_a_later_read_is_served() {
     let f = Fixture::new().await;
-    let _watch = f
-        .store
-        .connect_cache_watch()
-        .await
-        .expect("late external read cannot publish across committed deletion fixture");
     let reference = f.put(vec![7; 300_000]).await;
     f.blobs.pause.store(true, Ordering::SeqCst);
     let store = f.store.clone();
@@ -373,30 +365,26 @@ async fn late_external_read_cannot_publish_across_committed_deletion() {
     let reader = tokio::spawn(async move { store.read(tenant, &delayed).await });
     tokio::time::timeout(Duration::from_secs(2), f.blobs.entered.acquire())
         .await
-        .expect("late external read cannot publish across committed deletion fixture")
-        .expect("late external read cannot publish across committed deletion fixture")
+        .expect("external read entered")
+        .expect("read signal")
         .forget();
     f.tombstone(&reference).await;
     f.blobs.release.add_permits(1);
+    // The read was authorized before the deletion committed and is ordered
+    // before it, as any read that started first.
+    assert_eq!(reader.await.expect("reader task"), Ok(vec![7; 300_000]));
+    f.blobs.pause.store(false, Ordering::SeqCst);
+    let reads = f.blobs.reads.load(Ordering::SeqCst);
     assert_eq!(
-        reader
-            .await
-            .expect("late external read cannot publish across committed deletion fixture"),
+        f.store.read(f.tenant, &reference).await,
         Err(ContentStoreError::NotFound)
     );
-    assert_eq!(
-        f.store
-            .cache_stats()
-            .expect("late external read cannot publish across committed deletion fixture")
-            .entries,
-        0
-    );
+    assert_eq!(f.blobs.reads.load(Ordering::SeqCst), reads);
 }
 
 #[tokio::test]
-async fn unrelated_tenant_revocations_do_not_restart_or_fail_an_authorized_external_read() {
+async fn unrelated_tenant_deletions_do_not_restart_or_fail_an_authorized_external_read() {
     let f = Fixture::new().await;
-    let _watch = f.store.connect_cache_watch().await.expect("cache watch");
     let bytes = vec![9; 300_000];
     let reference = f.put(bytes.clone()).await;
     let other_tenant = TenantId::generate();
@@ -418,9 +406,6 @@ async fn unrelated_tenant_revocations_do_not_restart_or_fail_an_authorized_exter
         .expect("external read entered")
         .expect("read signal")
         .forget();
-
-    // Both metadata and inline deletion invalidate the global revision, while
-    // the exact reference being read remains authorized and byte-identical.
     f.store
         .delete(other_tenant, &unrelated)
         .await
@@ -429,7 +414,7 @@ async fn unrelated_tenant_revocations_do_not_restart_or_fail_an_authorized_exter
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), reader)
             .await
-            .expect("unrelated invalidation must not restart object I/O")
+            .expect("unrelated deletion must not restart object I/O")
             .expect("reader task"),
         Ok(bytes),
     );
@@ -437,170 +422,256 @@ async fn unrelated_tenant_revocations_do_not_restart_or_fail_an_authorized_exter
 }
 
 #[tokio::test]
-async fn inline_body_tampering_during_a_batch_cannot_return_previously_verified_bytes() {
+async fn a_changed_inline_body_is_verified_again_although_its_old_bytes_are_cached() {
     let f = Fixture::new().await;
-    let _watch = f.store.connect_cache_watch().await.expect("cache watch");
     let inline = f.put(b"original".to_vec()).await;
-    let external = f.put(vec![3; 300_000]).await;
-    // Populate L1 first: the batch will initially reuse these verified bytes.
     f.store
         .read(f.tenant, &inline)
         .await
         .expect("warm inline bytes");
-    f.blobs.pause.store(true, Ordering::SeqCst);
-    let store = f.store.clone();
-    let tenant = f.tenant;
-    let refs = [inline.clone(), external];
-    let reader = tokio::spawn(async move { store.read_batch(tenant, &refs).await });
-    tokio::time::timeout(Duration::from_secs(2), f.blobs.entered.acquire())
-        .await
-        .expect("external read entered")
-        .expect("read signal")
-        .forget();
+    let warm = f.store.cache_stats().expect("stats").hits;
     // Leave declared hash/length intact: metadata identity alone cannot detect
-    // this change. The inline tuple version must force fresh body verification.
+    // this change. The inline row's new version forces a fresh body read.
     sqlx::query("UPDATE artifact.inline_content_blobs SET content_bytes=$2 WHERE content_id=$1")
         .bind(inline.content_id.into_uuid())
         .bind(b"tampered".as_slice())
         .execute(&f.pool)
         .await
         .expect("tamper inline body");
-    f.blobs.release.add_permits(1);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), reader)
-            .await
-            .expect("fresh integrity check is bounded")
-            .expect("reader task"),
+        f.store.read(f.tenant, &inline).await,
         Err(ContentStoreError::HashMismatch),
     );
-    assert_eq!(f.store.cache_stats().expect("cache stats").entries, 0);
+    assert_eq!(f.store.cache_stats().expect("cache stats").hits, warm);
 }
 
 #[tokio::test]
-async fn rollback_keeps_cache_but_committed_body_change_clears_and_reverifies() {
+async fn a_rolled_back_deletion_keeps_serving_cached_bytes() {
     let f = Fixture::new().await;
-    let _watch = f
-        .store
-        .connect_cache_watch()
-        .await
-        .expect("rollback keeps cache but committed body change clears and reverifies fixture");
     let reference = f.put(b"original".to_vec()).await;
     f.store
         .read(f.tenant, &reference)
         .await
-        .expect("rollback keeps cache but committed body change clears and reverifies fixture");
-    let before = f
-        .store
-        .cache_stats()
-        .expect("rollback keeps cache but committed body change clears and reverifies fixture");
-    let mut tx = f
-        .pool
-        .begin()
-        .await
-        .expect("rollback keeps cache but committed body change clears and reverifies fixture");
+        .expect("cached read");
+    let warm = f.store.cache_stats().expect("stats").hits;
+    let mut tx = f.pool.begin().await.expect("deletion transaction");
     sqlx::query("UPDATE artifact.content_refs SET state=3 WHERE content_id=$1")
         .bind(reference.content_id.into_uuid())
         .execute(&mut *tx)
         .await
-        .expect("rollback keeps cache but committed body change clears and reverifies fixture");
-    tx.rollback()
-        .await
-        .expect("rollback keeps cache but committed body change clears and reverifies fixture");
+        .expect("tombstone");
+    tx.rollback().await.expect("roll back");
     assert_eq!(
         f.store
             .read(f.tenant, &reference)
             .await
-            .expect("rollback keeps cache but committed body change clears and reverifies fixture"),
+            .expect("cached read"),
         b"original"
     );
-    assert_eq!(
-        f.store
-            .cache_stats()
-            .expect("rollback keeps cache but committed body change clears and reverifies fixture")
-            .invalidations,
-        before.invalidations
+    assert_eq!(f.store.cache_stats().expect("stats").hits, warm + 1);
+}
+
+/// Tenant A's deletions (GC deletes rows, erasure tombstones them) free only
+/// tenant A's entries in every process; tenant B's entries, tenant B's reads
+/// in flight and public release material stay.
+#[tokio::test]
+async fn a_tenants_deletions_free_only_that_tenants_entries_in_every_process() {
+    let f = Fixture::new().await;
+    let other = TenantId::generate();
+    let put_for = |tenant: TenantId, bytes: &'static [u8]| {
+        let store = f.store.clone();
+        async move {
+            store
+                .put(PutContent {
+                    tenant_id: tenant,
+                    media_type: MediaType::new("text/plain").expect("media type"),
+                    bytes: bytes.to_vec(),
+                })
+                .await
+                .expect("put")
+        }
+    };
+    let erased_by_gc = put_for(f.tenant, b"tenant A, collected").await;
+    let erased_by_erasure = put_for(f.tenant, b"tenant A, erased").await;
+    let kept = put_for(other, b"tenant B").await;
+    // A second process sharing the database.
+    let peer = PostgresContentStore::new(
+        f.pool.clone(),
+        Arc::new(ObservedObjectTier::new(f.blobs.clone())),
+        Arc::new(
+            OpaqueRefKeyring::new(
+                DottedKey::new("test.lossless.content").expect("key id"),
+                [(
+                    DottedKey::new("test.lossless.content").expect("key id"),
+                    [31; 32],
+                )],
+            )
+            .expect("keys"),
+        ),
     );
-    sqlx::query("UPDATE artifact.inline_content_blobs SET content_bytes=$2 WHERE content_id=$1")
-        .bind(reference.content_id.into_uuid())
-        .bind(b"tampered".as_slice())
+    let mut watches = Vec::new();
+    let cancellation = CancellationToken::new();
+    for store in [&f.store, &peer] {
+        let watch = store.connect_cache_watch().await.expect("erasure listener");
+        watches.push(tokio::spawn(watch.run(cancellation.clone())));
+        store
+            .read_batch(f.tenant, &[erased_by_gc.clone(), erased_by_erasure.clone()])
+            .await
+            .expect("tenant A reads");
+        store.read(other, &kept).await.expect("tenant B read");
+        let cache = store.material_cache().expect("cache");
+        cache
+            .publish_public_release_material(
+                "test.catalogue.v1",
+                Sha256::digest(b"page"),
+                PublicPage(vec![1; 64]),
+            )
+            .expect("public material");
+        assert_eq!(store.cache_stats().expect("stats").entries, 4);
+    }
+    let in_flight = peer
+        .material_cache()
+        .expect("cache")
+        .begin_read(other)
+        .expect("tenant B read in flight");
+
+    // GC deletes rows; erasure tombstones them.
+    sqlx::query("DELETE FROM artifact.content_refs WHERE content_id=$1")
+        .bind(erased_by_gc.content_id.into_uuid())
         .execute(&f.pool)
         .await
-        .expect("rollback keeps cache but committed body change clears and reverifies fixture");
-    assert_eq!(
-        f.store.read(f.tenant, &reference).await,
-        Err(ContentStoreError::HashMismatch)
+        .expect("collect");
+    f.tombstone(&erased_by_erasure).await;
+    for store in [&f.store, &peer] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store.cache_stats().expect("stats").entries != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("tenant A's entries freed");
+        assert_eq!(
+            store.read(other, &kept).await.expect("tenant B"),
+            b"tenant B"
+        );
+        assert!(
+            store
+                .material_cache()
+                .expect("cache")
+                .public_release_material::<PublicPage>(
+                    "test.catalogue.v1",
+                    Sha256::digest(b"page"),
+                )
+                .expect("public lookup")
+                .is_some()
+        );
+    }
+    assert!(
+        peer.material_cache()
+            .expect("cache")
+            .publish_material_after_authorization(
+                &in_flight,
+                "test.derived.v1",
+                Sha256::digest(b"derived"),
+                PublicPage(vec![2; 8]),
+            )
+            .is_ok(),
+        "tenant A's erasure does not fence tenant B"
     );
-    assert_eq!(
-        f.store
-            .cache_stats()
-            .expect("rollback keeps cache but committed body change clears and reverifies fixture")
-            .entries,
-        0
-    );
+    cancellation.cancel();
+    for watch in watches {
+        watch.await.expect("watch task").expect("watch result");
+    }
+}
+
+struct PublicPage(Vec<u8>);
+impl musteragent_runtime_content::RetainedContentMaterial for PublicPage {
+    fn retained_bytes(&self) -> usize {
+        self.0.len()
+    }
 }
 
 #[tokio::test]
-async fn supervised_listener_erases_idle_memory_and_drop_disables_retention() {
+async fn the_store_hands_out_one_retaining_cache_from_composition_on() {
     let f = Fixture::new().await;
-    let reference = f.put(b"idle history".to_vec()).await;
-    f.store
-        .read(f.tenant, &reference)
-        .await
-        .expect("supervised listener erases idle memory and drop disables retention fixture");
-    assert_eq!(
-        f.store
-            .cache_stats()
-            .expect("supervised listener erases idle memory and drop disables retention fixture")
-            .entries,
-        0,
-        "no listener means no retained L1"
+    // Consumers take their handle at composition, before any listener exists.
+    let handle = f.store.material_cache().expect("cache handle");
+    assert!(Arc::ptr_eq(
+        &handle,
+        &f.store.material_cache().expect("the same cache")
+    ));
+    let digest = Sha256::digest(b"catalogue page");
+    handle
+        .publish_public_release_material("composition.v1", digest, PublicPage(vec![1; 128]))
+        .expect("publication");
+    assert!(
+        handle
+            .public_release_material::<PublicPage>("composition.v1", digest)
+            .expect("lookup")
+            .is_some()
     );
-    let watch = f
-        .store
-        .connect_cache_watch()
+    let body = b"read before any listener".to_vec();
+    let reference = f.put(body.clone()).await;
+    assert_eq!(f.store.read(f.tenant, &reference).await, Ok(body.clone()));
+    assert_eq!(f.store.read(f.tenant, &reference).await, Ok(body));
+    // The put left its bytes in the cache: both reads hit, as did the
+    // public lookup.
+    let stats = f.store.cache_stats().expect("stats");
+    assert_eq!((stats.entries, stats.hits), (2, 3));
+}
+
+#[tokio::test]
+async fn a_cached_read_costs_its_metadata_statement_and_a_miss_one_body_statement_more() {
+    let f = Fixture::new().await;
+    let meter = PostgresRoundTripMeter::start(f._postgres.connection_url())
         .await
-        .expect("supervised listener erases idle memory and drop disables retention fixture");
-    let cancellation = CancellationToken::new();
-    let task = tokio::spawn(watch.run(cancellation.clone()));
-    f.store
-        .read(f.tenant, &reference)
+        .expect("round-trip meter");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(meter.connection_url())
         .await
-        .expect("supervised listener erases idle memory and drop disables retention fixture");
+        .expect("metered pool");
+    let key_id = DottedKey::new("test.lossless.content").expect("key id");
+    let keys = Arc::new(OpaqueRefKeyring::new(key_id.clone(), [(key_id, [31; 32])]).expect("keys"));
+    let tiered = Arc::new(ObservedObjectTier::new(f.blobs.clone()));
+    let store = PostgresContentStore::new(pool.clone(), tiered, keys);
+    // Warm the connection and its prepared statements first.
+    let warm = f.put(b"warm".to_vec()).await;
+    store.read(f.tenant, &warm).await.expect("warm read");
+    // Pool liveness pings are the pool's policy, not this read's protocol.
+    let statements = || meter.round_trips() - meter.liveness_checks();
+    let reference = f.put(b"inline history".to_vec()).await;
+    let before = statements();
     assert_eq!(
-        f.store
-            .cache_stats()
-            .expect("supervised listener erases idle memory and drop disables retention fixture")
-            .entries,
-        1
+        store.read(f.tenant, &reference).await.expect("miss"),
+        b"inline history"
     );
+    assert_eq!(statements() - before, 2, "metadata and body");
+    let before = statements();
+    assert_eq!(
+        store.read(f.tenant, &reference).await.expect("hit"),
+        b"inline history"
+    );
+    assert_eq!(statements() - before, 1, "metadata only");
+    // Another reference's deletion changes nothing this read authorized.
+    let other = f.put(b"disposable".to_vec()).await;
+    f.store
+        .delete(f.tenant, &other)
+        .await
+        .expect("unrelated deletion");
+    let before = statements();
+    assert_eq!(
+        store
+            .read(f.tenant, &reference)
+            .await
+            .expect("after deletion"),
+        b"inline history"
+    );
+    assert_eq!(statements() - before, 1);
     f.tombstone(&reference).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while f
-            .store
-            .cache_stats()
-            .expect("supervised listener erases idle memory and drop disables retention fixture")
-            .entries
-            != 0
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("supervised listener erases idle memory and drop disables retention fixture");
-    cancellation.cancel();
-    task.await
-        .expect("supervised listener erases idle memory and drop disables retention fixture")
-        .expect("supervised listener erases idle memory and drop disables retention fixture");
-    let other = f
-        .put(b"still readable after listener shutdown".to_vec())
-        .await;
-    assert!(f.store.read(f.tenant, &other).await.is_ok());
     assert_eq!(
-        f.store
-            .cache_stats()
-            .expect("supervised listener erases idle memory and drop disables retention fixture")
-            .entries,
-        0
+        store.read(f.tenant, &reference).await,
+        Err(ContentStoreError::NotFound)
     );
 }
 
@@ -610,30 +681,101 @@ async fn listener_reconnect_gap_clears_cached_bytes_without_waiting_for_another_
     let reference = f
         .put(b"history at risk of missed deletion notification".to_vec())
         .await;
-    let mut watch = f.store.connect_cache_watch().await.expect("listener reconnect gap clears cached bytes without waiting for another notification fixture");
+    let mut watch = f
+        .store
+        .connect_cache_watch()
+        .await
+        .expect("connect cache watch");
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut watch.listener)
         .await
-        .expect("listener reconnect gap clears cached bytes without waiting for another notification fixture");
-    f.store.read(f.tenant, &reference).await.expect("listener reconnect gap clears cached bytes without waiting for another notification fixture");
-    let before = f.store.cache_stats().expect("listener reconnect gap clears cached bytes without waiting for another notification fixture").invalidations;
+        .expect("read backend pid");
+    f.store
+        .read(f.tenant, &reference)
+        .await
+        .expect("warm cached read");
+    let before = f.store.cache_stats().expect("cache stats").invalidations;
     sqlx::query("SELECT pg_terminate_backend($1)")
         .bind(pid)
         .execute(&f.pool)
         .await
-        .expect("listener reconnect gap clears cached bytes without waiting for another notification fixture");
+        .expect("terminate listener backend");
     // The listener was not polled at termination. Start its supervisor only
     // now to deterministically exercise the reconnect gap with retained data.
     let cancellation = CancellationToken::new();
     let task = tokio::spawn(watch.run(cancellation.clone()));
     tokio::time::timeout(Duration::from_secs(3), async {
-        while f.store.cache_stats().expect("listener reconnect gap clears cached bytes without waiting for another notification fixture").invalidations == before {
+        while f.store.cache_stats().expect("cache stats").invalidations == before {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("listener reconnect gap clears cached bytes without waiting for another notification fixture");
-    assert_eq!(f.store.cache_stats().expect("listener reconnect gap clears cached bytes without waiting for another notification fixture").entries, 0);
+    .expect("reconnect gap invalidated cache");
+    assert_eq!(f.store.cache_stats().expect("cache stats").entries, 0);
     cancellation.cancel();
-    task.await.expect("listener reconnect gap clears cached bytes without waiting for another notification fixture").expect("listener reconnect gap clears cached bytes without waiting for another notification fixture");
+    task.await.expect("watch task").expect("watch result");
+}
+
+/// Readers accept model-visible Tool results up to the request's inline limit;
+/// the table refuses anything larger.
+#[tokio::test]
+async fn inline_rows_up_to_the_model_visible_limit_are_readable_and_larger_ones_refused() {
+    let f = Fixture::new().await;
+    let bytes = vec![11_u8; 600_000];
+    // Above the ordinary write boundary: written to the object tier.
+    let reference = f.put(bytes.clone()).await;
+    let identity = BlobIdentity {
+        tenant_id: f.tenant,
+        content_id: reference.content_id,
+    };
+    let insert = |content_id: uuid::Uuid, body: Vec<u8>| {
+        let pool = f.pool.clone();
+        let tenant = f.tenant;
+        async move {
+            sqlx::query(
+                "INSERT INTO artifact.inline_content_blobs
+                 (tenant_id, content_id, byte_length, content_hash, content_bytes)
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(tenant.into_uuid())
+            .bind(content_id)
+            .bind(i64::try_from(body.len()).expect("length"))
+            .bind(Sha256::digest(&body).into_bytes().to_vec())
+            .bind(body)
+            .execute(&pool)
+            .await
+        }
+    };
+    insert(reference.content_id.into_uuid(), bytes.clone())
+        .await
+        .expect("inline row up to the model-visible limit");
+    f.blobs.bodies.lock().expect("bodies").remove(&identity);
+    assert_eq!(
+        f.store
+            .read(f.tenant, &reference)
+            .await
+            .expect("inline read"),
+        bytes
+    );
+    let mut connection = f.pool.acquire().await.expect("connection");
+    assert_eq!(
+        crate::content_blob::read_inline(&mut connection, identity)
+            .await
+            .expect("inline tier read"),
+        Some(bytes)
+    );
+    drop(connection);
+    let refused = insert(
+        uuid::Uuid::now_v7(),
+        vec![1; crate::INLINE_CONTENT_READ_MAX_BYTES + 1],
+    )
+    .await
+    .expect_err("larger than any model-visible result");
+    assert_eq!(
+        refused
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("23514")
+    );
 }

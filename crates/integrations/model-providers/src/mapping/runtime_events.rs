@@ -13,7 +13,7 @@ pub(super) enum Wire {
 pub(super) fn chat(
     event: &CanonicalRuntimeEvent,
     request: &CanonicalModelRequest,
-    contents: &ResolvedContents,
+    contents: &MappingContents<'_>,
 ) -> Result<Value, MappingError> {
     let _ = (request, contents);
     event
@@ -25,7 +25,7 @@ pub(super) fn chat(
 pub(super) fn parts(
     event: &CanonicalRuntimeEvent,
     _request: &CanonicalModelRequest,
-    _contents: &ResolvedContents,
+    _contents: &MappingContents<'_>,
     wire: Wire,
 ) -> Result<Vec<Value>, MappingError> {
     let text = event

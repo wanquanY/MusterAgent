@@ -243,9 +243,10 @@ async fn private_admission_does_not_change_conversation_replay_or_pinned_materia
 }
 
 async fn snapshot_bytes(pool: &sqlx::PgPool, run: musteragent_identity::RunId) -> Vec<u8> {
-    sqlx::query_scalar("SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE run_id=$1")
-        .bind(run.into_uuid())
-        .fetch_one(pool)
-        .await
-        .expect("shared admission fixture")
+    musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+        pool,
+        run.into_uuid(),
+    )
+    .await
+    .expect("shared admission fixture")
 }

@@ -64,7 +64,11 @@ pub(crate) async fn stage_tool_terminal(
         };
         let next = prior.reduce(prior.revision(), mutation, observed)
             .map_err(StoreError::Rejected)?.next;
-        let change = LifecycleChange { prior: Some(prior), next };
+        let change = LifecycleChange {
+            prior: Some(prior),
+            next,
+            held: None,
+        };
         change.append_to(append, encoder).map_err(|error| match error.rejection {
             Some(rejection) => StoreError::Rejected(rejection),
             None if error.code == ErrorCode::InvalidCommand => StoreError::Invalid,

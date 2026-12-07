@@ -170,7 +170,6 @@ async fn result_protocol(
     tx: &mut PgConnection,
     s: &WorkItemStartSource,
 ) -> Result<(&'static str, bool), DialogueStoreError> {
-    use musteragent_context::RuntimeSnapshotDecoder;
     let release = if let Some(source) =
         native_source::load(tx, s.actor, s.source_invocation_id).await?
     {
@@ -179,25 +178,28 @@ async fn result_protocol(
         }
         source.claims.product_release
     } else {
-        let row=sqlx::query("SELECT snap.encoded_snapshot,snap.content_hash FROM capability.runtime_snapshots snap
+        let row=sqlx::query("SELECT snap.runtime_snapshot_id,snap.content_hash,snap.body_sha256 FROM capability.runtime_snapshots snap
             JOIN runtime.runs r ON r.tenant_id=snap.tenant_id AND r.run_id=snap.run_id AND r.runtime_snapshot_id=snap.runtime_snapshot_id
             JOIN tool.tool_invocations i ON i.run_id=r.run_id AND i.tenant_id=r.tenant_id AND i.conversation_id=r.conversation_id
             WHERE snap.tenant_id=$1 AND snap.runtime_snapshot_id=$2 AND r.run_id=$3 AND i.invocation_id=$4")
             .bind(s.actor.tenant_id.into_uuid()).bind(s.source_snapshot_id.into_uuid()).bind(s.source_run_id.into_uuid()).bind(s.source_invocation_id.into_uuid())
-            .fetch_optional(tx).await.map_err(db)?.ok_or(DialogueStoreError::Unavailable)?;
-        let bytes: Vec<u8> = row.try_get("encoded_snapshot").map_err(db)?;
-        if musteragent_content_ref::Sha256::digest(&bytes).into_bytes()
-            != row.try_get::<Vec<u8>, _>("content_hash").map_err(db)?[..]
-        {
-            return Err(DialogueStoreError::Corrupt);
-        }
-        let snapshot = musteragent_persistence_codec::ProtobufSnapshotCodec
-            .decode_runtime_snapshot(&bytes)
-            .map_err(|_| DialogueStoreError::Corrupt)?;
-        snapshot
-            .validate_sealed()
-            .map_err(|_| DialogueStoreError::Corrupt)?;
-        snapshot.product_release
+            .fetch_optional(&mut *tx).await.map_err(db)?.ok_or(DialogueStoreError::Unavailable)?;
+        let reference =
+            crate::sealed_snapshot_ref(s.actor.tenant_id, &row, crate::SnapshotColumns::PLAIN)
+                .map_err(|_| DialogueStoreError::Corrupt)?;
+        crate::load_sealed_snapshot(
+            tx,
+            &musteragent_persistence_codec::ProtobufSnapshotCodec,
+            reference,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::SnapshotStoreError::Database(error) => db(error),
+            _ => DialogueStoreError::Corrupt,
+        })?
+        .content()
+        .product_release
+        .clone()
     };
     // Pre-release historical snapshots have no ProductRelease identity.
     let Some(release) = release else {

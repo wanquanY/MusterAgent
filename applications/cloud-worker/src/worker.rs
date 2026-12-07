@@ -1,7 +1,7 @@
 use crate::*;
 use musteragent_identity::CapabilityProviderId;
 use musteragent_model_providers::*;
-use musteragent_postgres::{PostgresContentStore, PostgresPoolConfig};
+use musteragent_postgres::{ObservedObjectTier, PostgresContentStore, PostgresPoolConfig};
 use musteragent_runtime_model::*;
 use musteragent_storage_protection::{OpaqueRefKeyring, ProtectedContentKeyring};
 use std::{collections::BTreeMap, future::Future, sync::Arc};
@@ -31,6 +31,25 @@ impl MeteringPublicationEncoder for LocalUsage {
     ) -> Result<MeteringPublication, ModelContractError> {
         musteragent_wire::ProtobufMeteringPublicationEncoder.encode(fact, id)
     }
+}
+
+/// Stack size of every thread in the Worker's Tokio runtime: 8 MiB, four
+/// times Tokio's 2 MiB default.
+///
+/// Every Attempt runs on these threads, and an Attempt's futures nest deeply
+/// (the engine's steps, a Tool batch, the Tool executor's phases, the
+/// journal's statements). A thread stack is reserved virtual address space
+/// whose untouched pages cost no resident memory, while preventing a stack
+/// overflow from aborting every Run on the Worker.
+pub const RUNTIME_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Builds the Worker process's multi-threaded Tokio runtime with
+/// [`RUNTIME_THREAD_STACK_BYTES`] thread stacks.
+pub fn process_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(RUNTIME_THREAD_STACK_BYTES)
+        .build()
 }
 
 /// Optional host authority for model HTTP and host-dispatched backend capabilities.
@@ -96,7 +115,9 @@ pub async fn run_worker(
     )?);
     let content = Arc::new(PostgresContentStore::new(
         database.clone(),
-        Arc::new(settings.object_store.build()?),
+        Arc::new(ObservedObjectTier::new(Arc::new(
+            settings.object_store.build()?,
+        ))),
         keys.clone(),
     ));
     if let Some(catalog) = workspace {
@@ -124,6 +145,12 @@ pub async fn run_worker(
     let metering = Arc::new(LocalUsage {
         publish_raw: settings.publish_raw_usage,
     });
+    let image_renditions: Arc<dyn musteragent_runtime_content::ModelImageRenditions> = Arc::new(
+        musteragent_postgres::PostgresModelImageRenditions::with_default_encoder(
+            database.clone(),
+            (*content).clone(),
+        ),
+    );
     let product_dispatcher = kernel_dispatcher(ToolServices {
         database: database.clone(),
         content: content.clone(),
@@ -137,6 +164,7 @@ pub async fn run_worker(
         metering: metering.clone(),
         releases,
         browser_unavailable_notice: settings.browser_unavailable_notice()?,
+        image_renditions: Some(image_renditions.clone()),
     })?;
     let dispatcher: Arc<dyn CapabilityDispatcher> = Arc::new(ProviderCapabilityDispatcher::new(
         product_dispatcher,
@@ -152,6 +180,7 @@ pub async fn run_worker(
             recovery_keys: recovery,
             dispatcher,
             liveness_clock,
+            image_renditions: Some(image_renditions),
             extensions: WorkerExtensionConfig {
                 registry: musteragent_extension::ExtensionRegistry::default(),
                 state_root: settings.extension_state_root.clone(),

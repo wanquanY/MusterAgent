@@ -7,6 +7,12 @@ use musteragent_runtime_contract::RetryDisposition;
 use musteragent_runtime_model::ModelEvent;
 use musteragent_tool::ToolEvent;
 
+/// Maximum number of consecutive orphaned model closures permitted per Run
+/// before the Run fails closed with `ErrorCode::InternalInvariantViolated`.
+/// Bounds crash loops while letting a recovering Attempt continue on the same
+/// Attempt without spawning extra recovery Attempts.
+pub const MAX_ORPHAN_CLOSURES_PER_RUN: u32 = 3;
+
 /// A read of canonical recovery facts under the active Attempt fence.
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
 pub struct RecoveryBudget {
@@ -23,20 +29,36 @@ pub struct RecoveryBudget {
 impl RecoveryBudget {
     /// Semantic repair has its own durable budget. Network outages neither
     /// consume nor reset it; Persistent only extends dependency recovery.
+    ///
+    /// A verified capacity rejection (HTTP 413 or an explicit context-window
+    /// overflow) retries until the request fits. Each replan must be smaller
+    /// than the rejected request and, when the rejected body size is known,
+    /// within 70% of it, so the Context planner ends the Run once nothing is
+    /// left to shrink.
+    ///
+    /// An inline attachment that cannot be loaded retries once per episode:
+    /// the replan sends every attachment as a reference card, so a second
+    /// such failure comes from content no replan can drop.
     #[must_use]
     pub const fn permits_failure_retry(
         self,
         policy: musteragent_runtime_snapshot::RecoveryPolicySnapshot,
         failure: crate::ModelFailure,
     ) -> bool {
+        if matches!(
+            failure.code,
+            musteragent_runtime_contract::ErrorCode::ResourceFileUnavailable
+                | musteragent_runtime_contract::ErrorCode::ContentIntegrityFailed
+        ) {
+            return self.permits_provider_retry(policy) && self.repair_failures == 0;
+        }
         self.permits_provider_retry(policy)
             && (!matches!(
                 policy,
                 musteragent_runtime_snapshot::RecoveryPolicySnapshot::Persistent { .. }
             ) || !matches!(
                 failure.code,
-                musteragent_runtime_contract::ErrorCode::ModelContextExceeded
-                    | musteragent_runtime_contract::ErrorCode::ModelResponseInvalid
+                musteragent_runtime_contract::ErrorCode::ModelResponseInvalid
             ) || self.repair_failures < 2)
     }
 
@@ -58,7 +80,10 @@ impl RecoveryBudget {
     }
 }
 
-/// Counts only semantic failures, across worker replacement and outages.
+/// Counts semantic failures across worker replacement and outages, scoped to
+/// the current failure episode (reset by a completed invocation, `status == 2`):
+/// invalid responses and inline content that could not be loaded. Capacity
+/// rejections are not repairs: the planner bounds them by shrinking.
 #[derive(Debug, Default)]
 pub struct RepairRecovery {
     failures: u32,
@@ -79,8 +104,9 @@ impl RepairRecovery {
             && matches!(
                 code,
                 Some(
-                    musteragent_runtime_contract::ErrorCode::ModelContextExceeded
-                        | musteragent_runtime_contract::ErrorCode::ModelResponseInvalid
+                    musteragent_runtime_contract::ErrorCode::ModelResponseInvalid
+                        | musteragent_runtime_contract::ErrorCode::ResourceFileUnavailable
+                        | musteragent_runtime_contract::ErrorCode::ContentIntegrityFailed
                 )
             )
         {
@@ -263,6 +289,9 @@ pub fn runtime_failure_message(
     code: musteragent_runtime_contract::ErrorCode,
     exhausted: Option<NonZeroU32>,
 ) -> String {
+    if code == musteragent_runtime_contract::ErrorCode::RequestTooLarge {
+        return musteragent_runtime_contract::REQUEST_TOO_LARGE_USER_MESSAGE.to_owned();
+    }
     match exhausted {
         Some(limit) => format!(
             "Runtime failure: {}. Recovery exhausted after {} failed attempts.",
@@ -300,11 +329,11 @@ mod tests {
         use musteragent_runtime_contract::ErrorCode;
         let policy = musteragent_runtime_snapshot::RecoveryPolicySnapshot::production_default();
         let mut repairs = RepairRecovery::default();
-        repairs.observe_invocation(3, Some(ErrorCode::ModelContextExceeded));
+        repairs.observe_invocation(3, Some(ErrorCode::ModelResponseInvalid));
         for _ in 0..100 {
             repairs.observe_invocation(3, Some(ErrorCode::DependencyUnavailable));
         }
-        repairs.observe_invocation(3, Some(ErrorCode::ModelContextExceeded));
+        repairs.observe_invocation(3, Some(ErrorCode::ModelResponseInvalid));
         let budget = RecoveryBudget {
             provider_failures: 102,
             repair_failures: repairs.failures(),
@@ -313,7 +342,7 @@ mod tests {
         assert!(!budget.permits_failure_retry(
             policy,
             crate::ModelFailure {
-                code: ErrorCode::ModelContextExceeded,
+                code: ErrorCode::ModelResponseInvalid,
                 retryable: true
             }
         ));
@@ -326,12 +355,85 @@ mod tests {
         ));
         let mut recovered = RepairRecovery::default();
         recovered.observe_invocation(2, None);
-        recovered.observe_invocation(3, Some(ErrorCode::ModelContextExceeded));
+        recovered.observe_invocation(3, Some(ErrorCode::ModelResponseInvalid));
         assert_eq!(
             recovered.failures(),
             0,
             "completed output ends the prior repair episode"
         );
+        assert!(recovered.is_complete());
+    }
+
+    #[test]
+    fn capacity_rejections_retry_until_the_planner_cannot_shrink() {
+        use musteragent_runtime_contract::ErrorCode;
+        let persistent = musteragent_runtime_snapshot::RecoveryPolicySnapshot::production_default();
+        let bounded = musteragent_runtime_snapshot::RecoveryPolicySnapshot::Bounded {
+            max_attempts: NonZeroU32::new(4).expect("attempts"),
+        };
+        let mut repairs = RepairRecovery::default();
+        for code in [
+            ErrorCode::RequestTooLarge,
+            ErrorCode::ModelContextExceeded,
+            ErrorCode::RequestTooLarge,
+        ] {
+            repairs.observe_invocation(3, Some(code));
+        }
+        assert_eq!(repairs.failures(), 0, "capacity rejections are not repairs");
+        for code in [ErrorCode::RequestTooLarge, ErrorCode::ModelContextExceeded] {
+            let failure = crate::ModelFailure {
+                code,
+                retryable: true,
+            };
+            let after_three = RecoveryBudget {
+                provider_failures: 3,
+                ..RecoveryBudget::default()
+            };
+            assert!(after_three.permits_failure_retry(persistent, failure));
+            assert!(
+                !after_three.permits_failure_retry(bounded, failure),
+                "a Bounded policy still caps every provider failure"
+            );
+        }
+        assert_eq!(
+            runtime_failure_message(ErrorCode::RequestTooLarge, None),
+            musteragent_runtime_contract::REQUEST_TOO_LARGE_USER_MESSAGE
+        );
+    }
+
+    #[test]
+    fn an_unloadable_attachment_retries_once_per_episode() {
+        use musteragent_runtime_contract::ErrorCode;
+        let policy = musteragent_runtime_snapshot::RecoveryPolicySnapshot::production_default();
+        for code in [
+            ErrorCode::ResourceFileUnavailable,
+            ErrorCode::ContentIntegrityFailed,
+        ] {
+            let failure = crate::ModelFailure {
+                code,
+                retryable: true,
+            };
+            assert!(RecoveryBudget::default().permits_failure_retry(policy, failure));
+            let mut repairs = RepairRecovery::default();
+            repairs.observe_invocation(3, Some(code));
+            let after_one = RecoveryBudget {
+                provider_failures: 1,
+                repair_failures: repairs.failures(),
+                ..RecoveryBudget::default()
+            };
+            assert!(
+                !after_one.permits_failure_retry(policy, failure),
+                "the card replan left nothing inline to drop"
+            );
+            let mut answered = RepairRecovery::default();
+            answered.observe_invocation(2, None);
+            answered.observe_invocation(3, Some(code));
+            assert_eq!(
+                answered.failures(),
+                0,
+                "a completed call starts a new episode"
+            );
+        }
     }
 
     #[test]

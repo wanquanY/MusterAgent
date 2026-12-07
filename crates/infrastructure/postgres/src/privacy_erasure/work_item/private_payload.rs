@@ -59,6 +59,15 @@ pub(super) async fn erase(
     scope: &WorkItemProviderScope,
     job: ErasureJobId,
 ) -> Result<(), Error> {
+    // A Snapshot's payload is its body reference and envelope; bodies no other
+    // Snapshot of the tenant names are deleted with them.
+    crate::runtime_snapshot_store::erase_run_snapshots(
+        tx,
+        scope.tenant(),
+        scope.runs(),
+        job.into_uuid(),
+    )
+    .await?;
     // Each update is constrained again by the original owner's DB guard. All
     // stable identities/digests remain; NULL is a tombstone, never a fake body.
     for statement in [
@@ -68,11 +77,12 @@ pub(super) async fn erase(
         "UPDATE approval.interaction_responses SET secure_response_ref=NULL,secure_response_ref_protected=NULL,erasure_job_id=$3 WHERE interaction_id IN (SELECT interaction_id FROM approval.interactions WHERE tenant_id=$1 AND run_id=ANY($2)) AND erasure_job_id IS NULL",
         "UPDATE runtime.pending_tool_calls SET arguments_json=NULL,argument_diagnostic_json=NULL,erasure_job_id=$3 WHERE run_id=ANY($2) AND EXISTS(SELECT 1 FROM runtime.runs r WHERE r.run_id=runtime.pending_tool_calls.run_id AND r.tenant_id=$1) AND erasure_job_id IS NULL",
         "UPDATE runtime.runs SET terminal_error=NULL,erasure_job_id=$3 WHERE tenant_id=$1 AND run_id=ANY($2) AND erasure_job_id IS NULL",
-        "UPDATE capability.runtime_snapshots SET encoded_snapshot=NULL,execution_grant_proof_schema=NULL,execution_grant_proof=NULL,execution_grant_proof_hash=NULL,execution_grant_claims_hash=NULL,erasure_job_id=$3 WHERE tenant_id=$1 AND run_id=ANY($2) AND erasure_job_id IS NULL",
         "UPDATE event_store.domain_events SET encoded_event=NULL,erasure_job_id=$3 WHERE record_id IN (SELECT record_id FROM event_store.ledger_records WHERE tenant_id=$1 AND run_id=ANY($2)) AND erasure_job_id IS NULL",
         "UPDATE event_store.output_frames SET encoded_frame=NULL,erasure_job_id=$3 WHERE record_id IN (SELECT record_id FROM event_store.ledger_records WHERE tenant_id=$1 AND run_id=ANY($2)) AND erasure_job_id IS NULL",
         "UPDATE event_store.snapshots SET encoded_snapshot=NULL,erasure_job_id=$3 WHERE tenant_id=$1 AND conversation_id IN (SELECT conversation_id FROM runtime.runs WHERE tenant_id=$1 AND run_id=ANY($2)) AND erasure_job_id IS NULL",
-        "UPDATE event_store.outbox SET payload=NULL,erasure_job_id=$3,lease_owner=NULL,lease_expires_at_ms=NULL,lease_generation=lease_generation+1 WHERE tenant_id=$1 AND conversation_id IN (SELECT conversation_id FROM runtime.runs WHERE tenant_id=$1 AND run_id=ANY($2)) AND erasure_job_id IS NULL",
+        // A metering message is a content-free usage record the erasure keeps,
+        // so its call can still be accounted for (migration 0006).
+        "UPDATE event_store.outbox SET payload=NULL,erasure_job_id=$3,lease_owner=NULL,lease_expires_at_ms=NULL,lease_generation=lease_generation+1 WHERE tenant_id=$1 AND conversation_id IN (SELECT conversation_id FROM runtime.runs WHERE tenant_id=$1 AND run_id=ANY($2)) AND erasure_job_id IS NULL AND topic<>'musteragent.model-usage.v1'",
     ] {
         sqlx::query(statement)
             .bind(scope.tenant())
@@ -128,7 +138,7 @@ pub(super) async fn verify(
         ),
         (
             "event_store.outbox",
-            "tenant_id=$1 AND conversation_id IN (SELECT conversation_id FROM runtime.runs WHERE tenant_id=$1 AND run_id=ANY($2))",
+            "tenant_id=$1 AND conversation_id IN (SELECT conversation_id FROM runtime.runs WHERE tenant_id=$1 AND run_id=ANY($2)) AND topic<>'musteragent.model-usage.v1'",
         ),
     ] {
         let remaining:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} x WHERE ({predicate}) AND erasure_job_id IS DISTINCT FROM $3)"))

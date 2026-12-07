@@ -6,10 +6,17 @@ use musteragent_loop::{ToolRecoveryHistory, ToolRecoveryOutcome};
 #[derive(Default)]
 pub(crate) struct OriginalToolFacts {
     records: Mutex<Vec<(ToolCallId, ToolRecoveryOutcome)>>,
+    /// Whether the turn's final call without Tools began: the SQL adapter
+    /// reads a stop as answered once that call's response called no Tool.
+    final_begun: AtomicBool,
 }
 
 impl OriginalToolFacts {
-    pub(super) fn require_permit(&self, journal: &FixtureJournal) -> Result<(), LoopPortError> {
+    /// The stop the committed feedback shows, while it is unanswered.
+    pub(super) fn open_stop(&self, journal: &FixtureJournal) -> Option<ErrorCode> {
+        if self.final_begun.load(Ordering::SeqCst) {
+            return None;
+        }
         let records = lock(&self.records);
         let feedback = lock(&journal.tool_results);
         let mut history = ToolRecoveryHistory::default();
@@ -21,10 +28,14 @@ impl OriginalToolFacts {
             if let Some(stop) =
                 history.observe("files.list@4", Sha256::digest(b"same arguments"), *outcome)
             {
-                return Err(port_error(stop.code, false));
+                return Some(stop.code);
             }
         }
-        Ok(())
+        None
+    }
+
+    pub(super) fn begin_final(&self) {
+        self.final_begun.store(true, Ordering::SeqCst);
     }
 }
 
@@ -79,13 +90,22 @@ fn feedback(call_id: ToolCallId, name: WireName) -> CanonicalMessage {
     }
 }
 
-#[tokio::test]
-async fn third_committed_failure_stops_before_a_fourth_model_dispatch() {
+/// Three failed calls in a row, then `last` answers the turn's final call.
+async fn run_into_the_bound(
+    last: Script,
+) -> (
+    AgentLoopExit,
+    Vec<CanonicalModelRequest>,
+    Arc<home::Journal>,
+    Arc<OriginalToolFacts>,
+) {
     let facts = Arc::new(OriginalToolFacts::default());
+    let mut scripts: Vec<Script> = (0..3)
+        .map(|round| named_tool_script(&format!("failure-{round}"), 1))
+        .collect();
+    scripts.push(last);
     let (fixture, runtime, journal, provider) = runtime_with_scripts(
-        (0..4)
-            .map(|round| named_tool_script(&format!("failure-{round}"), 1))
-            .collect(),
+        scripts,
         Duration::ZERO,
         true,
         Arc::new(FailingTools {
@@ -101,24 +121,18 @@ async fn third_committed_failure_stops_before_a_fourth_model_dispatch() {
             InvocationSupervisor::new(),
         )
         .await;
-    assert!(
-        matches!(
-            exit,
-            AgentLoopExit::Failed {
-                code: ErrorCode::DependencyUnavailable,
-                retryable: false,
-                receipt: Some(_),
-                ..
-            }
-        ),
-        "{exit:?}"
-    );
-    let requests = provider.scripts.requests();
-    assert_eq!(
-        requests.len(),
-        3,
-        "the fourth physical model call was never dispatched"
-    );
+    (exit, provider.scripts.requests(), journal, facts)
+}
+
+#[tokio::test]
+async fn third_committed_failure_closes_the_tools_and_the_final_reply_answers_the_user() {
+    let (exit, requests, journal, facts) = run_into_the_bound(Script::Events(assistant_events(
+        "final-reply",
+        "I could not list the files: the file service failed three times.",
+    )))
+    .await;
+    assert!(matches!(exit, AgentLoopExit::Completed { .. }), "{exit:?}");
+    assert_eq!(requests.len(), 4, "one final call after the bound");
     for (index, request) in requests.iter().enumerate() {
         assert_eq!(
             request
@@ -129,17 +143,65 @@ async fn third_committed_failure_stops_before_a_fourth_model_dispatch() {
             index
         );
     }
-    let feedback = lock(&journal.inner.tool_results);
+    // The final call keeps the Tool definitions, so the cached prefix holds.
+    assert_eq!(requests[3].tools, requests[2].tools);
+    assert_eq!(lock(&facts.records).len(), 3, "no fourth Tool dispatch");
+    assert_eq!(lock(&journal.inner.tool_results).len(), 3);
     assert_eq!(
-        feedback.len(),
-        3,
-        "the third original result is durably retained before stopping"
+        journal.inner.completion_kinds().last(),
+        Some(&ModelCompletionKind::AssistantResponse),
+        "the final reply is the public answer"
     );
-    assert_eq!(feedback[2].call_id.as_str(), "failure-2-0");
-    assert_eq!(journal.inner.snapshot().phase, LoopPhase::Failed);
+    assert!(journal.inner.failures().is_empty(), "no notice");
+}
+
+#[tokio::test]
+async fn a_final_call_that_asks_for_a_tool_ends_with_the_plain_notice() {
+    let (exit, requests, journal, facts) =
+        run_into_the_bound(named_tool_script("after-bound", 1)).await;
+    assert!(
+        matches!(
+            exit,
+            AgentLoopExit::Failed {
+                code: ErrorCode::ModelResponseInvalid,
+                retryable: false,
+                ..
+            }
+        ),
+        "{exit:?}"
+    );
+    assert_eq!(requests.len(), 4, "the final call is not asked again");
+    assert_eq!(lock(&facts.records).len(), 3, "nothing it asked for ran");
     assert_eq!(
         journal.inner.failures(),
-        [(ErrorCode::DependencyUnavailable, false)]
+        [(ErrorCode::ModelResponseInvalid, false)]
+    );
+}
+
+#[tokio::test]
+async fn a_final_call_with_nothing_to_say_ends_with_the_plain_notice() {
+    let (exit, requests, journal, _) = run_into_the_bound(Script::Events(vec![
+        started(),
+        Ok(ModelStreamEvent::ResponseCompleted {
+            stop_reason: StopReason::Stop,
+        }),
+    ]))
+    .await;
+    assert!(
+        matches!(
+            exit,
+            AgentLoopExit::Failed {
+                code: ErrorCode::ModelResponseInvalid,
+                retryable: false,
+                ..
+            }
+        ),
+        "{exit:?}"
+    );
+    assert_eq!(requests.len(), 4, "the final call is not asked again");
+    assert_eq!(
+        journal.inner.failures(),
+        [(ErrorCode::ModelResponseInvalid, false)]
     );
 }
 

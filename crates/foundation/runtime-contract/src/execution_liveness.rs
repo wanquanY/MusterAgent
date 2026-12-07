@@ -28,6 +28,57 @@ pub enum ExecutionOperationKind {
     AuxiliaryModel,
 }
 
+/// What a supervised operation's local work (a process or sandbox) occupies
+/// until its stop is proven or its cleanup window closes: the workspace it
+/// runs in, or a device's private state when the Run has no workspace. It is
+/// fixed at admission from the Run's execution scope and recorded on the
+/// liveness record; a Tool start refuses while a Stopping record holds the
+/// resource it would occupy.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum HeldResource {
+    Workspace(musteragent_identity::WorkspaceId),
+    DevicePrivate(musteragent_identity::DeviceId),
+}
+
+impl HeldResource {
+    /// The resource local work of a Run in `scope` occupies. Tenant-wide
+    /// Cloud work shares no workspace and holds none.
+    #[must_use]
+    pub fn of_local_work(scope: &musteragent_event_envelope::ExecutionScope) -> Option<Self> {
+        use musteragent_event_envelope::ExecutionScope as Scope;
+        match scope {
+            Scope::Tenant { .. } => None,
+            Scope::Workspace { workspace_id }
+            | Scope::DevicePrivate {
+                workspace_id: Some(workspace_id),
+                ..
+            } => Some(Self::Workspace(*workspace_id)),
+            Scope::DevicePrivate {
+                device_id,
+                workspace_id: None,
+            } => Some(Self::DevicePrivate(*device_id)),
+            Scope::HostedProject { scope } => Some(Self::Workspace(scope.workspace_id)),
+        }
+    }
+
+    /// The stored and compared identity of the resource.
+    #[must_use]
+    pub fn key(self) -> Sha256 {
+        let mut bytes = b"musteragent.held-resource.v1\0".to_vec();
+        match self {
+            Self::Workspace(workspace) => {
+                bytes.push(1);
+                bytes.extend_from_slice(workspace.into_uuid().as_bytes());
+            }
+            Self::DevicePrivate(device) => {
+                bytes.push(2);
+                bytes.extend_from_slice(device.into_uuid().as_bytes());
+            }
+        }
+        Sha256::digest(bytes)
+    }
+}
+
 /// Seal an original request to its tenant, Run, scope, and frozen Snapshot.
 /// Reconciliation keeps this digest and producer generation across owners.
 #[must_use]

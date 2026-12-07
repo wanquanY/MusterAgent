@@ -1,3 +1,5 @@
+#[path = "postgres_execution/dispatch_wake.rs"]
+mod dispatch_wake;
 #[path = "postgres_execution/liveness.rs"]
 mod liveness;
 #[path = "support/retained_content.rs"]
@@ -125,7 +127,7 @@ async fn scheduler_is_notified_when_a_durable_wait_deadline_is_installed() {
             .await
             .expect("waiting Run must wake Scheduler")
             .expect("receive dispatch notification");
-        assert_eq!(notification.payload(), run.run_id.to_string());
+        assert_eq!(notification.payload(), format!("{}:3", run.run_id));
 
         sqlx::query(
             "UPDATE runtime.runs
@@ -137,10 +139,11 @@ async fn scheduler_is_notified_when_a_durable_wait_deadline_is_installed() {
         .execute(&pool)
         .await
         .expect("restore queued Run between wait cases");
-        tokio::time::timeout(Duration::from_secs(1), listener.recv())
+        let queued = tokio::time::timeout(Duration::from_secs(1), listener.recv())
             .await
             .expect("queued Run must wake Scheduler")
             .expect("drain queued Run dispatch notification");
+        assert_eq!(queued.payload(), format!("{}:1", run.run_id));
     }
 }
 
@@ -289,10 +292,7 @@ async fn seed_queued_run(pool: &PgPool) -> SeededRun {
     .await
     .expect("seed Activity");
     sqlx::query(
-        "INSERT INTO capability.runtime_snapshots (
-             runtime_snapshot_id, tenant_id, conversation_id, run_id,
-             schema_version, encoded_snapshot, content_hash, created_at_ms
-         ) VALUES ($1, $2, $3, $4, 'musteragent.runtime.snapshot.v17', $5, $6, 1)",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) VALUES ($2, $6, $5, 1) ON CONFLICT DO NOTHING) INSERT INTO capability.runtime_snapshots (runtime_snapshot_id, tenant_id, conversation_id, run_id, schema_version, body_sha256, encoded_snapshot_envelope, content_hash, created_at_ms) VALUES ($1, $2, $3, $4, 'musteragent.runtime.snapshot.v17', $6, ''::bytea, $6, 1)",
     )
     .bind(snapshot_id.into_uuid())
     .bind(seeded.tenant_id.into_uuid())

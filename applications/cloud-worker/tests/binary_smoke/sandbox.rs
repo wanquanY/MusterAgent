@@ -52,13 +52,13 @@ async fn require_server_skill(smoke: &Smoke, fixture: running_loop::Fixture) {
         )
         .await
         .expect("sandbox acceptance fixture");
-    let encoded: Vec<u8> = sqlx::query_scalar(
-        "SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1",
-    )
-    .bind(fixture.runtime_snapshot_id.into_uuid())
-    .fetch_one(&smoke.pool)
-    .await
-    .expect("sandbox acceptance fixture");
+    let encoded: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_runtime_snapshot_id(
+            &smoke.pool,
+            fixture.runtime_snapshot_id.into_uuid(),
+        )
+        .await
+        .expect("sandbox acceptance fixture");
     let mut snapshot = ProtobufSnapshotCodec
         .decode_content(&encoded)
         .expect("sandbox acceptance fixture");
@@ -97,7 +97,7 @@ async fn require_server_skill(smoke: &Smoke, fixture: running_loop::Fixture) {
         &ProtobufSnapshotCodec,
     )
     .expect("sandbox acceptance fixture");
-    sqlx::query("UPDATE capability.runtime_snapshots SET encoded_snapshot=$2,content_hash=$3 WHERE runtime_snapshot_id=$1").bind(fixture.runtime_snapshot_id.into_uuid()).bind(sealed.encoded_content).bind(sealed.content_hash.into_bytes().to_vec()).execute(&smoke.pool).await.expect("sandbox acceptance fixture");
+    sqlx::query("WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $3, $2, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET content_hash=$3,body_sha256=$3,encoded_snapshot_envelope=''::bytea WHERE runtime_snapshot_id=$1").bind(fixture.runtime_snapshot_id.into_uuid()).bind(sealed.encoded_content).bind(sealed.content_hash.into_bytes().to_vec()).execute(&smoke.pool).await.expect("sandbox acceptance fixture");
 }
 
 #[tokio::test]

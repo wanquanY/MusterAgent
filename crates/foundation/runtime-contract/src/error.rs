@@ -5,6 +5,11 @@ use thiserror::Error;
 
 use crate::{ResourceRef, SafeDisplayText};
 
+/// Single canonical user-facing message for terminal `ErrorCode::RequestTooLarge`
+/// failures, shared by Run terminal failure recording and terminal delivery notices.
+pub const REQUEST_TOO_LARGE_USER_MESSAGE: &str =
+    "这次请求里的图片和附件太大，模型服务拒绝了请求。可以减少或缩小附件，或新建一个对话再发。";
+
 /// The single public authority for recovering any invalid durable Ledger Cursor.
 ///
 /// The Snapshot and Cursor are an inseparable pair: clients must install this
@@ -79,6 +84,9 @@ pub enum ErrorCode {
     ModelPaymentRequired,
 
     ModelContextExceeded,
+    /// Provider or gateway rejected the serialized request body as too large
+    /// (HTTP 413 or a known body-limit error code).
+    RequestTooLarge,
     DependencyUnavailable,
     DependencyTimeout,
     InternalInvariantViolated,
@@ -139,6 +147,7 @@ impl ErrorCode {
             Self::ModelPaymentRequired => "model_payment_required",
 
             Self::ModelContextExceeded => "model_context_exceeded",
+            Self::RequestTooLarge => "request_too_large",
             Self::DependencyUnavailable => "dependency_unavailable",
             Self::DependencyTimeout => "dependency_timeout",
             Self::InternalInvariantViolated => "internal_invariant_violated",
@@ -198,6 +207,7 @@ impl ErrorCode {
             Self::ModelNotEntitled,
             Self::ModelPaymentRequired,
             Self::ModelContextExceeded,
+            Self::RequestTooLarge,
             Self::DependencyUnavailable,
             Self::DependencyTimeout,
             Self::InternalInvariantViolated,
@@ -259,7 +269,9 @@ impl ErrorCode {
             Self::QuotaExceeded | Self::CreditsExhausted | Self::ModelPaymentRequired => {
                 ErrorCategory::Quota
             }
-            Self::ModelContextExceeded | Self::ResourceMoveCycle => ErrorCategory::Validation,
+            Self::ModelContextExceeded | Self::RequestTooLarge | Self::ResourceMoveCycle => {
+                ErrorCategory::Validation
+            }
             Self::ModelRouteUnavailable
             | Self::ModelResponseInvalid
             | Self::PublicDeliveryMissing
@@ -319,6 +331,7 @@ mod tests {
             ErrorCode::NativePermissionReduced,
             ErrorCode::QuotaExceeded,
             ErrorCode::ModelContextExceeded,
+            ErrorCode::RequestTooLarge,
             ErrorCode::DependencyUnavailable,
             ErrorCode::DependencyTimeout,
             ErrorCode::InternalInvariantViolated,

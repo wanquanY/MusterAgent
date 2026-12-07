@@ -143,20 +143,18 @@ impl PostgresSandboxRoutingStore {
         {
             return Err(Error::CapabilityNotAuthorized);
         }
-        let row=sqlx::query("SELECT c.surface,c.trigger,c.policy,s.encoded_snapshot,s.content_hash FROM runtime.runs r JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id AND s.tenant_id=r.tenant_id JOIN runtime.sandbox_routing_contexts c ON c.run_id=r.run_id AND c.tenant_id=r.tenant_id WHERE r.run_id=$1 AND c.principal_id=$2")
+        let row=sqlx::query("SELECT c.surface,c.trigger,c.policy,s.runtime_snapshot_id,s.content_hash,s.body_sha256 FROM runtime.runs r JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id AND s.tenant_id=r.tenant_id JOIN runtime.sandbox_routing_contexts c ON c.run_id=r.run_id AND c.tenant_id=r.tenant_id WHERE r.run_id=$1 AND c.principal_id=$2")
             .bind(attempt.run_id.into_uuid()).bind(invocation.actor.principal_id.into_uuid()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::SandboxRoutingUnavailable)?;
-        let bytes: Vec<u8> = row.try_get("encoded_snapshot").map_err(db)?;
-        let hash: Vec<u8> = row.try_get("content_hash").map_err(db)?;
-        if Sha256::digest(&bytes).into_bytes().as_slice() != hash.as_slice() {
-            return Err(Error::CorruptDurableState);
-        }
-        let snapshot = self
-            .snapshots
-            .decode_runtime_snapshot(&bytes)
-            .map_err(|_| Error::CorruptDurableState)?;
-        snapshot
-            .validate_sealed()
-            .map_err(|_| Error::CorruptDurableState)?;
+        let reference =
+            crate::sealed_snapshot_ref(state.tenant_id, &row, crate::SnapshotColumns::PLAIN)
+                .map_err(|_| Error::CorruptDurableState)?;
+        let sealed = crate::load_sealed_snapshot(&mut tx, self.snapshots.as_ref(), reference)
+            .await
+            .map_err(|error| match error {
+                crate::SnapshotStoreError::Database(error) => db(error),
+                _ => Error::CorruptDurableState,
+            })?;
+        let snapshot = sealed.content();
         if snapshot.agent.agent_id != material.agent_id
             || snapshot.product_release != material.product_release
         {

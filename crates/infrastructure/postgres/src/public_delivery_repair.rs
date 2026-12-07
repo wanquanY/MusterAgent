@@ -1,7 +1,6 @@
 //! Shared PostgreSQL authority for the original private delivery rejection.
 //! Candidate bytes remain in ContentStore; these helpers validate identities
 //! and episode boundaries without creating another execution owner.
-use musteragent_content_ref::Sha256;
 use musteragent_execution_context::PublicDeliveryRepairCut;
 use musteragent_identity::{ConversationSeq, RunId, TenantId};
 use sqlx::{PgConnection, Row};
@@ -172,9 +171,8 @@ pub(crate) async fn contract(
     tenant: TenantId,
     run: RunId,
 ) -> Result<PublicDeliveryContract, RepairStoreError> {
-    use musteragent_context::RuntimeSnapshotDecoder;
     let row = sqlx::query(
-        "SELECT snapshot.encoded_snapshot,snapshot.content_hash FROM runtime.runs run
+        "SELECT snapshot.runtime_snapshot_id,snapshot.content_hash,snapshot.body_sha256 FROM runtime.runs run
          JOIN capability.runtime_snapshots snapshot ON snapshot.runtime_snapshot_id=run.runtime_snapshot_id
            AND snapshot.tenant_id=run.tenant_id AND snapshot.run_id=run.run_id AND snapshot.conversation_id=run.conversation_id
          JOIN agent.dialogue_sessions dialogue_session ON dialogue_session.tenant_id=run.tenant_id AND dialogue_session.conversation_id=run.conversation_id
@@ -183,17 +181,20 @@ pub(crate) async fn contract(
            AND conversation.purpose IN ('dialogue_intent_coordination','agent_work_item_execution','agent_work_item_report')
          WHERE run.tenant_id=$1 AND run.run_id=$2"
     ).bind(tenant.into_uuid()).bind(run.into_uuid()).fetch_optional(&mut *conn).await?.ok_or(RepairStoreError::Corrupt)?;
-    let bytes: Vec<u8> = row.try_get("encoded_snapshot")?;
-    if row.try_get::<Vec<u8>, _>("content_hash")? != Sha256::digest(&bytes).into_bytes() {
-        return Err(RepairStoreError::Corrupt);
-    }
-    let snapshot = musteragent_persistence_codec::ProtobufSnapshotCodec
-        .decode_runtime_snapshot(&bytes)
+    let reference = crate::sealed_snapshot_ref(tenant, &row, crate::SnapshotColumns::PLAIN)
         .map_err(|_| RepairStoreError::Corrupt)?;
-    snapshot
-        .validate_sealed()
-        .map_err(|_| RepairStoreError::Corrupt)?;
-    let mut pins = snapshot
+    let sealed = crate::load_sealed_snapshot(
+        conn,
+        &musteragent_persistence_codec::ProtobufSnapshotCodec,
+        reference,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::SnapshotStoreError::Database(error) => error.into(),
+        _ => RepairStoreError::Corrupt,
+    })?;
+    let mut pins = sealed
+        .content()
         .prompt
         .sections
         .iter()

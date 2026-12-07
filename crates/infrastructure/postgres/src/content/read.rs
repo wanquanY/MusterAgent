@@ -1,8 +1,12 @@
-//! Metadata-first batches. Hot reads do not transfer inline bodies or read
-//! object storage. Full-reference authorization precedes every cache access;
-//! a durable revision plus publication lock closes deletion/reconnect races.
-//! When that global revision changes, exact PostgreSQL row versions distinguish
-//! a revoked input from unrelated writes; cache churn is not a read failure.
+//! Metadata-first batches. One statement authorizes every reference of the
+//! batch (tenant, READY state, the full ContentRef and its storage identity)
+//! and returns the PostgreSQL row versions of the reference row and of the
+//! inline row holding its bytes. Process memory serves bytes only under
+//! exactly those versions, so no byte is served without a current READY row in
+//! the same read, and no deletion anywhere has to revoke or revalidate
+//! anything: a later erasure or rewrite changes the versions the next read
+//! sees. Inline misses cost one more statement; bytes the metadata places in
+//! the object tier are read there. No lock is taken.
 use super::{
     BatchContentRow, CONTENT_READY, CONTENT_TOMBSTONED, MAX_CONCURRENT_EXTERNAL_CONTENT_READS,
     PostgresContentError, PostgresContentStore, protection_context,
@@ -12,7 +16,7 @@ use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use musteragent_content_ref::ContentRef;
 use musteragent_identity::{ContentId, TenantId};
 use musteragent_runtime_content::{
-    ContentCacheError, ContentStoreError, StorageLocator, verify_content,
+    ContentCacheError, ContentStoreError, ContentVersion, StorageLocator, verify_content,
 };
 use musteragent_storage_protection::ProtectedOpaqueRef;
 use sqlx::Row as _;
@@ -26,28 +30,12 @@ impl PostgresContentStore {
         tenant: TenantId,
         references: &[ContentRef],
     ) -> Result<Vec<Vec<u8>>, PostgresContentError> {
-        match self.read_batch_authorized(tenant, references, true).await {
-            Err(PostgresContentError::Cache(
-                ContentCacheError::Invalidated | ContentCacheError::Unavailable,
-            )) => self.read_batch_authorized(tenant, references, false).await,
-            result => result,
-        }
-    }
-
-    async fn read_batch_authorized(
-        &self,
-        tenant: TenantId,
-        references: &[ContentRef],
-        use_cache: bool,
-    ) -> Result<Vec<Vec<u8>>, PostgresContentError> {
         if references.is_empty() {
             return Ok(Vec::new());
         }
-        let mut token = if use_cache && self.content_cache.bytes.is_retaining() {
-            cache_hint(self.content_cache.bytes.begin_read(tenant))?
-        } else {
-            None
-        };
+        // Taken before the metadata view: a slow read whose tenant is erased
+        // meanwhile must not put the erased bytes back into memory.
+        let token = cache_hint(self.content_cache.begin_read(tenant))?;
         let mut positions = HashMap::new();
         let mut unique = Vec::new();
         let mut order = Vec::with_capacity(references.len());
@@ -61,35 +49,27 @@ impl PostgresContentStore {
         }
         let release = runtime_release_storage_tenant_id()?;
         let mut persisted = BTreeMap::new();
-        let mut revision = None;
         for group in unique.chunks(METADATA_BATCH_SIZE) {
             let ids: Vec<_> = group.iter().map(|r| r.content_id.into_uuid()).collect();
             let rows = sqlx::query(
-                "SELECT rev.revision, content.content_id, content.xmin::text AS reference_version,
+                "SELECT content.content_id, content.xmin::text AS reference_version,
                         inline.xmin::text AS inline_version, content.tenant_id, content.media_type,
                         content.byte_length::text AS byte_length, content.content_hash,
                         content.state, content.storage_ref, content.storage_ref_protected,
                         content.blob_content_id,
                         inline.byte_length AS inline_byte_length, inline.content_hash AS inline_content_hash
-                 FROM artifact.content_cache_revision rev
-                 LEFT JOIN artifact.content_refs content ON content.content_id=ANY($1)
+                 FROM artifact.content_refs content
                  LEFT JOIN artifact.inline_content_blobs inline
                    ON inline.content_id=COALESCE(content.blob_content_id, content.content_id)
                    AND inline.tenant_id=COALESCE(content.tenant_id, $2)
-                 WHERE rev.singleton"
-            ).bind(ids).bind(release.into_uuid()).fetch_all(&self.pool).await?;
-            if rows.is_empty() {
-                return Err(PostgresContentError::Corrupt);
-            }
+                 WHERE content.content_id=ANY($1)",
+            )
+            .bind(ids)
+            .bind(release.into_uuid())
+            .fetch_all(&self.pool)
+            .await?;
             for row in rows {
-                let current: i64 = row.try_get("revision")?;
-                if cache_hint(self.content_cache.observe(current))?.is_none() {
-                    token = None;
-                }
-                revision.get_or_insert(current);
-                let Some(id) = row.try_get::<Option<uuid::Uuid>, _>("content_id")? else {
-                    continue;
-                };
+                let id: uuid::Uuid = row.try_get("content_id")?;
                 persisted.insert(
                     ContentId::from_uuid(id).map_err(|_| PostgresContentError::Corrupt)?,
                     BatchContentRow {
@@ -109,9 +89,8 @@ impl PostgresContentStore {
                 );
             }
         }
-        let revision = revision.ok_or(PostgresContentError::Corrupt)?;
         let mut payloads: Vec<Option<Vec<u8>>> = vec![None; unique.len()];
-        let mut publish_miss = vec![false; unique.len()];
+        let mut versions: Vec<Option<ContentVersion>> = vec![None; unique.len()];
         let mut inline = BTreeMap::<TenantId, Vec<_>>::new();
         let mut external = Vec::new();
         for (index, reference) in unique.iter().enumerate() {
@@ -165,17 +144,17 @@ impl PostgresContentStore {
                 (None, None) => false,
                 _ => return Err(ContentStoreError::Invariant.into()),
             };
+            let version = row.version();
             if let Some(token) = &token
                 && let Some(Some(bytes)) = cache_hint(
                     self.content_cache
-                        .bytes
-                        .get_after_authorization(token, reference),
+                        .get_after_authorization(token, reference, &version),
                 )?
             {
                 payloads[index] = Some(bytes.to_vec());
                 continue;
             }
-            publish_miss[index] = true;
+            versions[index] = Some(version);
             if is_inline {
                 inline.entry(storage_tenant).or_default().push((
                     index,
@@ -192,8 +171,14 @@ impl PostgresContentStore {
         for (storage_tenant, pending) in inline {
             for group in pending.chunks(METADATA_BATCH_SIZE) {
                 let ids: Vec<_> = group.iter().map(|(_, blob, _)| blob.into_uuid()).collect();
-                let rows = sqlx::query("SELECT content_id, content_bytes FROM artifact.inline_content_blobs WHERE tenant_id=$1 AND content_id=ANY($2)")
-                .bind(storage_tenant.into_uuid()).bind(ids).fetch_all(&self.pool).await?;
+                let rows = sqlx::query(
+                    "SELECT content_id, content_bytes FROM artifact.inline_content_blobs
+                     WHERE tenant_id=$1 AND content_id=ANY($2)",
+                )
+                .bind(storage_tenant.into_uuid())
+                .bind(ids)
+                .fetch_all(&self.pool)
+                .await?;
                 let mut bytes = BTreeMap::new();
                 for row in rows {
                     bytes.insert(
@@ -233,33 +218,20 @@ impl PostgresContentStore {
         for (index, bytes) in materialized {
             payloads[index] = Some(bytes);
         }
-        // Prove that no deletion committed after the metadata view without
-        // taking a write transaction or FOR SHARE lock against deletions.
-        let current: i64 = sqlx::query_scalar(
-            "SELECT revision FROM artifact.content_cache_revision WHERE singleton",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        if cache_hint(self.content_cache.observe(current))?.is_none() {
-            token = None;
-        }
-        if current != revision {
-            let mut connection = self.pool.acquire().await?;
-            validate_read_versions(&mut connection, release, &persisted).await?;
-        }
-        // Publication needs no lock against deletions. The token was taken
-        // before the metadata view, so it only survives if no clear happened
-        // since; a deletion that commits after this check and before its
-        // clear is removed by that clear, like every entry published before
-        // it; and every lookup reauthorizes the full reference first.
+        // Keep every miss under the versions its metadata authorized. Bytes
+        // of a row erased meanwhile are kept under versions no later read can
+        // see; the erasure's notification frees them.
         if let Some(token) = &token {
-            for (index, (reference, body)) in unique.iter().zip(&payloads).enumerate() {
-                if publish_miss[index] {
-                    cache_hint(self.content_cache.bytes.publish_after_authorization(
-                        token,
-                        reference,
-                        body.as_ref().ok_or(PostgresContentError::Corrupt)?.clone(),
-                    ))?;
+            for (index, reference) in unique.iter().enumerate() {
+                if let Some(version) = &versions[index] {
+                    let body = payloads[index]
+                        .as_ref()
+                        .ok_or(PostgresContentError::Corrupt)?
+                        .clone();
+                    cache_hint(
+                        self.content_cache
+                            .publish_after_authorization(token, reference, version, body),
+                    )?;
                 }
             }
         }
@@ -270,55 +242,32 @@ impl PostgresContentStore {
     }
 }
 
-// The cache is an optional accelerator. Its notification token can expire after
-// authoritative metadata/body verification without invalidating those bytes.
-// Integrity failures remain fatal; only cache synchronization is disposable.
+impl BatchContentRow {
+    fn version(&self) -> ContentVersion {
+        content_version(&self.reference_version, self.inline_version.as_deref())
+    }
+}
+
+/// The cache version of a reference row and the inline row holding its bytes
+/// (none for the object tier). Writers that keep the bytes they just wrote
+/// use the same form, so a later read finds them.
+pub(super) fn content_version(
+    reference_version: &str,
+    inline_version: Option<&str>,
+) -> ContentVersion {
+    ContentVersion::new(format!(
+        "{reference_version}:{}",
+        inline_version.unwrap_or("-")
+    ))
+}
+
+// The cache is an optional accelerator. A fence that moved because the read's
+// tenant was erased meanwhile only means nothing is kept this time. Integrity
+// failures remain fatal.
 fn cache_hint<T>(result: Result<T, ContentCacheError>) -> Result<Option<T>, PostgresContentError> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(ContentCacheError::Invalidated | ContentCacheError::Unavailable) => Ok(None),
         Err(error) => Err(error.into()),
     }
-}
-
-async fn validate_read_versions(
-    connection: &mut sqlx::PgConnection,
-    release: TenantId,
-    expected: &BTreeMap<ContentId, BatchContentRow>,
-) -> Result<(), PostgresContentError> {
-    // The caller holds the shared revocation lock. No body/object I/O occurs in
-    // this transaction. xmin witnesses both metadata and inline bytes, including
-    // deletion/reinsertion or body changes whose declared hash was left intact.
-    let ids: Vec<_> = expected.keys().map(|id| id.into_uuid()).collect();
-    for group in ids.chunks(METADATA_BATCH_SIZE) {
-        let rows = sqlx::query(
-            "SELECT content.content_id, content.xmin::text AS reference_version,
-                    inline.xmin::text AS inline_version
-             FROM artifact.content_refs content
-             LEFT JOIN artifact.inline_content_blobs inline
-               ON inline.content_id=COALESCE(content.blob_content_id, content.content_id)
-               AND inline.tenant_id=COALESCE(content.tenant_id, $2)
-             WHERE content.content_id=ANY($1)",
-        )
-        .bind(group)
-        .bind(release.into_uuid())
-        .fetch_all(&mut *connection)
-        .await?;
-        if rows.len() != group.len() {
-            return Err(ContentCacheError::Invalidated.into());
-        }
-        for row in rows {
-            let id = ContentId::from_uuid(row.try_get("content_id")?)
-                .map_err(|_| PostgresContentError::Corrupt)?;
-            let previous = expected.get(&id).ok_or(PostgresContentError::Corrupt)?;
-            if row.try_get::<String, _>("reference_version")? != previous.reference_version
-                || row.try_get::<Option<String>, _>("inline_version")? != previous.inline_version
-            {
-                // Repeat fresh authorization/materialization only for an input
-                // that actually changed, never for another tenant's activity.
-                return Err(ContentCacheError::Invalidated.into());
-            }
-        }
-    }
-    Ok(())
 }

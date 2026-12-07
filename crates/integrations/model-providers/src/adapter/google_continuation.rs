@@ -43,7 +43,7 @@ impl ContinuationRequest {
         &mut self,
         format: ApiFormat,
         proof: crate::normalize::GoogleContinuation,
-    ) -> Result<reqwest::Request, ProviderError> {
+    ) -> Result<(reqwest::Request, u64), ProviderError> {
         let budget = match format {
             ApiFormat::GoogleGenerateContent => self
                 .original_body
@@ -79,15 +79,13 @@ impl ContinuationRequest {
             }
             _ => return Err(protocol_error()),
         }
+        let encoded = serde_json::to_vec(&body).map_err(|_| protocol_error())?;
+        let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
         let mut request = self.template.try_clone().ok_or_else(protocol_error)?;
-        *request.body_mut() = Some(
-            serde_json::to_vec(&body)
-                .map_err(|_| protocol_error())?
-                .into(),
-        );
+        *request.body_mut() = Some(encoded.into());
         request
             .headers_mut()
             .remove(reqwest::header::CONTENT_LENGTH);
-        Ok(request)
+        Ok((request, encoded_len))
     }
 }

@@ -189,6 +189,7 @@ impl ExecutionPolicySource for ExecutionPolicy {
                 snapshot: execution_snapshot(),
                 admitted_at: UtcTimestamp::from_unix_millis(1000),
                 model_route_count: NonZeroU32::MIN,
+                sealed_snapshot: None,
             })
         })
     }
@@ -265,6 +266,7 @@ impl Planner {
             max_output_tokens: NonZeroU64::new(256)
                 .expect("valid fixture and successful tested operation"),
             temperature: None,
+            effective_max_body_bytes: None,
         };
         if let Some(projection) = projection {
             let view = projection
@@ -300,6 +302,7 @@ impl Planner {
                 sha256: Sha256::digest(&bytes),
             },
             request,
+            tools_closed: false,
         })
     }
 }

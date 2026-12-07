@@ -139,6 +139,14 @@ impl CanonicalJsonContextCodec {
                     .filter(|v| v.is_finite())
                     .ok_or_else(ContextPlanError::invariant)
             })?,
+            effective_max_body_bytes: match object.get("effective_max_body_bytes") {
+                None => None,
+                Some(value) => Some(
+                    NonZeroU64::new(value.as_u64().ok_or_else(ContextPlanError::invariant)?)
+                        .ok_or_else(ContextPlanError::invariant)?
+                        .get(),
+                ),
+            },
         };
         if super::has_native_publication_event(&request)
             || super::has_delivery_repair_event(&request)

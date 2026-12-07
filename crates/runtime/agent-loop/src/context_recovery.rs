@@ -24,24 +24,39 @@ use crate::ModelFailure;
 pub use musteragent_runtime_snapshot::CONTEXT_COMPACTION_POLICY_V7;
 
 /// Whether the physical failure carried a verified explicit Provider
-/// context-capacity signal (structured HTTP error, streamed error event, or
-/// terminal stop reason). Unknown 400/413, 429, authentication, output-limit
-/// and local content-capacity failures never produce this signal.
+/// context-capacity signal (structured HTTP error, streamed error event,
+/// body-too-large rejection, or terminal stop reason). Unknown 400, 429,
+/// authentication, output-limit and local content-capacity failures never
+/// produce this signal.
+///
+/// `InlineContentUnavailable` is the request-side sibling: an inline
+/// attachment could not be loaded (missing, or failed its integrity check).
+/// The replan sends every attachment as a reference card instead.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ContextCapacitySignal {
     ExplicitOverflow,
+    RequestBodyTooLarge,
+    InlineContentUnavailable,
     NotCapacity,
 }
 
 impl ContextCapacitySignal {
-    /// A stream/consumption failure is an explicit overflow only when the
-    /// Adapter classified it as `ContextWindowExceeded`; a trusted terminal
+    /// A stream/consumption failure is a capacity signal only when the Adapter
+    /// classified it as `ContextWindowExceeded`, `RequestTooLarge`,
+    /// `ContentNotFound`, or `ContentResolutionFailed`; a trusted terminal
     /// stop reason is passed separately by the Loop.
     #[must_use]
     pub const fn from_provider_code(code: musteragent_runtime_model::ProviderErrorCode) -> Self {
         match code {
             musteragent_runtime_model::ProviderErrorCode::ContextWindowExceeded => {
                 Self::ExplicitOverflow
+            }
+            musteragent_runtime_model::ProviderErrorCode::RequestTooLarge => {
+                Self::RequestBodyTooLarge
+            }
+            musteragent_runtime_model::ProviderErrorCode::ContentNotFound
+            | musteragent_runtime_model::ProviderErrorCode::ContentResolutionFailed => {
+                Self::InlineContentUnavailable
             }
             _ => Self::NotCapacity,
         }
@@ -75,8 +90,20 @@ pub fn recoverable_overflow_failure(
     unrecoverable_replay_barrier: bool,
     policy_ref: Option<&VersionedKey>,
 ) -> ModelFailure {
-    if failure.code == ErrorCode::ModelContextExceeded
-        && matches!(signal, ContextCapacitySignal::ExplicitOverflow)
+    let matches_capacity_signal = matches!(
+        (failure.code, signal),
+        (
+            ErrorCode::ModelContextExceeded,
+            ContextCapacitySignal::ExplicitOverflow
+        ) | (
+            ErrorCode::RequestTooLarge,
+            ContextCapacitySignal::RequestBodyTooLarge
+        ) | (
+            ErrorCode::ResourceFileUnavailable | ErrorCode::ContentIntegrityFailed,
+            ContextCapacitySignal::InlineContentUnavailable
+        )
+    );
+    if matches_capacity_signal
         && !unrecoverable_replay_barrier
         && admits_explicit_overflow_recovery(policy_ref)
     {
@@ -198,6 +225,47 @@ mod tests {
                 Some(&policy(CONTEXT_COMPACTION_POLICY_V7)),
             ),
             quota
+        );
+
+        // Request body too large follows the same recovery gates.
+        let too_large = ModelFailure {
+            code: ErrorCode::RequestTooLarge,
+            retryable: false,
+        };
+        let recovered_too_large = recoverable_overflow_failure(
+            too_large,
+            ContextCapacitySignal::RequestBodyTooLarge,
+            false,
+            Some(&policy(CONTEXT_COMPACTION_POLICY_V7)),
+        );
+        assert!(recovered_too_large.retryable);
+        assert!(recovered_too_large.permits_new_attempt());
+        assert_eq!(
+            recoverable_overflow_failure(
+                too_large,
+                ContextCapacitySignal::ExplicitOverflow,
+                false,
+                Some(&policy(CONTEXT_COMPACTION_POLICY_V7)),
+            ),
+            too_large
+        );
+        assert_eq!(
+            recoverable_overflow_failure(
+                too_large,
+                ContextCapacitySignal::RequestBodyTooLarge,
+                true,
+                Some(&policy(CONTEXT_COMPACTION_POLICY_V7)),
+            ),
+            too_large
+        );
+        assert_eq!(
+            recoverable_overflow_failure(
+                too_large,
+                ContextCapacitySignal::RequestBodyTooLarge,
+                false,
+                Some(&policy("musteragent.context-compaction@6")),
+            ),
+            too_large
         );
     }
 }

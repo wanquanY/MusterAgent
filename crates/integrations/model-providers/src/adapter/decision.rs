@@ -93,6 +93,7 @@ impl DirectModelProvider {
             "questions": request.evaluation.questions,
         });
         let body = crate::NativeWireBody::serialize(&payload).map_err(|_| invalid())?;
+        let encoded_body_bytes = u64::try_from(body.as_bytes().len()).unwrap_or(u64::MAX);
         let client =
             self.clients
                 .for_endpoint(endpoint.connect_timeout, true, &endpoint.invocation_url)?;
@@ -124,14 +125,24 @@ impl DirectModelProvider {
                 if let Some(activity) = &activity {
                     activity.terminal()?;
                 }
-                return Err(http_status_error(
+                let mut error = http_status_error(
                     authority.route.api_format,
                     endpoint.origin.is_gateway(),
                     response,
                     MAX_PROVIDER_ERROR_BODY_BYTES,
                 )
-                .await
-                .into());
+                .await;
+                if error.safe_code == ProviderErrorCode::RequestTooLarge {
+                    error.encoded_body_bytes = Some(encoded_body_bytes);
+                    tracing::warn!(
+                        invocation_id = %authority.invocation.invocation_id,
+                        provider.request_too_large = true,
+                        model.request.body_bytes = encoded_body_bytes,
+                        model.route.model_key = %authority.route.resolved_model_key,
+                        "Model Provider rejected decision request body as too large"
+                    );
+                }
+                return Err(error.into());
             }
             let mut bytes = Vec::new();
             const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;

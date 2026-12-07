@@ -481,5 +481,6 @@ fn compaction_request(api_format: ApiFormat) -> CanonicalModelRequest {
                 .model_stream,
         max_output_tokens: NonZeroU64::new(1_024).expect("summary output"),
         temperature: None,
+        effective_max_body_bytes: None,
     }
 }

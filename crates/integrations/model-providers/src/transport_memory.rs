@@ -95,6 +95,7 @@ fn exhausted() -> ProviderError {
         retryable: true,
         retry_after_ms: None,
         diagnostic_ref: None,
+        encoded_body_bytes: None,
     }
 }
 

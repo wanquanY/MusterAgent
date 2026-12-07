@@ -102,6 +102,9 @@ impl DurableToolExecutor {
         // caller futures do not each embed and move that entire state machine.
         // This remains borrowed, inline-polled work: cancellation still drops
         // the original future and no detached task can outlive the invocation.
+        // Its own phases (recovery, preparation, interaction, start, physical
+        // supervision) are heap futures too: an unoptimized build gives every
+        // poll frame a by-value copy of each future it constructs.
         Box::pin(async move {
             if durable.invocation.status == ToolInvocationStatus::Running {
                 let Some(home) = self.execution_supervision.as_ref() else {
@@ -129,30 +132,36 @@ impl DurableToolExecutor {
                 if durable.retry_contract == musteragent_tool::ToolRetryContract::ReadOnly
                     && durable.invocation.effect == musteragent_policy::Effect::Read
                 {
-                    return Ok(control_request(policy.windows().post_exit_drain, async {
-                        let outcome = failed_outcome(
-                            ErrorCode::DependencyUnavailable,
-                            "The original read result could not be recovered after observation of its worker ended. No value was returned; a new read requires current authorization.",
-                        )?;
-                        let completed = self.journal.complete(
-                            attempt,
-                            durable.invocation.invocation_id,
-                            outcome.clone(),
-                            self.clock.now(),
-                        ).await.map_err(port_from_tool)?;
-                        self.message_for_outcome(call, material, &completed, &outcome).await
-                    }).await);
+                    return Ok(control_request(
+                        policy.windows().post_exit_drain,
+                        Box::pin(async {
+                            let outcome = failed_outcome(
+                                ErrorCode::DependencyUnavailable,
+                                "The original read result could not be recovered after observation of its worker ended. No value was returned; a new read requires current authorization.",
+                            )?;
+                            let completed = self.journal.complete(
+                                attempt,
+                                durable.invocation.invocation_id,
+                                outcome.clone(),
+                                self.clock.now(),
+                            ).await.map_err(port_from_tool)?;
+                            self.message_for_outcome(call, material, &completed, &outcome).await
+                        }),
+                    )
+                    .await);
                 }
                 return Ok(
                     match control_request(
                         policy.windows().post_exit_drain,
-                        self.seal_unknown_outcome(
-                            attempt,
-                            durable,
-                            SafeDisplayText::new(
-                                "The previous Worker stopped after external execution began",
-                            )
-                            .expect("static reason"),
+                        Box::pin(
+                            self.seal_unknown_outcome(
+                                attempt,
+                                durable,
+                                SafeDisplayText::new(
+                                    "The previous Worker stopped after external execution began",
+                                )
+                                .expect("static reason"),
+                            ),
                         ),
                     )
                     .await
@@ -172,6 +181,7 @@ impl DurableToolExecutor {
             // Its budget follows the sealed startup profile, including the shared
             // minimum window and any longer capability-specific window.
             let window = policy.windows().startup;
+            let requested = durable.clone();
             let prepared = match supervisor
                 .run(
                     CancellationCause::UserRequested,
@@ -185,7 +195,11 @@ impl DurableToolExecutor {
                 .await?
             {
                 Ok(value) => value,
-                Err(error) => return Ok(Err(error)),
+                Err(error) => {
+                    return Ok(self
+                        .reject_undispatched_tool(attempt, call, material, &requested, error)
+                        .await);
+                }
             };
             match prepared {
                 PreparedTool::Outcome(outcome) => Ok(Ok(outcome)),
@@ -199,7 +213,7 @@ impl DurableToolExecutor {
                     } else {
                         Ok(control_request(
                             window,
-                            self.message_for_outcome(call, material, &durable, &outcome),
+                            Box::pin(self.message_for_outcome(call, material, &durable, &outcome)),
                         )
                         .await)
                     }
@@ -221,7 +235,11 @@ impl DurableToolExecutor {
                     {
                         Ok(Some(outcome)) => return Ok(Ok(outcome)),
                         Ok(None) => {}
-                        Err(error) => return Ok(Err(error)),
+                        Err(error) => {
+                            return Ok(self
+                                .reject_undispatched_tool(attempt, call, &material, &durable, error)
+                                .await);
+                        }
                     }
                     let (started, capability) = match supervisor
                         .run(
@@ -230,7 +248,9 @@ impl DurableToolExecutor {
                                 window,
                                 durable.invocation.invocation_id,
                                 "start",
-                                self.start_activity_tool(attempt, call, &material, &durable),
+                                Box::pin(
+                                    self.start_activity_tool(attempt, call, &material, &durable),
+                                ),
                             ),
                         )
                         .await?
@@ -288,7 +308,23 @@ impl DurableToolExecutor {
         Ok((started, capability))
     }
 
-    async fn supervise_activity_tool(
+    /// The physical execution of a started call as a heap future: its reactor,
+    /// boundary and stop handling are the largest phase of the execution.
+    fn supervise_activity_tool<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        supervisor: &'a InvocationSupervisor,
+        call: &'a PlannedToolCall,
+        material: &'a ToolExecutionMaterial,
+        durable: DurableToolInvocation,
+        capability: CapabilityInvocation,
+    ) -> ApplicationFuture<'a, OwnedToolResult> {
+        Box::pin(self.supervise_activity_tool_inner(
+            attempt, supervisor, call, material, durable, capability,
+        ))
+    }
+
+    async fn supervise_activity_tool_inner(
         &self,
         attempt: &AttemptContext,
         supervisor: &InvocationSupervisor,
@@ -483,46 +519,33 @@ impl DurableToolExecutor {
         durable: &DurableToolInvocation,
         error: LoopPortError,
     ) -> Result<ToolExecutionOutcome, LoopPortError> {
+        let Some(outcome) = undispatched_outcome(&error, durable.retry_contract)? else {
+            return Err(error);
+        };
         let policy = material
             .tool
             .manifest
             .execution_policy
             .liveness()
             .ok_or_else(|| port(ErrorCode::RuntimeSnapshotInvalid, false))?;
-        control_request(policy.windows().post_exit_drain, async {
-        // This path has not constructed/polled physical work. Even a write
-        // Tool can safely report a preparation dependency failure as failed.
-        let outcome = if matches!(
-            error.code,
-            ErrorCode::DependencyTimeout | ErrorCode::DependencyUnavailable
-        ) {
-            failed_outcome(
-                error.code,
-                "Tool could not be dispatched because its preparation dependency failed or timed out",
-            )?
-        } else {
-            let outcome = match dispatch_rejection_outcome(&error, durable.retry_contract)? {
-                Some(outcome) => Some(outcome),
-                None => undispatched_binding_outcome(&error)?,
-            };
-            let Some(outcome) = outcome else {
-                return Err(error);
-            };
-            outcome
-        };
-        let completed = self
-            .journal
-            .complete(
-                attempt,
-                durable.invocation.invocation_id,
-                outcome.clone(),
-                self.clock.now(),
-            )
-            .await
-            .map_err(port_from_tool)?;
-        self.message_for_outcome(call, material, &completed, &outcome)
-            .await
-        }).await
+        control_request(
+            policy.windows().post_exit_drain,
+            Box::pin(async {
+                let completed = self
+                    .journal
+                    .complete(
+                        attempt,
+                        durable.invocation.invocation_id,
+                        outcome.clone(),
+                        self.clock.now(),
+                    )
+                    .await
+                    .map_err(port_from_tool)?;
+                self.message_for_outcome(call, material, &completed, &outcome)
+                    .await
+            }),
+        )
+        .await
     }
 
     pub(super) async fn activity_unknown_feedback(
@@ -574,12 +597,27 @@ impl DurableToolExecutor {
         // They are information for the next model decision, never a Run stop.
         control_request(
             policy.windows().post_exit_drain,
-            self.message_for_outcome_with_failure(call, material, durable, outcome, failure),
+            Box::pin(
+                self.message_for_outcome_with_failure(call, material, durable, outcome, failure),
+            ),
         )
         .await
     }
 
-    async fn finish_stopped_tool(
+    /// Finishes a stopped call as a heap future: the physical supervision
+    /// awaits it under a drain timeout on two paths.
+    fn finish_stopped_tool<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        call: &'a PlannedToolCall,
+        material: &'a ToolExecutionMaterial,
+        durable: DurableToolInvocation,
+        stopped: StoppedTool,
+    ) -> ApplicationFuture<'a, OwnedToolResult> {
+        Box::pin(self.finish_stopped_tool_inner(attempt, call, material, durable, stopped))
+    }
+
+    async fn finish_stopped_tool_inner(
         &self,
         attempt: &AttemptContext,
         call: &PlannedToolCall,
@@ -891,9 +929,13 @@ fn supervision_port_error(
     Ok(failure)
 }
 
+/// A request bounded by `window`. The request is a heap future: this boundary
+/// and the supervisor's `select!` around it each keep their argument and a
+/// moved copy, so an inline phase would be embedded several times over in
+/// the caller's state and, unoptimized, in every poll frame on the way down.
 pub(super) async fn control_request<T>(
     window: std::time::Duration,
-    request: impl std::future::Future<Output = Result<T, LoopPortError>>,
+    request: ApplicationFuture<'_, Result<T, LoopPortError>>,
 ) -> Result<T, LoopPortError> {
     tokio::time::timeout(window, request)
         .await
@@ -902,11 +944,12 @@ pub(super) async fn control_request<T>(
 
 /// Startup/preparation work has its own finite request boundary. Stage labels
 /// are static and contain no arguments or credentials; retain them for diagnosis.
+/// Like [`control_request`], it takes the stage as a heap future.
 async fn preparation_request<T>(
     window: std::time::Duration,
     invocation_id: musteragent_identity::InvocationId,
     stage: &'static str,
-    request: impl std::future::Future<Output = Result<T, LoopPortError>>,
+    request: ApplicationFuture<'_, Result<T, LoopPortError>>,
 ) -> Result<T, LoopPortError> {
     let started = std::time::Instant::now();
     let result = control_request(window, request).await;
@@ -1024,3 +1067,6 @@ mod stopped_read_error_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod future_size_tests;

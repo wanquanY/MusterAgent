@@ -44,7 +44,48 @@ fn reference(bytes: &[u8]) -> ContentRef {
         sha256: Sha256::digest(bytes),
     }
 }
+/// A complete canonical request owned by `attempt()` and invocation `ID`.
+fn planned_request() -> PlannedModelRequest {
+    let b = RunExecutionPolicySnapshot::production_defaults().model_stream;
+    let value = serde_json::json!({
+        "schema_version":"musteragent.canonical-model-request.v3",
+        "invocation":{
+            "invocation_id":ID,"parent_invocation_id":null,"causation_id":ID,"correlation_id":ID,"deadline_ms":10000,
+            "run_context":{
+                "tenant_id":ID,"conversation_id":ID,"activity_id":ID,"activity_kind":"chat","run_id":ID,
+                "executor_participant_id":ID,"requested_by_participant_id":ID,"parent_run_id":null,"delegation_id":null,
+                "execution_scope":{"kind":"tenant","tenant_id":ID},"control_home":{"kind":"cloud"},"execution_home":{"kind":"cloud"},
+                "home_epoch":1,"runtime_snapshot_id":ID
+            },
+            "attempt_context":{"attempt_id":ID,"run_id":ID,"attempt_number":1,"worker_id":"hosted:executor:instance","lease_id":ID,"fencing_token":7,"lease_expires_at_ms":1000000}
+        },
+        "route":{
+            "route_ref":"fixture.route@1","resolved_model_key":"test-model","model_provider_id":ID,"model_entry_id":ID,
+            "api_format":"openai.responses","adapter_version":"fixture.adapter@1","protocol_version":"fixture.protocol@1",
+            "context_window":128000,"max_output_tokens":4096,"capabilities":["tool.call"],"parameters":{},
+            "fallback_route_refs":[],"pricing_version_ref":"catalog:fixture-pricing@1","provider_state_policy":"stateless"
+        },
+        "route_role":"chat","credential_grant_ref":"grant_fixture","continuation_ref":null,
+        "instructions":["Shared project instructions"],"input":[{"role":"user","content":[{"kind":"text","text":"request"}],"tool_calls":[],"tool_call_id":null,"tool_name":null,"reasoning":null}],
+        "runtime_events":[],"tools":[],"response_schema":null,"reasoning_policy":"summary","cache_policy":"provider_default",
+        "stream_budget":{"max_event_bytes":b.max_event_bytes.get(),"max_events":b.max_events.get(),"max_total_bytes":b.max_total_bytes.get(),"max_tool_calls":b.max_tool_calls.get(),"max_tool_argument_bytes":b.max_tool_argument_bytes.get(),"max_reasoning_replay_bytes":b.max_reasoning_replay_bytes.get()},
+        "max_output_tokens":256,"temperature":0.2
+    });
+    let bytes = serde_json::to_vec(&value).expect("fixture JSON");
+    let request = crate::CanonicalJsonContextCodec
+        .decode_model_request(&bytes, maximum())
+        .expect("canonical fixture request");
+    let (planned, encoded) = PlannedModelRequest::encode(
+        &crate::CanonicalJsonContextCodec,
+        std::sync::Arc::new(request),
+    )
+    .expect("record");
+    assert_eq!(encoded, bytes);
+    planned
+}
 fn plan() -> ContextPlanCommit {
+    let request = planned_request();
+    let invocation_id: InvocationId = ID.parse().expect("invocation");
     ContextPlanCommit {
         plan_selection: None,
         source_fence: musteragent_context::ContextSourceFence {
@@ -65,7 +106,7 @@ fn plan() -> ContextPlanCommit {
             source_seq_to: ConversationSeq::new(17).expect("seq"),
             retained_record_ids: vec![LedgerRecordId::generate()],
             structured_summary_ref: reference(b"summary"),
-            model_request_ref: reference(b"request"),
+            model_request_ref: request.record.content_ref(invocation_id).expect("ref"),
             input_tokens_before: 100,
             input_tokens_after: 40,
             model_route_ref: ModelRouteRef::from_key(
@@ -73,11 +114,14 @@ fn plan() -> ContextPlanCommit {
             ),
             checksum: Sha256::digest(b"checksum"),
         },
-        invocation_id: InvocationId::generate(),
+        invocation_id,
         assistant_message_id: MessageId::generate(),
         assistant_output_id: OutputId::generate(),
         reasoning_output_id: OutputId::generate(),
         delegation_delivery_ids: vec![DelegationDeliveryId::generate()],
+        request,
+        effective_max_body_bytes: None,
+        request_base_bytes: None,
     }
 }
 fn error() -> ErrorInfo {
@@ -159,6 +203,7 @@ fn policy_control_and_plan_results_preserve_pinned_facts() {
             snapshot: RunExecutionPolicySnapshot::production_defaults(),
             admitted_at: UtcTimestamp::from_unix_millis(12345),
             model_route_count: NonZeroU32::new(3).expect("routes"),
+            sealed_snapshot: None,
         })),
         R::ToolPolicy(ToolExecutionPolicyDecision::Unavailable),
         R::ToolPolicy(ToolExecutionPolicyDecision::Allowed(
@@ -404,20 +449,23 @@ fn file_query_reply_checks_its_own_budget_inside_the_larger_context_envelope() {
 }
 
 #[test]
-fn legacy_wire_generation_is_preserved_but_forward_selection_cannot_be_dropped() {
+fn every_plan_commit_is_v5_and_forward_selection_cannot_be_dropped() {
     let legacy = AgentContextCommand::CommitPlan {
         plan: Box::new(plan()),
         compaction: None,
     };
     let bytes = encode_agent_context_command(&legacy, maximum()).expect("valid test fixture");
-    let legacy_wire =
+    let mut legacy_wire =
         wire::AgentContextCommand::decode(bytes.as_slice()).expect("valid test fixture");
-    assert_eq!(legacy_wire.schema_version, 1);
+    assert_eq!(legacy_wire.schema_version, 5);
     assert_eq!(
         decode_agent_context_command(&bytes, maximum()).expect("valid test fixture"),
         legacy,
         "legacy positive generation is a codec fact, not permission to write a new plan"
     );
+    // A commit from a peer that still uploads its request separately.
+    legacy_wire.schema_version = 1;
+    assert!(decode_agent_context_command(&legacy_wire.encode_to_vec(), maximum()).is_err());
     let mut forward = plan();
     forward.generation = NonZeroU32::new(1).expect("valid test fixture");
     let lineage = ContextPlanLineage {
@@ -438,14 +486,14 @@ fn legacy_wire_generation_is_preserved_but_forward_selection_cannot_be_dropped()
     let bytes = encode_agent_context_command(&forward, maximum()).expect("valid test fixture");
     let mut value =
         wire::AgentContextCommand::decode(bytes.as_slice()).expect("valid test fixture");
-    assert_eq!(value.schema_version, 4);
+    assert_eq!(value.schema_version, 5);
     assert_eq!(
         decode_agent_context_command(&bytes, maximum()).expect("valid test fixture"),
         forward
     );
-    value.schema_version = 1;
-    assert!(decode_agent_context_command(&value.encode_to_vec(), maximum()).is_err());
     value.schema_version = 4;
+    assert!(decode_agent_context_command(&value.encode_to_vec(), maximum()).is_err());
+    value.schema_version = 5;
     let wire::agent_context_command::Operation::CommitPlan(plan) =
         value.operation.as_mut().expect("valid test fixture")
     else {
@@ -453,4 +501,67 @@ fn legacy_wire_generation_is_preserved_but_forward_selection_cannot_be_dropped()
     };
     plan.plan_selection = None;
     assert!(decode_agent_context_command(&value.encode_to_vec(), maximum()).is_err());
+}
+
+#[test]
+fn plan_commit_carries_its_exact_request_and_derives_the_record_from_it() {
+    let command = AgentContextCommand::CommitPlan {
+        plan: Box::new(plan()),
+        compaction: None,
+    };
+    let bytes = encode_agent_context_command(&command, maximum()).expect("encode");
+    let value = wire::AgentContextCommand::decode(bytes.as_slice()).expect("wire");
+    let wire::agent_context_command::Operation::CommitPlan(sent) =
+        value.operation.clone().expect("operation")
+    else {
+        panic!("plan")
+    };
+    let expected = plan();
+    assert_eq!(
+        Sha256::digest(&sent.canonical_model_request),
+        expected.request.record.sha256
+    );
+    let AgentContextCommand::CommitPlan { plan: decoded, .. } =
+        decode_agent_context_command(&bytes, maximum()).expect("decode")
+    else {
+        panic!("plan")
+    };
+    assert_eq!(decoded.request, expected.request);
+
+    // Absent, altered or foreign request bytes never yield a plan commit.
+    let foreign = {
+        let mut request = (*expected.request.request).clone();
+        request.max_output_tokens = std::num::NonZeroU64::new(128).expect("tokens");
+        musteragent_context::ContextCodec::encode_model_request(
+            &crate::CanonicalJsonContextCodec,
+            &request,
+        )
+        .expect("encode foreign")
+    };
+    let mut altered = sent.canonical_model_request.clone();
+    let last = altered.len() - 2;
+    altered[last] ^= 0x01;
+    for request in [Vec::new(), altered, foreign] {
+        let mut tampered = value.clone();
+        let wire::agent_context_command::Operation::CommitPlan(plan) =
+            tampered.operation.as_mut().expect("operation")
+        else {
+            panic!("plan")
+        };
+        plan.canonical_model_request = request;
+        assert!(decode_agent_context_command(&tampered.encode_to_vec(), maximum()).is_err());
+    }
+    // The sender cannot name a request it does not carry.
+    let mut misnamed = plan();
+    misnamed.snapshot.model_request_ref.content_id = ContentId::generate();
+    assert!(
+        encode_agent_context_command(
+            &AgentContextCommand::CommitPlan {
+                plan: Box::new(misnamed),
+                compaction: None
+            },
+            maximum()
+        )
+        .is_err()
+    );
 }

@@ -1,7 +1,5 @@
 use super::*;
-use musteragent_postgres::{
-    PostgresContentStore, PostgresTieredBlobStore, PostgresWorkItemAuthority,
-};
+use musteragent_postgres::{ObservedObjectTier, PostgresContentStore, PostgresWorkItemAuthority};
 use musteragent_runtime_content::{ContentStore, ContentStoreError, PutContent};
 use musteragent_storage_protection::OpaqueRefKeyring;
 use musteragent_work_item::*;
@@ -26,10 +24,9 @@ impl TestAuthority {
             inner: PostgresWorkItemAuthority::new(pool.clone()),
             content: Arc::new(PostgresContentStore::new(
                 pool.clone(),
-                Arc::new(PostgresTieredBlobStore::new(
-                    pool.clone(),
-                    Arc::new(super::history_search::MemoryBlobs::default()),
-                )),
+                Arc::new(ObservedObjectTier::new(Arc::new(
+                    super::history_search::MemoryBlobs::default(),
+                ))),
                 Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [47; 32])]).unwrap()),
             )),
         }

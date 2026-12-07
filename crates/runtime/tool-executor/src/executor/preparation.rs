@@ -29,7 +29,20 @@ impl PreparedTool {
     }
 }
 impl DurableToolExecutor {
-    pub(super) async fn prepare_loaded(
+    /// Prepares a loaded call as a heap future: the preparation stage of the
+    /// boxed execution (`execute_activity_loaded`), polled through its
+    /// request boundary and the supervisor's `select!`.
+    pub(super) fn prepare_loaded<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        call: &'a PlannedToolCall,
+        material: &'a ToolExecutionMaterial,
+        durable: DurableToolInvocation,
+    ) -> ApplicationFuture<'a, Result<PreparedTool, LoopPortError>> {
+        Box::pin(self.prepare_loaded_inner(attempt, call, material, durable))
+    }
+
+    async fn prepare_loaded_inner(
         &self,
         attempt: &AttemptContext,
         call: &PlannedToolCall,
@@ -425,7 +438,19 @@ pub(super) fn invocation_timing(
 }
 
 impl DurableToolExecutor {
-    pub(super) async fn resolve_authorized_interaction(
+    /// The interaction stage of an authorized call as a heap future, like
+    /// [`Self::prepare_loaded`].
+    pub(super) fn resolve_authorized_interaction<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        call: &'a PlannedToolCall,
+        material: &'a ToolExecutionMaterial,
+        durable: &'a DurableToolInvocation,
+    ) -> ApplicationFuture<'a, Result<Option<ToolExecutionOutcome>, LoopPortError>> {
+        Box::pin(self.resolve_authorized_interaction_inner(attempt, call, material, durable))
+    }
+
+    async fn resolve_authorized_interaction_inner(
         &self,
         attempt: &AttemptContext,
         call: &PlannedToolCall,

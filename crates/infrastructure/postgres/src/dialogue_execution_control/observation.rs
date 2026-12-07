@@ -18,12 +18,11 @@ pub(crate) struct ControlObservation {
 }
 /// A statement over the candidate set ([`candidates`] followed by `tail`).
 ///
-/// Postgres must plan it with its parameters. A cached generic plan nests
-/// loops over every dialogue entry of the owner (measured 3.6 s against 61 ms
-/// for a custom plan on a long conversation), and stop and activity
-/// publication run these statements under the account lock that every new
-/// message's admission also takes. Every statement is therefore sent unnamed,
-/// so it is planned for the values it is bound with.
+/// Postgres must plan it with its parameters: a cached generic plan nests
+/// loops over every dialogue entry of the owner. Every governed connection
+/// sets `plan_cache_mode = force_custom_plan` (`crate::PLAN_CACHE_MODE`), so
+/// the statement stays prepared and is still planned for the values each
+/// execution binds.
 pub(crate) struct CandidateStatement(String);
 
 impl CandidateStatement {
@@ -34,7 +33,7 @@ impl CandidateStatement {
     pub(crate) fn query(
         &self,
     ) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
-        sqlx::query(&self.0).persistent(false)
+        sqlx::query(&self.0)
     }
 
     pub(crate) fn query_scalar<O>(
@@ -43,7 +42,7 @@ impl CandidateStatement {
     where
         (O,): for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow>,
     {
-        sqlx::query_scalar(&self.0).persistent(false)
+        sqlx::query_scalar(&self.0)
     }
 }
 
@@ -146,16 +145,4 @@ pub(crate) async fn retain(
         return Err(DialogueStoreError::RevisionConflict);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use sqlx::Execute;
-
-    #[test]
-    fn candidate_statements_are_planned_with_their_parameters() {
-        let statement = super::CandidateStatement::new(" SELECT count(*) FROM candidates");
-        assert!(!Execute::persistent(&statement.query()));
-        assert!(!Execute::persistent(&statement.query_scalar::<i64>()));
-    }
 }

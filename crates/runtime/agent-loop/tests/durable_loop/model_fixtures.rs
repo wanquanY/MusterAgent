@@ -25,6 +25,7 @@ pub(super) fn model_request(
             byte_length: request_bytes.len() as u64,
             sha256: Sha256::digest(request_bytes),
         },
+        tools_closed: false,
         request: CanonicalModelRequest {
             invocation: InvocationContext {
                 invocation_id,
@@ -95,6 +96,7 @@ pub(super) fn model_request(
             stream_budget: RunExecutionPolicySnapshot::production_defaults().model_stream,
             max_output_tokens: non_zero_u64(256),
             temperature: Some(0.2),
+            effective_max_body_bytes: None,
         },
     }
 }

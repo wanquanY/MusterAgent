@@ -70,7 +70,19 @@ pub(in crate::agent_context_codec) fn decode(
         )?,
         model_recovery: v.model_recovery.map(|v| id(Some(v.value))).transpose()?,
         context_capacity_exceeded: v.context_capacity_exceeded,
+        context_capacity_cause: match v.context_capacity_cause {
+            Some(1) => Some(musteragent_context::ContextCapacityCause::ContextWindowExceeded),
+            Some(2) => Some(musteragent_context::ContextCapacityCause::RequestBodyTooLarge),
+            Some(_) => return Err(AgentContextCodecError::Invalid),
+            None => None,
+        },
         rejected_request_bytes: v.rejected_request_bytes,
+        rejected_encoded_body_bytes: v.rejected_encoded_body_bytes,
+        run_request_too_large_rejected_bytes: match v.run_request_too_large_rejected_bytes {
+            Some(0) => return Err(AgentContextCodecError::Invalid),
+            other => other,
+        },
+        inline_content_unavailable: v.inline_content_unavailable,
         consumed_stimulus_cuts: v
             .consumed_stimulus_cuts
             .into_iter()
@@ -95,6 +107,8 @@ pub(in crate::agent_context_codec) fn decode(
             .into_iter()
             .map(content)
             .collect::<Result<_>>()?,
+        image_renditions: std::collections::BTreeMap::new(),
+        attachment_display_names: std::collections::BTreeMap::new(),
         run_context: checked(metadata::decode_run(&v.canonical_run_metadata))?,
         admitted_sequence: sequence(v.admitted_sequence)?,
         runtime_snapshot: checked(crate::ProtobufSnapshotCodec.decode_content(&snapshot))?,

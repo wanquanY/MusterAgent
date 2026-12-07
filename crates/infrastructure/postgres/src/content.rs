@@ -22,7 +22,12 @@ mod stream;
 pub use cache::PostgresContentCacheWatch;
 mod erasure;
 mod gc;
+/// Inline content rows written by one statement; composed statements build
+/// on `inline_put::InlineContentRow`.
+pub(crate) mod inline_put;
+mod tiers;
 pub(crate) use erasure::tombstone_in_transaction;
+use inline_put::{InlineContent, InlineIdentity};
 
 pub use gc::{ContentGcPolicy, ContentGcReport};
 
@@ -64,6 +69,9 @@ struct StageContent {
     /// Only callers that have verified `sha256` against real bytes may borrow
     /// an existing object; a declared digest alone must never grant its bytes.
     share_existing_blob: bool,
+    /// When `false` (`ContentStoragePreference::ObjectStoreOnly`), an existing
+    /// inline blob must not be borrowed as a donor.
+    allow_inline_donor: bool,
 }
 
 impl BatchContentRow {
@@ -88,7 +96,7 @@ pub struct PostgresContentStore {
     database: crate::PostgresDatabaseRuntime,
     blobs: Arc<dyn BlobStore>,
     reference_keys: Arc<OpaqueRefKeyring>,
-    content_cache: Arc<cache::ContentCacheState>,
+    content_cache: Arc<musteragent_runtime_content::VerifiedContentCache>,
     read_permits: Arc<tokio::sync::Semaphore>,
 }
 
@@ -113,6 +121,43 @@ impl PostgresContentStore {
         }
     }
 
+    /// This store on another governed pool of the same process. The object
+    /// tier, reference keys, verified cache and read permits stay shared.
+    #[must_use]
+    pub fn on_database(&self, database: impl Into<crate::PostgresDatabaseRuntime>) -> Self {
+        let database = database.into();
+        let pool = database.pool().clone();
+        Self {
+            pool,
+            database,
+            blobs: Arc::clone(&self.blobs),
+            reference_keys: Arc::clone(&self.reference_keys),
+            content_cache: Arc::clone(&self.content_cache),
+            read_permits: Arc::clone(&self.read_permits),
+        }
+    }
+
+    /// Persists a reclaimable derived object directly to the object tier
+    /// (`ContentStoragePreference::ObjectStoreOnly`), never inline in Postgres.
+    pub(crate) async fn put_reclaimable_object_store_only(
+        &self,
+        content_id: ContentId,
+        request: PutContent,
+    ) -> Result<ContentRef, PostgresContentError> {
+        let tenant_id = request.tenant_id;
+        self.put_inner(
+            Some(content_id),
+            Some(tenant_id),
+            tenant_id,
+            CONTENT_OWNED_BY_TENANT,
+            true,
+            musteragent_runtime_content::ContentStoragePreference::ObjectStoreOnly,
+            request,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn put_inner(
         &self,
         requested_content_id: Option<ContentId>,
@@ -120,15 +165,47 @@ impl PostgresContentStore {
         storage_tenant_id: TenantId,
         ownership_kind: i16,
         reclaimable_if_unreferenced: bool,
+        preference: musteragent_runtime_content::ContentStoragePreference,
         request: PutContent,
     ) -> Result<ContentRef, PostgresContentError> {
         request.validate()?;
+        // Inline content is written with its READY reference row in one
+        // statement; staging exists only for the object tier.
+        if preference == musteragent_runtime_content::ContentStoragePreference::Default
+            && request.bytes.len() <= crate::INLINE_CONTENT_MAX_BYTES
+        {
+            return self
+                .put_inline(
+                    request.tenant_id,
+                    InlineContent {
+                        identity: requested_content_id
+                            .map_or(InlineIdentity::Semantic, InlineIdentity::Exact),
+                        owner: owner_tenant_id,
+                        reclaimable: reclaimable_if_unreferenced,
+                        invocation: None,
+                        media_type: request.media_type,
+                        bytes: request.bytes,
+                    },
+                )
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        phase = "inline_write",
+                        tenant_id = %storage_tenant_id,
+                        content_id = ?requested_content_id,
+                        content.error = error.safe_kind(),
+                        database.failure = error.database_failure(),
+                        database.sqlstate = error.database_sqlstate().as_deref().unwrap_or(""),
+                        "content write failed"
+                    );
+                });
+        }
         let sha256 = Sha256::digest(&request.bytes);
         let byte_length =
             u64::try_from(request.bytes.len()).map_err(|_| ContentStoreError::TooLarge)?;
-        // Identical bytes are usually already ready (prompt sections repeat on
-        // every Run). For a semantic, non-reclaimable put the locked path
-        // below writes nothing in that case, so one unlocked read answers it.
+        // Identical bytes are usually already ready. For a semantic,
+        // non-reclaimable put the staging path below writes nothing in that
+        // case, so one read answers it.
         if requested_content_id.is_none()
             && !reclaimable_if_unreferenced
             && let Some(reference) = self
@@ -148,6 +225,8 @@ impl PostgresContentStore {
                 sha256,
                 invocation: None,
                 share_existing_blob: true,
+                allow_inline_donor: preference
+                    != musteragent_runtime_content::ContentStoragePreference::ObjectStoreOnly,
             })
             .await
             .inspect_err(|error| {
@@ -252,6 +331,11 @@ impl PostgresContentStore {
         Ok((same_owner && persisted == expected).then_some(persisted))
     }
 
+    /// Stages object-tier content in one short transaction. Concurrent
+    /// writers of one identity are kept apart by the database: the primary key
+    /// for a caller's exact identity, the unique semantic identity for an
+    /// ordinary put. A writer that loses the insert continues with the row the
+    /// winner committed.
     async fn stage_content(
         &self,
         request: StageContent,
@@ -266,32 +350,17 @@ impl PostgresContentStore {
             sha256,
             invocation,
             share_existing_blob,
+            allow_inline_donor,
         } = request;
+        let expected = |content_id| ContentRef {
+            content_id,
+            media_type: media_type.clone(),
+            byte_length,
+            sha256,
+        };
         let mut transaction = self
             .database
             .write_unit_of_work(musteragent_telemetry::DbCommitKind::Content)
-            .await?;
-        // `put` owns semantic deduplication, while `put_at` owns the exact
-        // caller-predeclared identity used by crash recovery.  Lock the same
-        // identity that the selected operation owns so two different
-        // recovery records may legitimately reference identical bytes.
-        let lock_identity = requested_content_id.map_or_else(
-            || {
-                format!(
-                    "semantic:{}:{}:{}:{}",
-                    owner_tenant_id
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| "runtime-release".to_owned()),
-                    sha256,
-                    byte_length,
-                    media_type.as_str()
-                )
-            },
-            |content_id| format!("content-id:{content_id}"),
-        );
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(lock_identity)
-            .execute(&mut *transaction)
             .await?;
 
         if let Some(content_id) = requested_content_id {
@@ -307,86 +376,46 @@ impl PostgresContentStore {
         } else if invocation.is_some() {
             return Err(ContentStoreError::Unauthorized.into());
         }
-
-        let existing = if let Some(content_id) = requested_content_id {
-            sqlx::query(
-                "SELECT content_id, tenant_id, media_type,
-                        byte_length::text AS byte_length, content_hash, state
-                 FROM artifact.content_refs
-                 WHERE content_id = $1
-                 FOR UPDATE",
-            )
-            .bind(content_id.into_uuid())
-            .fetch_optional(&mut *transaction)
-            .await?
-        } else {
-            // Keep NULL's public-release identity without hiding the tenant
-            // equality from the semantic lookup index. IS NOT DISTINCT FROM
-            // made every new context artifact scan the entire content table.
-            sqlx::query(
-                "SELECT content_id, tenant_id, media_type,
-                        byte_length::text AS byte_length, content_hash, state
-                 FROM artifact.content_refs
-                 WHERE (tenant_id = $1 OR ($1::uuid IS NULL AND tenant_id IS NULL))
-                   AND content_hash = $2
-                   AND byte_length = $3::bigint AND media_type = $4
-                   AND state IN (1, 2)
-                 ORDER BY state DESC, content_id
-                 LIMIT 1
-                 FOR UPDATE",
-            )
-            .bind(owner_tenant_id.map(TenantId::into_uuid))
-            .bind(sha256.into_bytes().as_slice())
-            .bind(byte_length.to_string())
-            .bind(media_type.as_str())
-            .fetch_optional(&mut *transaction)
-            .await?
+        let lookup = StagingLookup {
+            requested_content_id,
+            owner_tenant_id,
+            reference: expected(requested_content_id.unwrap_or_else(ContentId::generate)),
         };
-        let (content_id, already_ready) = if let Some(row) = existing {
-            let content_id = ContentId::from_uuid(row.try_get("content_id")?)
-                .map_err(|_| PostgresContentError::Corrupt)?;
-            let persisted = decode_content_ref(content_id, &row)?;
-            let expected = ContentRef {
-                content_id,
-                media_type: media_type.clone(),
-                byte_length,
-                sha256,
-            };
-            if row.try_get::<Option<uuid::Uuid>, _>("tenant_id")?
-                != owner_tenant_id.map(TenantId::into_uuid)
-                || persisted != expected
-            {
-                return Err(if requested_content_id.is_some() {
-                    ContentStoreError::IdentityConflict.into()
-                } else {
-                    ContentStoreError::Invariant.into()
-                });
-            }
-            match row.try_get::<i16, _>("state")? {
-                CONTENT_READY => (content_id, true),
-                CONTENT_STAGED => (content_id, false),
-                CONTENT_TOMBSTONED => return Err(ContentStoreError::Invariant.into()),
-                _ => return Err(PostgresContentError::Corrupt),
-            }
-        } else {
-            let content_id = requested_content_id.unwrap_or_else(ContentId::generate);
+        let mut existing = lookup.select(&mut transaction).await?;
+        if existing.is_none() {
+            let content_id = lookup.reference.content_id;
             let shared = match owner_tenant_id {
                 Some(owner) if share_existing_blob && ownership_kind == CONTENT_OWNED_BY_TENANT => {
-                    shared_blob_donor(&mut transaction, owner, sha256, byte_length).await?
+                    shared_blob_donor(
+                        &mut transaction,
+                        owner,
+                        sha256,
+                        byte_length,
+                        allow_inline_donor,
+                    )
+                    .await?
                 }
                 _ => None,
             };
+            let semantic = requested_content_id.is_none().then(|| {
+                inline_put::semantic_identity(owner_tenant_id, &lookup.reference)
+                    .into_bytes()
+                    .to_vec()
+            });
             // Database time is read inside the insert: a separate clock
             // statement was one more round trip per new content.
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO artifact.content_refs (
                      content_id, tenant_id, media_type, byte_length, content_hash,
                      storage_ref, storage_ref_protected, state, ownership_kind,
-                     created_at_ms, updated_at_ms, gc_eligible_at_ms, blob_content_id
+                     created_at_ms, updated_at_ms, gc_eligible_at_ms, blob_content_id,
+                     semantic_identity
                  )
                  SELECT $1, $2, $3, $4::bigint, $5, NULL, $10, $6, $7, clock.ms, clock.ms,
-                        CASE WHEN $8 THEN clock.ms + $9 ELSE NULL END, $11
-                 FROM (SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms) AS clock",
+                        CASE WHEN $8 THEN clock.ms + $9 ELSE NULL END, $11, $12
+                 FROM (SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms) AS clock
+                 ON CONFLICT DO NOTHING
+                 RETURNING content_id",
             )
             .bind(content_id.into_uuid())
             .bind(owner_tenant_id.map(TenantId::into_uuid))
@@ -403,9 +432,35 @@ impl PostgresContentStore {
             .bind(CONTENT_GC_INITIAL_GRACE_MS)
             .bind(shared.as_ref().map(|donor| donor.protected.as_slice()))
             .bind(shared.as_ref().map(|donor| donor.blob.into_uuid()))
-            .execute(&mut *transaction)
+            .bind(semantic)
+            .fetch_optional(&mut *transaction)
             .await?;
-            (content_id, shared.is_some())
+            if inserted.is_some() {
+                transaction.commit().await?;
+                return Ok((expected(content_id), shared.is_some()));
+            }
+            // The winner of a concurrent insert has committed; continue with it.
+            existing = lookup.select(&mut transaction).await?;
+        }
+        let row = existing.ok_or(ContentStoreError::Unavailable)?;
+        let content_id = ContentId::from_uuid(row.try_get("content_id")?)
+            .map_err(|_| PostgresContentError::Corrupt)?;
+        let persisted = decode_content_ref(content_id, &row)?;
+        if row.try_get::<Option<uuid::Uuid>, _>("tenant_id")?
+            != owner_tenant_id.map(TenantId::into_uuid)
+            || persisted != expected(content_id)
+        {
+            return Err(if requested_content_id.is_some() {
+                ContentStoreError::IdentityConflict.into()
+            } else {
+                ContentStoreError::Invariant.into()
+            });
+        }
+        let already_ready = match row.try_get::<i16, _>("state")? {
+            CONTENT_READY => true,
+            CONTENT_STAGED => false,
+            CONTENT_TOMBSTONED => return Err(ContentStoreError::Invariant.into()),
+            _ => return Err(PostgresContentError::Corrupt),
         };
         if already_ready && reclaimable_if_unreferenced {
             sqlx::query(
@@ -424,14 +479,7 @@ impl PostgresContentStore {
             .await?;
         }
         transaction.commit().await?;
-
-        let reference = ContentRef {
-            content_id,
-            media_type,
-            byte_length,
-            sha256,
-        };
-        Ok((reference, already_ready))
+        Ok((persisted, already_ready))
     }
 
     async fn delete_inner(
@@ -439,6 +487,19 @@ impl PostgresContentStore {
         tenant_id: TenantId,
         reference: &ContentRef,
     ) -> Result<(), PostgresContentError> {
+        let derived_renditions = self.delete_single_inner(tenant_id, reference, true).await?;
+        for derived in derived_renditions {
+            self.delete_single_inner(tenant_id, &derived, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_single_inner(
+        &self,
+        tenant_id: TenantId,
+        reference: &ContentRef,
+        cascade_derived_renditions: bool,
+    ) -> Result<Vec<ContentRef>, PostgresContentError> {
         let mut transaction = self
             .database
             .write_unit_of_work(musteragent_telemetry::DbCommitKind::Content)
@@ -462,9 +523,15 @@ impl PostgresContentStore {
         }
         let state = row.try_get::<i16, _>("state")?;
         let protected = row.try_get::<Option<Vec<u8>>, _>("storage_ref_protected")?;
+        let derived_renditions = if cascade_derived_renditions {
+            load_distinct_derived_renditions(&mut transaction, tenant_id, reference.content_id)
+                .await?
+        } else {
+            Vec::new()
+        };
         if state == CONTENT_TOMBSTONED && protected.is_none() {
             transaction.rollback().await?;
-            return Ok(());
+            return Ok(derived_renditions);
         }
         if !matches!(state, CONTENT_STAGED | CONTENT_READY | CONTENT_TOMBSTONED) {
             return Err(ContentStoreError::Invariant.into());
@@ -501,14 +568,41 @@ impl PostgresContentStore {
             .bind(state)
             .execute(&mut *transaction)
             .await?;
+            if cascade_derived_renditions {
+                // Derived model renditions inherit their source image's erasure.
+                sqlx::query(
+                    "UPDATE artifact.content_refs
+                     SET state = $3,
+                         updated_at_ms =
+                           floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
+                     WHERE tenant_id = $1
+                       AND state <> $3
+                       AND content_id IN (
+                           SELECT COALESCE(rendition_content_id, quarantined_rendition_content_id)
+                           FROM artifact.model_image_renditions
+                           WHERE tenant_id = $1
+                             AND source_content_id = $2
+                             AND COALESCE(rendition_content_id, quarantined_rendition_content_id) IS NOT NULL
+                             AND COALESCE(rendition_content_id, quarantined_rendition_content_id) <> $2
+                       )",
+                )
+                .bind(tenant_id.into_uuid())
+                .bind(reference.content_id.into_uuid())
+                .bind(CONTENT_TOMBSTONED)
+                .execute(&mut *transaction)
+                .await?;
+            }
         }
         lock_blob(&mut transaction, identity).await?;
-        if other_blob_holders_exist(&mut transaction, identity, reference.content_id).await? {
-            // Another live ContentRef of this tenant resolves to the same bytes;
-            // this reference alone is erased and the object stays with them.
+        if other_blob_holders_exist(&mut transaction, identity, reference.content_id).await?
+            || crate::content_blob::delete_inline(&mut transaction, identity).await?
+        {
+            // Another live ContentRef of this tenant resolves to the same bytes
+            // and the object stays with them, or the bytes were inline and are
+            // gone with this transaction: this reference alone is erased.
             clear_locator(&mut transaction, tenant_id, reference.content_id).await?;
             transaction.commit().await?;
-            return Ok(());
+            return Ok(derived_renditions);
         }
         transaction.commit().await?;
 
@@ -518,7 +612,7 @@ impl PostgresContentStore {
         }
         let mut connection = self.pool.acquire().await?;
         clear_locator(&mut connection, tenant_id, reference.content_id).await?;
-        Ok(())
+        Ok(derived_renditions)
     }
 
     async fn read_uncached_inner(
@@ -562,7 +656,7 @@ impl PostgresContentStore {
                     &protection_context(identity),
                     &ProtectedOpaqueRef::from_bytes(protected)?,
                 )?)?;
-                let bytes = self.blobs.read(identity, &locator).await?;
+                let bytes = self.read_bytes(identity, &locator).await?;
                 verify_content(reference, &bytes)?;
                 return Ok(bytes);
             }
@@ -596,7 +690,7 @@ impl PostgresContentStore {
             self.reference_keys
                 .open(&protection_context(identity), &protected)?,
         )?;
-        let bytes = self.blobs.read(identity, &locator).await?;
+        let bytes = self.read_bytes(identity, &locator).await?;
         verify_content(reference, &bytes)?;
         Ok(bytes)
     }
@@ -628,15 +722,16 @@ impl PostgresContentStore {
         };
         let locator = self.blobs.derive_locator(identity)?;
         // Stream-verify: a staged object may exceed any whole-object buffer.
-        self.blobs
-            .copy_to(
-                identity,
-                &locator,
-                reference.byte_length,
-                reference.sha256,
-                &mut stream::Discard,
-            )
-            .await?;
+        // Rows staged before inline writes became one statement may hold
+        // their bytes inline.
+        self.copy_bytes(
+            identity,
+            &locator,
+            reference.byte_length,
+            reference.sha256,
+            &mut stream::Discard,
+        )
+        .await?;
         self.finalize_staged(&reference, Some(tenant_id), tenant_id, &locator)
             .await?;
         Ok(reference)
@@ -781,9 +876,8 @@ impl ContentStore for PostgresContentStore {
         })
     }
     fn material_cache(&self) -> Option<Arc<musteragent_runtime_content::VerifiedContentCache>> {
-        // Always the same handle. It retains only while the invalidation
-        // watch is connected, so a consumer may take it before that.
-        Some(self.content_cache.bytes.clone())
+        // Always the same handle, so a consumer may keep it.
+        Some(self.content_cache.clone())
     }
     fn put(
         &self,
@@ -798,6 +892,7 @@ impl ContentStore for PostgresContentStore {
                 tenant_id,
                 CONTENT_OWNED_BY_TENANT,
                 false,
+                musteragent_runtime_content::ContentStoragePreference::Default,
                 request,
             )
             .await
@@ -817,6 +912,7 @@ impl ContentStore for PostgresContentStore {
                 runtime_release_storage_tenant_id().map_err(ContentStoreError::from)?,
                 CONTENT_OWNED_BY_RUNTIME_RELEASE,
                 false,
+                musteragent_runtime_content::ContentStoragePreference::Default,
                 request,
             )
             .await
@@ -837,6 +933,7 @@ impl ContentStore for PostgresContentStore {
                 runtime_release_storage_tenant_id().map_err(ContentStoreError::from)?,
                 CONTENT_OWNED_BY_RUNTIME_RELEASE,
                 false,
+                musteragent_runtime_content::ContentStoragePreference::Default,
                 request,
             )
             .await
@@ -903,6 +1000,7 @@ impl ContentStore for PostgresContentStore {
                 tenant_id,
                 CONTENT_OWNED_BY_TENANT,
                 false,
+                musteragent_runtime_content::ContentStoragePreference::Default,
                 request,
             )
             .await
@@ -924,6 +1022,7 @@ impl ContentStore for PostgresContentStore {
                 tenant_id,
                 CONTENT_OWNED_BY_TENANT,
                 true,
+                musteragent_runtime_content::ContentStoragePreference::Default,
                 request,
             )
             .await
@@ -969,6 +1068,63 @@ impl ContentStore for PostgresContentStore {
     }
 }
 
+/// The row a staging write continues with: the caller's exact identity, or a
+/// staged or READY row with the same semantic identity.
+struct StagingLookup {
+    requested_content_id: Option<ContentId>,
+    owner_tenant_id: Option<TenantId>,
+    reference: ContentRef,
+}
+
+impl StagingLookup {
+    async fn select(
+        &self,
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<Option<sqlx::postgres::PgRow>, PostgresContentError> {
+        Ok(if let Some(content_id) = self.requested_content_id {
+            sqlx::query(
+                "SELECT content_id, tenant_id, media_type,
+                        byte_length::text AS byte_length, content_hash, state
+                 FROM artifact.content_refs
+                 WHERE content_id = $1
+                 FOR UPDATE",
+            )
+            .bind(content_id.into_uuid())
+            .fetch_optional(&mut *connection)
+            .await?
+        } else {
+            // One statement shape per owner kind, each served by the
+            // semantic lookup index.
+            let owner = if self.owner_tenant_id.is_some() {
+                "tenant_id = $4"
+            } else {
+                "tenant_id IS NULL"
+            };
+            let statement = format!(
+                "SELECT content_id, tenant_id, media_type,
+                        byte_length::text AS byte_length, content_hash, state
+                 FROM artifact.content_refs
+                 WHERE {owner} AND content_hash = $1
+                   AND byte_length = $2::bigint AND media_type = $3
+                   AND state IN (1, 2)
+                 ORDER BY state DESC, content_id
+                 LIMIT 1
+                 FOR UPDATE"
+            );
+            let query = sqlx::query(&statement)
+                .bind(self.reference.sha256.into_bytes().to_vec())
+                .bind(self.reference.byte_length.to_string())
+                .bind(self.reference.media_type.as_str());
+            match self.owner_tenant_id {
+                Some(owner) => query.bind(owner.into_uuid()),
+                None => query,
+            }
+            .fetch_optional(&mut *connection)
+            .await?
+        })
+    }
+}
+
 fn runtime_release_storage_tenant_id() -> Result<TenantId, PostgresContentError> {
     TenantId::from_str(RUNTIME_RELEASE_STORAGE_TENANT_ID).map_err(|_| PostgresContentError::Corrupt)
 }
@@ -991,6 +1147,37 @@ pub(crate) fn decode_content_ref(
         byte_length,
         sha256,
     })
+}
+
+async fn load_distinct_derived_renditions(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    source_content_id: ContentId,
+) -> Result<Vec<ContentRef>, PostgresContentError> {
+    let rows = sqlx::query(
+        "SELECT DISTINCT c.content_id, c.media_type,
+                c.byte_length::text AS byte_length, c.content_hash
+         FROM artifact.model_image_renditions AS r
+         JOIN artifact.content_refs AS c
+           ON c.tenant_id = r.tenant_id
+          AND c.content_id = COALESCE(r.rendition_content_id, r.quarantined_rendition_content_id)
+         WHERE r.tenant_id = $1
+           AND r.source_content_id = $2
+           AND COALESCE(r.rendition_content_id, r.quarantined_rendition_content_id) IS NOT NULL
+           AND COALESCE(r.rendition_content_id, r.quarantined_rendition_content_id) <> $2
+         ORDER BY c.content_id",
+    )
+    .bind(tenant_id.into_uuid())
+    .bind(source_content_id.into_uuid())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let content_id = ContentId::from_uuid(row.try_get("content_id")?)
+            .map_err(|_| PostgresContentError::Corrupt)?;
+        out.push(decode_content_ref(content_id, row)?);
+    }
+    Ok(out)
 }
 
 fn protection_context(identity: BlobIdentity) -> Vec<u8> {
@@ -1029,13 +1216,19 @@ async fn shared_blob_donor(
     tenant_id: TenantId,
     sha256: Sha256,
     byte_length: u64,
+    allow_inline_donor: bool,
 ) -> Result<Option<SharedBlob>, PostgresContentError> {
     let Some(row) = sqlx::query(
-        "SELECT content_id, blob_content_id, storage_ref_protected
-           FROM artifact.content_refs
-          WHERE tenant_id = $1 AND content_hash = $2 AND byte_length = $3::bigint
-            AND state = $4 AND storage_ref IS NULL AND storage_ref_protected IS NOT NULL
-          ORDER BY blob_content_id IS NOT NULL, created_at_ms, content_id
+        "SELECT c.content_id, c.blob_content_id, c.storage_ref_protected
+           FROM artifact.content_refs c
+          WHERE c.tenant_id = $1 AND c.content_hash = $2 AND c.byte_length = $3::bigint
+            AND c.state = $4 AND c.storage_ref IS NULL AND c.storage_ref_protected IS NOT NULL
+            AND ($5 OR NOT EXISTS (
+                SELECT 1 FROM artifact.inline_content_blobs b
+                 WHERE b.tenant_id = c.tenant_id
+                   AND b.content_id = COALESCE(c.blob_content_id, c.content_id)
+            ))
+          ORDER BY c.blob_content_id IS NOT NULL, c.created_at_ms, c.content_id
           LIMIT 1
           FOR SHARE SKIP LOCKED",
     )
@@ -1043,6 +1236,7 @@ async fn shared_blob_donor(
     .bind(sha256.into_bytes().as_slice())
     .bind(byte_length.to_string())
     .bind(CONTENT_READY)
+    .bind(allow_inline_donor)
     .fetch_optional(&mut *connection)
     .await?
     else {

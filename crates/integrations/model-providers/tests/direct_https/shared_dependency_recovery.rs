@@ -357,7 +357,7 @@ async fn http_context_overflow_is_classified_before_generic_bad_request() {
         (
             413,
             r#"{"error":{"code":"request_too_large"}}"#,
-            ProviderErrorCode::InvalidRequest,
+            ProviderErrorCode::RequestTooLarge,
         ),
         (
             429,

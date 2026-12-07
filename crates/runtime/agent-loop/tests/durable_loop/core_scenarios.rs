@@ -595,6 +595,7 @@ async fn provider_retry_after_is_preserved_in_the_durable_failure_commit() {
             retryable: true,
             retry_after_ms: Some(45_000),
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         },
     )])]));
     let runtime = loop_runtime(
@@ -630,6 +631,7 @@ async fn failure_commit_errors_are_explicit_and_stale_leases_interrupt_the_attem
             retryable: true,
             retry_after_ms: None,
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         },
     )])]));
     let unavailable_journal = Arc::new(FixtureJournal::with_failure_error(
@@ -670,6 +672,7 @@ async fn failure_commit_errors_are_explicit_and_stale_leases_interrupt_the_attem
             retryable: true,
             retry_after_ms: None,
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         },
     )])]));
     let stale_journal = Arc::new(FixtureJournal::with_failure_error(

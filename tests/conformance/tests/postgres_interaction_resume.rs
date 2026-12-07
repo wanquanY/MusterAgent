@@ -790,7 +790,9 @@ async fn approval_expire_never_approves() {
         codec,
         keys,
     ));
-    let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::channel(1);
+    let (capacity, mut dispatch_rx) =
+        musteragent_scheduler::execution_capacity(std::num::NonZeroUsize::new(1).expect("slot"))
+            .expect("execution capacity");
     let scheduler = DurableScheduler::new(
         SchedulerPolicy {
             claim_batch_size: 1,
@@ -800,7 +802,7 @@ async fn approval_expire_never_approves() {
         WorkerId::new("worker-interaction-expiry").expect("worker"),
         scheduler_store.clone(),
         Arc::new(LocalScheduleSignal::default()),
-        dispatch_tx,
+        capacity,
     )
     .expect("build durable Scheduler");
     let scheduler_cancel = CancellationToken::new();
@@ -808,7 +810,8 @@ async fn approval_expire_never_approves() {
     let receipt = tokio::time::timeout(Duration::from_secs(5), dispatch_rx.recv())
         .await
         .expect("Scheduler must not leave an expired Interaction waiting")
-        .expect("Scheduler dispatch queue remains open");
+        .expect("Scheduler dispatch queue remains open")
+        .receipt;
     scheduler_cancel.cancel();
     scheduler_task
         .await
@@ -1609,6 +1612,8 @@ async fn interaction_contracts(
         authorized_content: Vec::new(),
         prior_tool_results: Vec::new(),
         execution_grant_proof: None,
+        request_base_bytes: None,
+        effective_max_body_bytes: None,
     };
     let manifest = CapabilityManifest {
         capability_id: CapabilityId::generate(),
@@ -1738,6 +1743,8 @@ async fn approval_contracts(
         authorized_content: Vec::new(),
         prior_tool_results: Vec::new(),
         execution_grant_proof: None,
+        request_base_bytes: None,
+        effective_max_body_bytes: None,
     };
     let controlled = runtime_snapshot(
         material.tool.clone(),

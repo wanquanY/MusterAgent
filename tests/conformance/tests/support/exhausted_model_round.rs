@@ -147,6 +147,7 @@ pub async fn exercise(
                 retryable: cause.permits_dependency_recovery(),
             },
             retry_after_ms: None,
+            rejected_encoded_body_bytes: None,
             resolution,
         };
         if index == 0 {

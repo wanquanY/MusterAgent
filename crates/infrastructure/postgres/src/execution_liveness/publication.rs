@@ -13,6 +13,7 @@ impl PostgresFencedExecutionLivenessJournal {
         owner: &AttemptContext,
         prior: Option<&ExecutionRecord>,
         next: &ExecutionRecord,
+        held: Option<musteragent_runtime_contract::execution_liveness::HeldResource>,
     ) -> Result<(), StoreError> {
         let publish = prior.is_none_or(|record| record.publication_changed(next));
         // A lock wait can consume the lease. Revalidate in the acquired lane
@@ -86,7 +87,7 @@ impl PostgresFencedExecutionLivenessJournal {
         };
         match prior {
             Some(prior) => storage::update(prepared.transaction_mut(), prior, next).await?,
-            None => storage::insert(prepared.transaction_mut(), next).await?,
+            None => storage::insert(prepared.transaction_mut(), next, held).await?,
         }
         let changed=sqlx::query("UPDATE runtime.runs SET last_run_sequence=$1::bigint,run_version=run_version+1 WHERE run_id=$2 AND last_run_sequence=$3::bigint AND status IN (2,3,4)")
             .bind(encode_u64(seq,"run.sequence")?).bind(owner.run_id.into_uuid()).bind(encode_u64(state.last_run_sequence.get(),"run.sequence")?).execute(prepared.transaction_mut()).await?;

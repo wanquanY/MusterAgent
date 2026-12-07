@@ -27,6 +27,22 @@ impl PostgresAgentLoopJournal {
         Ok(())
     }
 
+    /// An orphaned model call counts toward the Run's crash-loop bound unless
+    /// its own owner stopped it on the way out (graceful shutdown, lost lease).
+    pub(super) async fn orphan_is_crash(
+        &self,
+        state: &JournalState,
+        attempt: &AttemptContext,
+        invocation_id: InvocationId,
+    ) -> Result<bool, PostgresAgentLoopJournalError> {
+        match self.model_liveness(state)? {
+            Some(journal) => Ok(!journal
+                .model_stopped_by_its_owner(attempt, invocation_id)
+                .await?),
+            None => Ok(true),
+        }
+    }
+
     /// Runtime supervision uses the exact Journal instance and Home clock that
     /// own model admission; callers cannot substitute another clock epoch.
     pub fn execution_supervision(

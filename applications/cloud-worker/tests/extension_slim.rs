@@ -279,6 +279,7 @@ async fn postgres_untouched_rewrite_deny_restart_and_indexed_reads() {
             ),
             admitted_at: running_loop::database_now(&pool).await,
             model_route_count: std::num::NonZeroU32::MIN,
+            sealed_snapshot: None,
         },
         now: running_loop::database_now(&pool).await,
     };

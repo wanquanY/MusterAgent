@@ -159,22 +159,55 @@ pub(super) struct PreviousContextPlan {
     pub(super) summary: MaterializedContent,
 }
 
+pub(super) struct RejectedRequestSizes {
+    pub(super) rejected_request_bytes: Option<u64>,
+    pub(super) rejected_encoded_body_bytes: Option<u64>,
+    pub(super) run_request_too_large_rejected_bytes: Option<u64>,
+}
+
 impl PostgresContextMaterialSource {
     pub(super) async fn rejected_request_bytes(
         &self,
         context: &musteragent_run::RunContext,
         rejected: bool,
         invocation_id: Option<InvocationId>,
-    ) -> Result<Option<u64>, PostgresContextMaterialError> {
+    ) -> Result<RejectedRequestSizes, PostgresContextMaterialError> {
+        // Run-scoped learned 413 limit: persists for every later plan in the Run
+        // once any HTTP 413 (`request_too_large`) has occurred.
+        let run_min_413: Option<String> = sqlx::query_scalar(
+            "SELECT MIN(rejected_encoded_body_bytes)::text
+             FROM runtime.model_invocations
+             WHERE tenant_id = $1 AND conversation_id = $2 AND run_id = $3
+               AND status = 3
+               AND terminal_error = $4
+               AND rejected_encoded_body_bytes IS NOT NULL",
+        )
+        .bind(context.tenant_id.into_uuid())
+        .bind(context.conversation_id.into_uuid())
+        .bind(context.run_id.into_uuid())
+        .bind(
+            musteragent_runtime_contract::ErrorCode::RequestTooLarge
+                .as_str()
+                .as_bytes()
+                .to_vec(),
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let run_request_too_large_rejected_bytes = run_min_413.map(parse_u64).transpose()?;
+
         if !rejected {
-            return Ok(None);
+            return Ok(RejectedRequestSizes {
+                rejected_request_bytes: None,
+                rejected_encoded_body_bytes: None,
+                run_request_too_large_rejected_bytes,
+            });
         }
         let invocation_id = invocation_id.ok_or(PostgresContextMaterialError::CorruptState)?;
-        // Never infer rejection from the most recently prepared ContextPlan.
-        let bytes: Option<String> = sqlx::query_scalar(
-            "SELECT content.byte_length::text
+        let row = sqlx::query(
+            "SELECT COALESCE(invocation.request_byte_length::text, content.byte_length::text) AS canonical_bytes,
+                    invocation.rejected_encoded_body_bytes::text AS encoded_bytes
              FROM runtime.model_invocations AS invocation
-             JOIN artifact.content_refs AS content
+             LEFT JOIN artifact.content_refs AS content
                ON content.tenant_id=invocation.tenant_id
               AND content.content_id=invocation.request_content_id
               AND content.content_hash=invocation.request_hash
@@ -186,9 +219,49 @@ impl PostgresContextMaterialSource {
         .bind(context.run_id.into_uuid())
         .bind(invocation_id.into_uuid())
         .fetch_optional(&self.pool)
-        .await?;
-        Ok(Some(parse_u64(
-            bytes.ok_or(PostgresContextMaterialError::CorruptState)?,
-        )?))
+        .await?
+        .ok_or(PostgresContextMaterialError::CorruptState)?;
+        let canonical: Option<String> = row.try_get("canonical_bytes")?;
+        let encoded: Option<String> = row.try_get("encoded_bytes")?;
+        let canonical = parse_u64(canonical.ok_or(PostgresContextMaterialError::CorruptState)?)?;
+        let encoded = encoded.map(parse_u64).transpose()?;
+        Ok(RejectedRequestSizes {
+            rejected_request_bytes: Some(canonical),
+            rejected_encoded_body_bytes: encoded,
+            run_request_too_large_rejected_bytes,
+        })
     }
+}
+
+/// The length of the exact request a model invocation began with. Never
+/// inferred from the most recently prepared ContextPlan. Since migration 0013
+/// the invocation records it; an invocation begun by a writer from before
+/// that migration (a rolling deploy) still names its stored request, whose
+/// row carries the length. One statement serves both.
+#[cfg(test)]
+pub(super) async fn invocation_request_length(
+    pool: &sqlx::PgPool,
+    tenant_id: TenantId,
+    conversation_id: ConversationId,
+    run_id: RunId,
+    invocation_id: InvocationId,
+) -> Result<u64, PostgresContextMaterialError> {
+    let bytes: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(invocation.request_byte_length::text, content.byte_length::text)
+         FROM runtime.model_invocations AS invocation
+         LEFT JOIN artifact.content_refs AS content
+           ON content.tenant_id=invocation.tenant_id
+          AND content.content_id=invocation.request_content_id
+          AND content.content_hash=invocation.request_hash
+         WHERE invocation.tenant_id=$1 AND invocation.conversation_id=$2
+           AND invocation.run_id=$3 AND invocation.invocation_id=$4",
+    )
+    .bind(tenant_id.into_uuid())
+    .bind(conversation_id.into_uuid())
+    .bind(run_id.into_uuid())
+    .bind(invocation_id.into_uuid())
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    parse_u64(bytes.ok_or(PostgresContextMaterialError::CorruptState)?)
 }

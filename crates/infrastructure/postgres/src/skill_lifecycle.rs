@@ -1,6 +1,7 @@
 pub(crate) mod account_installation;
 mod import_commands;
 mod persistence;
+mod projection_restore;
 mod retained_catalog;
 
 use musteragent_content_ref::{ContentRef, MediaType, Sha256};

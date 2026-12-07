@@ -1,6 +1,7 @@
 //! PostgreSQL cloud execution composition using kernel-owned ports.
 #![forbid(unsafe_code)]
 mod context_compactor;
+mod dream_output_repair;
 mod provider_io;
 mod runner;
 pub use context_compactor::PersistedContextCompactor;
@@ -34,4 +35,4 @@ mod extensions;
 pub use extensions::WorkerExtensionConfig;
 
 mod worker;
-pub use worker::{WorkerOverrides, run_worker};
+pub use worker::{RUNTIME_THREAD_STACK_BYTES, WorkerOverrides, process_runtime, run_worker};

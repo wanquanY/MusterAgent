@@ -5,7 +5,7 @@
 
 //! Original released bootstrap; no synthetic Base pin can grant input custody.
 use super::*;
-use musteragent_postgres::{PostgresContentStore, PostgresTieredBlobStore};
+use musteragent_postgres::{ObservedObjectTier, PostgresContentStore};
 use musteragent_storage_protection::OpaqueRefKeyring;
 use std::sync::Arc;
 
@@ -19,10 +19,9 @@ pub(in super::super) fn content_store(pool: &PgPool) -> Arc<PostgresContentStore
 
     Arc::new(PostgresContentStore::new(
         pool.clone(),
-        Arc::new(PostgresTieredBlobStore::new(
-            pool.clone(),
-            Arc::new(crate::fixture::MemoryBlobs::default()),
-        )),
+        Arc::new(ObservedObjectTier::new(Arc::new(
+            crate::fixture::MemoryBlobs::default(),
+        ))),
         Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [79; 32])]).unwrap()),
     ))
 }

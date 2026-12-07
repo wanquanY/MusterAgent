@@ -95,6 +95,7 @@ async fn empty_generation_limit_preserves_usage_and_releases_attempt_until_backo
                     },
                     recovery_policy: RecoveryPolicySnapshot::production_default(),
                     retry_after_ms: None,
+                    rejected_encoded_body_bytes: None,
                     resolution: ModelFailureResolution::RetryNewAttempt,
                 },
             )

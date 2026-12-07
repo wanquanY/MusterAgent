@@ -47,15 +47,15 @@ pub use policy::{
 };
 pub use port::{
     AgentLoopJournal, DurableToolCompletion, LoopPortError, ModelActionRejection,
-    ModelActionRejectionCommit, ModelCompletionCommit, ModelCompletionKind, ModelEventBatch,
-    ModelFailureCommit, ModelFailureResolution, ModelInvocationObservation, PlannedToolCall,
-    RunCompletionDisposition, RunCompletionReadiness, ToolArgumentValidation,
+    ModelActionRejectionCommit, ModelBegin, ModelCompletionCommit, ModelCompletionKind,
+    ModelEventBatch, ModelFailureCommit, ModelFailureResolution, ModelInvocationObservation,
+    PlannedToolCall, RunCompletionDisposition, RunCompletionReadiness, ToolArgumentValidation,
     ToolCallPlanningFailure, ToolDocumentPreview, ToolDocumentPreviewOperation,
     ToolExecutionOutcome, ToolExecutor,
 };
 pub use recovery_budget::{
-    NoProgressRecovery, ProviderRecoveryHistory, ProviderRoundHistory, RecoveryBudget,
-    RepairRecovery, runtime_failure_message,
+    MAX_ORPHAN_CLOSURES_PER_RUN, NoProgressRecovery, ProviderRecoveryHistory, ProviderRoundHistory,
+    RecoveryBudget, RepairRecovery, runtime_failure_message,
 };
 pub use retry_schedule::{replacement_attempt_delay_ms, replacement_attempt_not_before};
 pub use state::{
@@ -64,8 +64,8 @@ pub use state::{
     RecoverableModelInvocation, RecoveredLoopState, RecoveredModelCompletion, ToolResultCommit,
 };
 pub use supervisor::{
-    CancellationCause, InvocationAborted, InvocationSupervisor, RuntimeTaskSupervisor,
-    RuntimeTaskSupervisorError,
+    CancellationCause, InvocationAborted, InvocationSupervisor, LeaseConfirmation,
+    RuntimeTaskSupervisor, RuntimeTaskSupervisorError,
 };
 pub use tool_recovery::{
     REPEATED_TOOL_FAILURE_LIMIT, ToolRecoveryHistory, ToolRecoveryOutcome, ToolRecoveryStop,

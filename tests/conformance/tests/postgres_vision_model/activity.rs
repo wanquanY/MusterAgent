@@ -223,7 +223,7 @@ pub(super) async fn vision_uses_shared_supervision(stall: bool) {
         &ProtobufSnapshotCodec,
     )
     .expect("sealed auxiliary route");
-    sqlx::query("UPDATE capability.runtime_snapshots SET schema_version=$1,content_hash=$2,encoded_snapshot=$3 WHERE runtime_snapshot_id=$4")
+    sqlx::query("WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $2, $3, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$4 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version = $1, content_hash = $2, body_sha256 = $2, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id=$4")
         .bind(snapshot.content.schema_version.as_str()).bind(snapshot.content_hash.into_bytes().to_vec()).bind(&snapshot.encoded_content)
         .bind(fixture.runtime_snapshot_id.into_uuid()).execute(&pool).await.expect("snapshot");
     let clock = Arc::new(SystemLivenessHomeClock::default());
@@ -284,6 +284,7 @@ pub(super) async fn vision_uses_shared_supervision(stall: bool) {
                 })
                 .await
                 .expect("image"),
+            source_content_id: None,
             label: None,
         }],
         question: "Describe the image".into(),

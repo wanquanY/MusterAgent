@@ -172,6 +172,12 @@ fn owner_predicate(schema: &str, table: &str, column: &str) -> &'static str {
         ("approval", "interaction_responses") => {
             "EXISTS(SELECT 1 FROM approval.interactions i WHERE i.interaction_id=x.interaction_id AND i.tenant_id=s.tenant AND (i.run_id=ANY(s.runs) OR i.requested_by_invocation_id=ANY(s.commands)))"
         }
+        // A body reference is exclusive only when every Run whose Snapshot
+        // shares the body is covered, or is a finished consumer of the erased
+        // report or public content.
+        ("capability", "runtime_snapshot_body_content_references") => {
+            "x.tenant_id=s.tenant AND EXISTS(SELECT 1 FROM capability.runtime_snapshots r WHERE r.tenant_id=x.tenant_id AND r.body_sha256=x.body_sha256) AND NOT EXISTS(SELECT 1 FROM capability.runtime_snapshots r WHERE r.tenant_id=x.tenant_id AND r.body_sha256=x.body_sha256 AND NOT (r.run_id=ANY(s.runs) OR EXISTS(SELECT 1 FROM runtime.runs consumer WHERE consumer.run_id=r.run_id AND consumer.tenant_id=r.tenant_id AND consumer.status IN (5,6,7) AND (EXISTS(SELECT 1 FROM collaboration.work_item_execution_reports report WHERE report.tenant_id=s.tenant AND report.work_item_id=s.task AND report.report_content_id=x.content_id) OR x.content_id=ANY(s.public_contents)))))"
+        }
         ("capability", "runtime_snapshot_content_references") => {
             "EXISTS(SELECT 1 FROM capability.runtime_snapshots r WHERE r.runtime_snapshot_id=x.runtime_snapshot_id AND r.tenant_id=s.tenant AND (r.run_id=ANY(s.runs) OR EXISTS(SELECT 1 FROM runtime.runs consumer WHERE consumer.run_id=r.run_id AND consumer.tenant_id=r.tenant_id AND consumer.status IN (5,6,7) AND (EXISTS(SELECT 1 FROM collaboration.work_item_execution_reports report WHERE report.tenant_id=s.tenant AND report.work_item_id=s.task AND report.report_content_id=x.content_id) OR x.content_id=ANY(s.public_contents)))))"
         }
