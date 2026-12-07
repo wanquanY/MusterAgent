@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use musteragent_identity::{ContentId, TenantId, UtcTimestamp};
-use musteragent_runtime_content::{BlobIdentity, BlobStoreError, StorageLocator};
+use musteragent_runtime_content::{BlobIdentity, StorageLocator};
 use musteragent_storage_protection::ProtectedOpaqueRef;
 use sqlx::Row as _;
 
@@ -202,13 +202,22 @@ impl PostgresContentStore {
             .map_err(|_| PostgresContentError::Corrupt)?;
         let tenant_id = TenantId::from_uuid(row.try_get("tenant_id")?)
             .map_err(|_| PostgresContentError::Corrupt)?;
+        // A ContextPlan's SnapshotCreated record names the plan's model request
+        // (the root whose digest and length are the ones the plan row
+        // recorded). Planner request bytes are never read again, so that root
+        // retains nothing; every other Ledger root still does.
         let retained: bool = sqlx::query_scalar("SELECT
-            EXISTS(SELECT 1 FROM event_store.ledger_content_references WHERE tenant_id=$1 AND content_id=$2)
+            EXISTS(SELECT 1 FROM event_store.ledger_content_references root
+                WHERE root.tenant_id=$1 AND root.content_id=$2
+                  AND NOT EXISTS(SELECT 1 FROM runtime.context_plans plan
+                    WHERE plan.ledger_record_id=root.record_id AND plan.tenant_id=root.tenant_id
+                      AND plan.request_content_hash=root.content_hash
+                      AND plan.request_content_bytes=root.byte_length))
             OR EXISTS(SELECT 1 FROM agent.dialogue_content_references WHERE tenant_id=$1 AND content_id=$2)
             OR EXISTS(SELECT 1 FROM agent.dialogue_tool_publication_groups WHERE tenant_id=$1 AND (device_receipt_content_id=$2 OR device_resource_manifest_id=$2))
             OR EXISTS(SELECT 1 FROM resource.device_commands WHERE tenant_id=$1 AND (command_content_id=$2 OR request_content_id=$2 OR result_content_id=$2 OR receipt_content_id=$2))
             OR EXISTS(SELECT 1 FROM resource.device_command_reads r JOIN resource.device_commands c USING(invocation_id) WHERE c.tenant_id=$1 AND r.content_id=$2)
-            OR EXISTS(SELECT 1 FROM capability.runtime_snapshot_content_references WHERE tenant_id=$1 AND content_id=$2)
+            OR EXISTS(SELECT 1 FROM capability.runtime_snapshot_body_content_references WHERE tenant_id=$1 AND content_id=$2)
             OR EXISTS(SELECT 1 FROM runtime.dialogue_context_content_references WHERE tenant_id=$1 AND content_id=$2)
             OR EXISTS(SELECT 1 FROM runtime.dialogue_context_bindings WHERE tenant_id=$1 AND source_page_content_id=$2)
             OR EXISTS(SELECT 1 FROM agent.dialogue_context_checkpoints WHERE tenant_id=$1 AND (summary_content_id=$2 OR source_manifest_content_id=$2))
@@ -216,6 +225,7 @@ impl PostgresContentStore {
             OR EXISTS(SELECT 1 FROM agent.public_delivery_candidates WHERE tenant_id=$1 AND source_content_id=$2)
             OR EXISTS(SELECT 1 FROM agent.public_delivery_candidates WHERE tenant_id=$1 AND body_content_id=$2)
             OR EXISTS(SELECT 1 FROM agent.agent_versions WHERE persona_content_id=$2 OR manifest_content_id=$2 OR policy_content_id=$2 OR memory_policy_content_id=$2)
+            OR EXISTS(SELECT 1 FROM artifact.model_image_renditions r WHERE r.tenant_id=$1 AND r.rendition_content_id=$2 AND r.source_content_id<>$2 AND r.status=1)
             OR EXISTS(SELECT 1 FROM event_store.ledger_records WHERE tenant_id=$1 AND content_reference_coverage NOT IN (1,6))")
             .bind(tenant_id.into_uuid()).bind(content_id.into_uuid())
             .fetch_one(&mut *transaction).await?;
@@ -512,10 +522,7 @@ impl PostgresContentStore {
             tenant_id: job.tenant_id,
             content_id: job.content_id,
         };
-        match self.blobs.delete(identity, &job.locator).await {
-            Ok(()) | Err(BlobStoreError::NotFound) => {}
-            Err(error) => return Err(error.into()),
-        }
+        self.delete_bytes(identity, &job.locator).await?;
         sqlx::query(
             "UPDATE artifact.content_gc_jobs
                 SET status = $2, storage_ref_protected = NULL,

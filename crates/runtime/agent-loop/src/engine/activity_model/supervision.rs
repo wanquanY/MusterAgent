@@ -22,7 +22,6 @@ fn ownership_interruption(error: &LivenessJournalError) -> Option<CancellationCa
                     | LivenessError::FreshRecoveryProofRequired
                     | LivenessError::RecoveryProofMismatch
                     | LivenessError::RecoveryWindowExpired
-                    | LivenessError::RecoveryStillPending
                     | LivenessError::WaitMismatch
                     | LivenessError::StaleWait
             )
@@ -167,7 +166,6 @@ mod tests {
             LivenessError::BindingMismatch,
             LivenessError::RevisionMismatch,
             LivenessError::ClockEpochChanged,
-            LivenessError::RecoveryStillPending,
             LivenessError::ReconciliationRequired,
         ] {
             assert_eq!(

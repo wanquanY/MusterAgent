@@ -191,6 +191,7 @@ fn error_code(value: ErrorCode) -> i32 {
         ErrorCode::MemoryEvaluationPending => wire::ErrorCode::MemoryEvaluationPending,
         ErrorCode::MemoryNotPublishable => wire::ErrorCode::MemoryNotPublishable,
         ErrorCode::ModelContextExceeded => wire::ErrorCode::ModelContextExceeded,
+        ErrorCode::RequestTooLarge => wire::ErrorCode::RequestTooLarge,
         ErrorCode::ToolNotExposed => wire::ErrorCode::ToolNotExposed,
         ErrorCode::DependencyUnavailable => wire::ErrorCode::DependencyUnavailable,
         ErrorCode::DependencyTimeout => wire::ErrorCode::DependencyTimeout,

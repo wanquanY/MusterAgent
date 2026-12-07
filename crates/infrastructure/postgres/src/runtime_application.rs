@@ -1720,8 +1720,13 @@ impl RuntimeApplicationStore for PostgresRuntimeApplicationStore {
         Result<musteragent_runtime_snapshot::RuntimeSnapshotContent, RuntimeError>,
     > {
         Box::pin(async move {
+            let mut connection = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|_| dependency(correlation_id))?;
             let row = sqlx::query(
-                "SELECT encoded_snapshot, content_hash
+                "SELECT runtime_snapshot_id, content_hash, body_sha256
                  FROM capability.runtime_snapshots
                  WHERE tenant_id = $1 AND conversation_id = $2
                    AND run_id = $3 AND runtime_snapshot_id = $4",
@@ -1730,31 +1735,27 @@ impl RuntimeApplicationStore for PostgresRuntimeApplicationStore {
             .bind(conversation_id.into_uuid())
             .bind(run_id.into_uuid())
             .bind(runtime_snapshot_id.into_uuid())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *connection)
             .await
             .map_err(|_| dependency(correlation_id))?
             .ok_or_else(|| corrupt(correlation_id))?;
-            let encoded_snapshot: Vec<u8> = row
-                .try_get("encoded_snapshot")
-                .map_err(|_| dependency(correlation_id))?;
-            let persisted_hash = Sha256::from_bytes(
-                row.try_get::<Vec<u8>, _>("content_hash")
-                    .map_err(|_| dependency(correlation_id))?,
-            )
-            .map_err(|_| corrupt(correlation_id))?;
-            if persisted_hash != Sha256::digest(&encoded_snapshot)
-                || expected_content_hash.is_some_and(|expected| expected != persisted_hash)
-            {
+            let reference =
+                crate::sealed_snapshot_ref(tenant_id, &row, crate::SnapshotColumns::PLAIN)
+                    .map_err(|_| corrupt(correlation_id))?;
+            if expected_content_hash.is_some_and(|expected| expected != reference.content_hash) {
                 return Err(corrupt(correlation_id));
             }
-            let snapshot = self
-                .snapshots
-                .decode_runtime_snapshot(&encoded_snapshot)
-                .map_err(|_| corrupt(correlation_id))?;
-            snapshot
-                .validate_sealed()
-                .map_err(|_| corrupt(correlation_id))?;
-            Ok(snapshot)
+            let sealed =
+                crate::load_sealed_snapshot(&mut connection, self.snapshots.as_ref(), reference)
+                    .await
+                    .map_err(|error| {
+                        if error.is_retryable() {
+                            dependency(correlation_id)
+                        } else {
+                            corrupt(correlation_id)
+                        }
+                    })?;
+            Ok(sealed.content().clone())
         })
     }
 

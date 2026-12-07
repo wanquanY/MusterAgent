@@ -23,8 +23,9 @@ use musteragent_runtime_interaction::{
     CloseInteractionCommit, InteractionSemanticRecords, InteractionStore,
 };
 use musteragent_scheduler::{
-    AttemptControlError, AttemptControlStore, AttemptStopIntent, ClaimOutcome, DispatchError,
-    DispatchErrorClass, DispatchStore, LeaseHeartbeat, SchedulerEventEncoder,
+    AttemptControlError, AttemptControlStore, AttemptStopIntent, AttemptStopReader, ClaimOutcome,
+    DispatchError, DispatchErrorClass, DispatchStore, LeaseHeartbeat, SchedulerEventEncoder,
+    TargetedClaim, TargetedDispatchStore,
 };
 use musteragent_telemetry::RunTelemetryContext;
 use sqlx::{PgPool, Row};
@@ -36,9 +37,61 @@ use crate::{
 use musteragent_storage_protection::OpaqueRefKeyring;
 
 const CANDIDATE_SCAN_LIMIT: i64 = 16;
+mod membership;
 mod observation;
 mod owner_permission;
+mod targeted;
 mod task_result_review;
+
+pub use membership::PostgresWorkerMembership;
+
+/// Columns of a claimable Run's claim facts, shared by the scan and the
+/// claim by id so both build the same claim batch.
+macro_rules! ready_run_columns {
+    () => {
+        "run.tenant_id, run.conversation_id, run.activity_id, run.run_id,
+         run.activity_kind,
+         run.traceparent, run.tracestate, admission.correlation_id,
+         run.home_epoch::text AS home_epoch,
+         run.last_run_sequence::text AS last_run_sequence,
+         run.next_attempt_number,
+         run.next_fencing_token::text AS next_fencing_token,
+         run.next_attempt_trigger,
+         stream.last_sequence::text AS conversation_offset"
+    };
+}
+
+macro_rules! ready_run_sources {
+    () => {
+        "runtime.runs AS run
+         JOIN event_store.ledger_streams AS stream
+           ON stream.tenant_id = run.tenant_id
+          AND stream.conversation_id = run.conversation_id
+         JOIN event_store.ledger_records AS admission
+           ON admission.tenant_id = run.tenant_id
+          AND admission.run_id = run.run_id
+          AND admission.run_seq = 1::bigint"
+    };
+}
+
+/// Claimable Run states. The claim transaction rechecks them.
+macro_rules! ready_run_state {
+    () => {
+        "(
+            run.status = 1
+            OR (
+                run.status = 3
+                AND (
+                    (run.wait_reason = 4 AND run.next_attempt_trigger = 2)
+                    OR (run.wait_reason = 7 AND run.wait_invocation_id IS NOT NULL
+                        AND run.next_attempt_trigger = 7)
+                    OR (run.activity_kind = 5 AND run.wait_reason = 5
+                        AND run.next_attempt_trigger = 3)
+                )
+            )
+         )"
+    };
+}
 
 #[derive(Clone)]
 pub struct PostgresDispatchStore {
@@ -297,48 +350,62 @@ impl PostgresDispatchStore {
         &self,
         now: UtcTimestamp,
     ) -> Result<Vec<ReadyCandidate>, DispatchError> {
-        let rows = sqlx::query(
-            "SELECT run.tenant_id, run.conversation_id, run.activity_id, run.run_id,
-                    run.activity_kind,
-                    run.traceparent, run.tracestate, admission.correlation_id,
-                    run.home_epoch::text AS home_epoch,
-                    run.last_run_sequence::text AS last_run_sequence,
-                    run.next_attempt_number,
-                    run.next_fencing_token::text AS next_fencing_token,
-                    run.next_attempt_trigger,
-                    stream.last_sequence::text AS conversation_offset
-             FROM runtime.runs AS run
-             JOIN event_store.ledger_streams AS stream
-               ON stream.tenant_id = run.tenant_id
-              AND stream.conversation_id = run.conversation_id
-             JOIN event_store.ledger_records AS admission
-               ON admission.tenant_id = run.tenant_id
-              AND admission.run_id = run.run_id
-              AND admission.run_seq = 1::bigint
-             WHERE (
-                    run.status = 1
-                    OR (
-                        run.status = 3
-                        AND (
-                            (run.wait_reason = 4 AND run.next_attempt_trigger = 2)
-                            OR (run.wait_reason = 7 AND run.wait_invocation_id IS NOT NULL
-                                AND run.next_attempt_trigger = 7)
-                            OR (run.activity_kind = 5 AND run.wait_reason = 5
-                                AND run.next_attempt_trigger = 3)
-                        )
-                    )
-               )
-               AND (run.not_before_ms IS NULL OR run.not_before_ms <= $1)
-             ORDER BY COALESCE(run.not_before_ms, run.admitted_at_ms),
-                      run.admitted_at_ms, run.run_id
-             LIMIT $2",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            ready_run_columns!(),
+            " FROM ",
+            ready_run_sources!(),
+            " WHERE ",
+            ready_run_state!(),
+            " AND (run.not_before_ms IS NULL OR run.not_before_ms <= $1)
+              ORDER BY COALESCE(run.not_before_ms, run.admitted_at_ms),
+                       run.admitted_at_ms, run.run_id
+              LIMIT $2"
+        ))
         .bind(now.unix_millis())
         .bind(CANDIDATE_SCAN_LIMIT)
         .fetch_all(&self.pool)
         .await
         .map_err(database_error)?;
         rows.into_iter().map(decode_ready).collect()
+    }
+
+    /// The claim facts of one notified Run if this Worker may claim it, with
+    /// the database time they were read at and the Run's own deadline.
+    async fn ready_candidate(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<TargetedCandidate>, DispatchError> {
+        let row = sqlx::query(concat!(
+            "WITH clock AS (
+                 SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now_ms
+             )
+             SELECT ",
+            ready_run_columns!(),
+            ", clock.now_ms AS database_now_ms, run.not_before_ms
+             FROM clock CROSS JOIN ",
+            ready_run_sources!(),
+            " WHERE run.run_id = $1 AND ",
+            ready_run_state!(),
+        ))
+        .bind(run_id.into_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let database_now =
+            UtcTimestamp::from_unix_millis(row.try_get("database_now_ms").map_err(database_error)?);
+        let not_before = row
+            .try_get::<Option<i64>, _>("not_before_ms")
+            .map_err(database_error)?
+            .map(UtcTimestamp::from_unix_millis);
+        Ok(Some(TargetedCandidate {
+            candidate: decode_ready(row)?,
+            database_now,
+            not_before,
+        }))
     }
 
     async fn recovery_candidates(
@@ -890,6 +957,13 @@ struct ReadyCandidate {
     trigger: AttemptTrigger,
 }
 
+/// One notified Run as the claim by id reads it.
+struct TargetedCandidate {
+    candidate: ReadyCandidate,
+    database_now: UtcTimestamp,
+    not_before: Option<UtcTimestamp>,
+}
+
 #[derive(Debug, Clone)]
 struct RecoveryCandidate {
     identity: RunIdentity,
@@ -1096,6 +1170,15 @@ fn decode_trigger(value: i16) -> Result<AttemptTrigger, DispatchError> {
         7 => Ok(AttemptTrigger::ReconciliationDue),
         _ => Err(contract_error()),
     }
+}
+
+fn is_append_race(error: &PostgresExecutionError) -> bool {
+    matches!(
+        error,
+        PostgresExecutionError::Ledger(crate::PostgresLedgerError::Contract(
+            musteragent_ledger::LedgerError::SequenceConflict { .. }
+        ))
+    )
 }
 
 fn is_claim_race(error: &PostgresExecutionError) -> bool {

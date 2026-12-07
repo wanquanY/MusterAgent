@@ -533,10 +533,9 @@ async fn selected_task(
     let key = DottedKey::new("test.capability.root").unwrap();
     let content = crate::PostgresContentStore::new(
         pool.clone(),
-        Arc::new(crate::PostgresTieredBlobStore::new(
-            pool.clone(),
-            Arc::new(fixture::MemoryBlobs::default()),
-        )),
+        Arc::new(crate::ObservedObjectTier::new(Arc::new(
+            fixture::MemoryBlobs::default(),
+        ))),
         Arc::new(
             musteragent_storage_protection::OpaqueRefKeyring::new(key.clone(), [(key, [47; 32])])
                 .unwrap(),
@@ -603,10 +602,9 @@ async fn scheduled_capability_completion_preserves_background_origin_without_use
     let key = DottedKey::new("test.capability.schedule").unwrap();
     let content = crate::PostgresContentStore::new(
         pool.clone(),
-        Arc::new(crate::PostgresTieredBlobStore::new(
-            pool.clone(),
-            Arc::new(fixture::MemoryBlobs::default()),
-        )),
+        Arc::new(crate::ObservedObjectTier::new(Arc::new(
+            fixture::MemoryBlobs::default(),
+        ))),
         Arc::new(
             musteragent_storage_protection::OpaqueRefKeyring::new(key.clone(), [(key, [47; 32])])
                 .unwrap(),

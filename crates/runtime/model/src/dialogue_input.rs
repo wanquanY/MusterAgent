@@ -67,18 +67,6 @@ pub struct DialogueInputObservation {
 }
 
 impl DialogueInputObservation {
-    /// Preserve exact history provenance when the current visual inspection
-    /// needs the route's image capacity. This is a projection, not lost input.
-    pub fn historical_image_reference(reference: &ContentRef) -> Option<CanonicalContentPart> {
-        if input_attachment_kind(reference) != InputAttachmentKind::Image {
-            return None;
-        }
-        Some(CanonicalContentPart::Text(ModelText::new(format!(
-            "[Earlier image: {} content ID {}, SHA-256 {}. Pixels are not included because the current request uses the model's image capacity. Use vision_analyze with this original content ID before making visual claims about it.]",
-            reference.media_type.as_str(), reference.content_id, reference.sha256
-        )).expect("bounded typed image identity")))
-    }
-
     /// Replay the identity of an earlier recording. A user selecting it again
     /// supplies a current attachment through the ordinary input path.
     pub fn historical_recording_reference(reference: &ContentRef) -> Option<CanonicalContentPart> {
@@ -118,10 +106,6 @@ impl DialogueInputObservation {
             // No parts means metadata only: the original file tools read it.
             // Retained native File parts remain valid for existing model plans.
             InputAttachmentKind::File if self.parts.is_empty() => {}
-            InputAttachmentKind::Image
-                if matches!(self.parts.as_slice(), [CanonicalContentPart::Text(_)])
-                    && Self::historical_image_reference(reference).as_ref()
-                        == self.parts.first() => {}
             InputAttachmentKind::Audio | InputAttachmentKind::Video
                 if matches!(self.parts.as_slice(), [CanonicalContentPart::Text(_)])
                     && Self::historical_recording_reference(reference).as_ref()

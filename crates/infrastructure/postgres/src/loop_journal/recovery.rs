@@ -2,7 +2,11 @@ mod provider_round;
 use super::*;
 
 enum InflightModelTermination {
-    Abandoned,
+    /// An orphaned call; `crashed` when its owner died without stopping it,
+    /// which counts toward the Run's consecutive crash-loop bound.
+    Abandoned {
+        crashed: bool,
+    },
     Cancelled(Option<ModelInvocationObservation>),
     Failed(ModelFailureCommit),
     // Only recovery, after permanent validation failure of the stored result,
@@ -16,9 +20,13 @@ struct InflightClosePlan {
     event: ModelEvent,
     status: i16,
     terminal_error: Option<Vec<u8>>,
+    /// The serialized body size the provider rejected (a 413), recorded on
+    /// the closed call for the Run's learned body limit.
+    rejected_encoded_body_bytes: Option<u64>,
     partial_reason: musteragent_conversation::PartialMessageReason,
     transition: InflightCloseTransition,
     cancelled: bool,
+    orphan_closure: bool,
     action_rejection: Option<ModelActionRejection>,
 }
 
@@ -221,7 +229,6 @@ impl PostgresAgentLoopJournal {
     ) -> Result<
         (
             Option<RecoveredModelCompletion>,
-            bool,
             Option<musteragent_loop::RecoverableModelInvocation>,
         ),
         PostgresAgentLoopJournalError,
@@ -246,11 +253,12 @@ impl PostgresAgentLoopJournal {
                             observation: state.model_observation(invocation_id),
                             provider_failure: failure,
                             retry_after_ms: None,
+                            rejected_encoded_body_bytes: None,
                             resolution: ModelFailureResolution::FailRun { failure },
                         }),
                     )
                     .await
-                    .map(|_| (None, false, None));
+                    .map(|_| (None, None));
             }
             Err(error) => return Err(error),
         };
@@ -270,17 +278,17 @@ impl PostgresAgentLoopJournal {
                     },
                 )
                 .await?;
-                return Ok((None, false, None));
+                return Ok((None, None));
             }
             self.finish_model_transition(attempt, recovered.1).await?;
-            return Ok((Some(completion_kind), false, None));
+            return Ok((Some(completion_kind), None));
         }
         if let Some(provider) = provider
             && let Some(recovery) = self
                 .prepare_provider_recovery(attempt, &state, invocation_id, provider)
                 .await?
         {
-            return Ok((None, false, Some(recovery)));
+            return Ok((None, Some(recovery)));
         }
         self.recover_model_liveness(attempt).await?;
         if state.terminal_stop_reason.is_some() {
@@ -303,12 +311,14 @@ impl PostgresAgentLoopJournal {
                         observation: state.model_observation(invocation_id),
                         provider_failure: failure,
                         retry_after_ms: None,
+                        rejected_encoded_body_bytes: None,
                         resolution: ModelFailureResolution::FailRun { failure },
                     }),
                 )
                 .await
-                .map(|_| (None, false, None));
+                .map(|_| (None, None));
         }
+        let crashed = self.orphan_is_crash(&state, attempt, invocation_id).await?;
         if !state.provider_dispatched {
             if state.provider_response_ref.is_some()
                 || state.observed_usage.is_some()
@@ -330,44 +340,43 @@ impl PostgresAgentLoopJournal {
                             observation: state.model_observation(invocation_id),
                             provider_failure: failure,
                             retry_after_ms: None,
+                            rejected_encoded_body_bytes: None,
                             resolution: ModelFailureResolution::FailRun { failure },
                         }),
                     )
                     .await
-                    .map(|_| (None, false, None));
+                    .map(|_| (None, None));
             }
             return self
-                .close_inflight_model(attempt, invocation_id, InflightModelTermination::Abandoned)
+                .close_inflight_model(
+                    attempt,
+                    invocation_id,
+                    InflightModelTermination::Abandoned { crashed },
+                )
                 .await
-                .map(|_| (None, false, None));
+                .map(|_| (None, None));
         }
 
         let capability = state
             .provider_recovery_capability
             .ok_or(PostgresAgentLoopJournalError::CorruptState)?;
-        let provider_failure = ModelFailure {
-            code: ErrorCode::DependencyUnavailable,
-            retryable: true,
-        };
-        let (resolution, replacement_scheduled) = if capability
-            == ProviderRecoveryCapability::NonResumable
+        if capability == ProviderRecoveryCapability::NonResumable
             && constraints
                 .recovery_policy
                 .permits_sealed_continuation(state.replay_barrier_observed)
-            && self
-                .recovery_budget(attempt)
-                .await
-                .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?
-                .permits_provider_retry(constraints.recovery_policy)
-            && provider_failure.permits_new_attempt()
         {
-            (ModelFailureResolution::RetryNewAttempt, true)
-        } else {
-            let failure = ModelFailure {
-                code: ErrorCode::DependencyUnavailable,
-                retryable: false,
-            };
-            (ModelFailureResolution::FailRun { failure }, false)
+            return self
+                .close_inflight_model(
+                    attempt,
+                    invocation_id,
+                    InflightModelTermination::Abandoned { crashed },
+                )
+                .await
+                .map(|_| (None, None));
+        }
+        let failure = ModelFailure {
+            code: ErrorCode::DependencyUnavailable,
+            retryable: false,
         };
         self.close_inflight_model(
             attempt,
@@ -375,13 +384,14 @@ impl PostgresAgentLoopJournal {
             InflightModelTermination::Failed(ModelFailureCommit {
                 recovery_policy: constraints.recovery_policy,
                 observation: state.model_observation(invocation_id),
-                provider_failure,
+                provider_failure: failure,
                 retry_after_ms: None,
-                resolution,
+                rejected_encoded_body_bytes: None,
+                resolution: ModelFailureResolution::FailRun { failure },
             }),
         )
         .await
-        .map(|_| (None, replacement_scheduled, None))
+        .map(|_| (None, None))
     }
 
     pub(super) async fn cancel_inflight_model(
@@ -482,7 +492,7 @@ impl PostgresAgentLoopJournal {
         let provider_retry_after_ms = match &termination {
             InflightModelTermination::Failed(commit)
             | InflightModelTermination::InvalidCompletion(commit) => commit.retry_after_ms,
-            InflightModelTermination::Abandoned
+            InflightModelTermination::Abandoned { .. }
             | InflightModelTermination::ActionRejected(_)
             | InflightModelTermination::Cancelled(_) => None,
         };
@@ -498,6 +508,7 @@ impl PostgresAgentLoopJournal {
             _ => false,
         };
         let mut cancellation = matches!(&termination, InflightModelTermination::Cancelled(_));
+        let is_orphan = matches!(&termination, InflightModelTermination::Abandoned { .. });
         let failure = matches!(
             &termination,
             InflightModelTermination::Failed(_)
@@ -561,7 +572,7 @@ impl PostgresAgentLoopJournal {
             };
 
         let (mut transaction, state) = self.load_state_in_commit_lane(attempt).await?;
-        if failure && state.cancellation_requested {
+        if (failure || is_orphan) && state.cancellation_requested {
             // Resolve against the durable stop in the same commit lane, not
             // the supervisor heartbeat. Preserve the observed physical prefix.
             plan = close_plan(
@@ -581,7 +592,8 @@ impl PostgresAgentLoopJournal {
         if !matches!(
             state.checkpoint.phase,
             LoopPhase::ModelInFlight { invocation_id: active } if active == invocation_id
-        ) || state.assistant_output_id != observed.assistant_output_id
+        ) || state.orphan_closures != observed.orphan_closures
+            || state.assistant_output_id != observed.assistant_output_id
             || state.reasoning_output_id != observed.reasoning_output_id
             || state.assistant_message_id != observed.assistant_message_id
             || state.next_assistant_frame_index != observed.next_assistant_frame_index
@@ -901,11 +913,18 @@ impl PostgresAgentLoopJournal {
             .as_ref()
             .and_then(|observation| observation.response_model_key.as_ref())
             .map(musteragent_model::ModelKey::as_str);
+        let rejected_encoded_body_bytes = plan
+            .rejected_encoded_body_bytes
+            .filter(|&bytes| bytes > 0)
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| PostgresAgentLoopJournalError::NumericRange)?;
         let invocation = sqlx::query(
             "UPDATE runtime.model_invocations
              SET status = $2, provider_request_ref = $3,
                  response_model_key = $4, usage_fact = $5,
                  finished_at_ms = $6, terminal_error = $7,
+                 rejected_encoded_body_bytes = $8,
                  continuation_output_ref = NULL
              WHERE invocation_id = $1 AND status = 1",
         )
@@ -916,6 +935,7 @@ impl PostgresAgentLoopJournal {
         .bind(usage.map(encode_usage))
         .bind(transaction_now.unix_millis())
         .bind(plan.terminal_error)
+        .bind(rejected_encoded_body_bytes)
         .execute(&mut *staged.transaction_mut())
         .await?;
         require_one(invocation.rows_affected())?;
@@ -1053,6 +1073,7 @@ impl PostgresAgentLoopJournal {
                          next_assistant_byte_offset = 0,
                          next_reasoning_frame_index = 0,
                          next_reasoning_byte_offset = 0,
+                         orphan_closures = orphan_closures + $7,
                          checkpoint_version = checkpoint_version + 1,
                          updated_at_ms = $4
                      WHERE run_id = $1 AND attempt_id = $2
@@ -1065,6 +1086,7 @@ impl PostgresAgentLoopJournal {
                 .bind(transaction_now.unix_millis())
                 .bind(invocation_id.into_uuid())
                 .bind(next_route_ordinal.map(i32::try_from).transpose()?)
+                .bind(i32::from(plan.orphan_closure))
                 .execute(&mut *staged.transaction_mut())
                 .await?;
                 require_one(checkpoint.rows_affected())?;
@@ -1129,6 +1151,17 @@ impl PostgresAgentLoopJournal {
                     transaction_now,
                 )
                 .await?;
+                if plan.orphan_closure {
+                    let incremented = sqlx::query(
+                        "UPDATE runtime.loop_checkpoints
+                         SET orphan_closures = orphan_closures + 1
+                         WHERE run_id = $1",
+                    )
+                    .bind(attempt.run_id.into_uuid())
+                    .execute(&mut *staged.transaction_mut())
+                    .await?;
+                    require_one(incremented.rows_affected())?;
+                }
             }
             InflightCloseTransition::ExternalOutcomeUnknown => {
                 crate::execution::discard_pending_run_controls(
@@ -1363,18 +1396,34 @@ fn close_plan(
     let invocation_id = durable_observation.invocation_id;
     let replay_barrier_observed = durable_observation.replay_barrier_observed;
     match termination {
-        InflightModelTermination::Abandoned => Ok(InflightClosePlan {
-            observation: Some(durable_observation),
-            event: ModelEvent::InvocationCancelled { invocation_id },
-            status: 4,
-            terminal_error: None,
-            partial_reason: musteragent_conversation::PartialMessageReason::Interrupted,
-            transition: InflightCloseTransition::ContinueAttempt {
-                next_route_ordinal: None,
-            },
-            cancelled: true,
-            action_rejection: None,
-        }),
+        InflightModelTermination::Abandoned { crashed } => {
+            let next_orphans = state.orphan_closures.saturating_add(u32::from(crashed));
+            let transition =
+                if crashed && next_orphans >= musteragent_loop::MAX_ORPHAN_CLOSURES_PER_RUN {
+                    InflightCloseTransition::FailRun {
+                        failure: ModelFailure {
+                            code: ErrorCode::InternalInvariantViolated,
+                            retryable: false,
+                        },
+                    }
+                } else {
+                    InflightCloseTransition::ContinueAttempt {
+                        next_route_ordinal: None,
+                    }
+                };
+            Ok(InflightClosePlan {
+                observation: Some(durable_observation),
+                event: ModelEvent::InvocationCancelled { invocation_id },
+                status: 4,
+                terminal_error: None,
+                rejected_encoded_body_bytes: None,
+                partial_reason: musteragent_conversation::PartialMessageReason::Interrupted,
+                transition,
+                cancelled: true,
+                orphan_closure: crashed,
+                action_rejection: None,
+            })
+        }
         InflightModelTermination::Cancelled(observation) => {
             validate_observation(observation.as_ref(), &durable_observation)?;
             Ok(InflightClosePlan {
@@ -1382,9 +1431,11 @@ fn close_plan(
                 event: ModelEvent::InvocationCancelled { invocation_id },
                 status: 4,
                 terminal_error: None,
+                rejected_encoded_body_bytes: None,
                 partial_reason: musteragent_conversation::PartialMessageReason::Cancelled,
                 transition: InflightCloseTransition::CancelRun,
                 cancelled: true,
+                orphan_closure: false,
                 action_rejection: None,
             })
         }
@@ -1483,9 +1534,11 @@ fn close_plan(
                 },
                 status: 3,
                 terminal_error: Some(error.code.as_str().as_bytes().to_vec()),
+                rejected_encoded_body_bytes: commit.rejected_encoded_body_bytes,
                 partial_reason: musteragent_conversation::PartialMessageReason::ProviderFailure,
                 transition,
                 cancelled: false,
+                orphan_closure: false,
                 action_rejection: None,
             })
         }
@@ -1518,9 +1571,11 @@ fn close_plan(
                 },
                 status: 3,
                 terminal_error: Some(error.code.as_str().as_bytes().to_vec()),
+                rejected_encoded_body_bytes: None,
                 partial_reason: musteragent_conversation::PartialMessageReason::ProviderFailure,
                 transition,
                 cancelled: false,
+                orphan_closure: false,
                 action_rejection: Some(commit.rejection),
             })
         }

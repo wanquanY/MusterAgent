@@ -37,6 +37,30 @@ impl crate::ToolTerminalOutcome {
             && matches!(self, Self::Succeeded(_) | Self::SucceededWithAuthorizedContent { .. } | Self::Failed { .. })
     }
 
+    /// A successor recording the decided outcome its dead predecessor's write
+    /// produced, as the provider proved it to the successor's retained-result
+    /// query (for example a media task that failed while no Worker owned it).
+    /// Structural eligibility only: the original Journal must additionally
+    /// prove the successor's exact live recovery ticket in the same
+    /// transaction. A closed or merely checkpointed scope never qualifies, so a
+    /// write whose outcome nobody proved stays unknown.
+    pub fn is_activity_write_recovery_candidate(
+        &self,
+        invocation: &ToolInvocation,
+        retry: ToolRetryContract,
+        owner: &AttemptContext,
+    ) -> bool {
+        invocation.run_id == owner.run_id
+            && invocation.status == musteragent_tool::ToolInvocationStatus::Running
+            && invocation
+                .execution_attempt_id
+                .is_some_and(|original| original != owner.attempt_id)
+            && !(invocation.effect == musteragent_policy::Effect::Read
+                && retry == ToolRetryContract::ReadOnly)
+            && matches!(invocation.timing, musteragent_runtime_contract::execution_liveness::InvocationExecutionTiming::ActivityV1(_))
+            && matches!(self, Self::Succeeded(_) | Self::SucceededWithAuthorizedContent { .. } | Self::Failed { .. })
+    }
+
     /// No value was recovered from the original read. This neither asserts a
     /// physical stop nor permits replay of the old invocation.
     pub fn is_unobserved_read_failure(&self) -> bool {
@@ -210,6 +234,14 @@ pub struct ToolExecutionMaterial {
     /// Present for Device Runs so a Backend-owned Capability can independently
     /// verify the exact control-plane grant after process restart.
     pub execution_grant_proof: Option<EncodedExecutionGrantProof>,
+    /// Wire-encoded HTTP request body length with all inline binary parts
+    /// removed, persisted on the step's `ContextPlan` row (`None` for plans
+    /// written by older binaries during a rolling release).
+    pub request_base_bytes: Option<u64>,
+    /// Effective wire-encoded HTTP request body limit enforced when planning
+    /// the step (`min(route limit, floor(0.70 * prior 413 rejected bytes))`).
+    /// `None` for plans written by older binaries.
+    pub effective_max_body_bytes: Option<u64>,
 }
 
 /// Stable error boundary for material and commit adapters.

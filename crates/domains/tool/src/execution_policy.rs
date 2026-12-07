@@ -71,6 +71,21 @@ impl ToolExecutionPolicy {
         )
     }
 
+    /// The resource a Tool's execution holds in a Run whose local work
+    /// occupies `run_resource`: only a Tool that runs long local work (a
+    /// process or sandbox that may outlive its stop request) holds one.
+    #[must_use]
+    pub fn held_resource(
+        key: &str,
+        run_resource: Option<musteragent_runtime_contract::execution_liveness::HeldResource>,
+    ) -> Option<musteragent_runtime_contract::execution_liveness::HeldResource> {
+        if Self::runs_long_process(key) {
+            run_resource
+        } else {
+            None
+        }
+    }
+
     fn admitted_window(window: Duration) -> Duration {
         window.max(musteragent_runtime_contract::execution_liveness::MIN_TOOL_EXECUTION_WINDOW)
     }

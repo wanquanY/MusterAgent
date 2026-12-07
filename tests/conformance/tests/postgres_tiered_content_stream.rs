@@ -4,13 +4,11 @@
 use musteragent_content_ref::{ContentRef, MediaType, Sha256};
 use musteragent_identity::{ContentId, DottedKey, TenantId};
 use musteragent_object_store::ObjectStoreBlobStore;
-use musteragent_postgres::{
-    INLINE_CONTENT_MAX_BYTES, PostgresContentStore, PostgresTieredBlobStore,
-};
+use musteragent_postgres::{INLINE_CONTENT_MAX_BYTES, ObservedObjectTier, PostgresContentStore};
 use musteragent_runtime_content::{
-    ApplicationFuture, BlobIdentity, BlobPutDisposition, BlobStore, BlobStoreError,
-    CONTENT_TRANSFER_CHUNK_BYTES, ContentSink, ContentSource, ContentStore,
-    ContentStoreError as Error, MAX_CONTENT_BYTES, PutBlob, PutContent,
+    ApplicationFuture, BlobIdentity, BlobStore, BlobStoreError, CONTENT_TRANSFER_CHUNK_BYTES,
+    ContentSink, ContentSource, ContentStore, ContentStoreError as Error, MAX_CONTENT_BYTES,
+    PutContent,
 };
 use musteragent_storage_protection::OpaqueRefKeyring;
 use musteragent_testkit::IsolatedPostgres;
@@ -19,7 +17,6 @@ use std::{sync::Arc, time::Duration};
 struct Fixture {
     _postgres: IsolatedPostgres,
     pool: sqlx::PgPool,
-    blobs: Arc<PostgresTieredBlobStore>,
     remote: Arc<ObjectStoreBlobStore>,
     content: PostgresContentStore,
     tenant: TenantId,
@@ -30,30 +27,46 @@ impl Fixture {
         let pool = postgres.pool().await.unwrap();
         musteragent_conformance::migrate(&pool).await.unwrap();
         let remote = Arc::new(ObjectStoreBlobStore::in_memory());
-        let blobs = Arc::new(PostgresTieredBlobStore::new(pool.clone(), remote.clone()));
+        let blobs = Arc::new(ObservedObjectTier::new(remote.clone()));
         let key = DottedKey::new("test.streaming").unwrap();
         let keys = Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [29; 32])]).unwrap());
         Self {
-            content: PostgresContentStore::new(pool.clone(), blobs.clone(), keys),
+            content: PostgresContentStore::new(pool.clone(), blobs, keys),
             _postgres: postgres,
             pool,
-            blobs,
             remote,
             tenant: TenantId::generate(),
         }
     }
-    fn identity(&self) -> BlobIdentity {
-        BlobIdentity {
-            tenant_id: self.tenant,
+    fn reference(&self, bytes: &[u8]) -> ContentRef {
+        ContentRef {
             content_id: ContentId::generate(),
+            media_type: MediaType::new("application/octet-stream").unwrap(),
+            byte_length: bytes.len() as u64,
+            sha256: Sha256::digest(bytes),
         }
     }
-    async fn inline_count(&self, identity: BlobIdentity) -> i64 {
+    fn identity(&self, reference: &ContentRef) -> BlobIdentity {
+        BlobIdentity {
+            tenant_id: self.tenant,
+            content_id: reference.content_id,
+        }
+    }
+    async fn inline_count(&self, reference: &ContentRef) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM artifact.inline_content_blobs WHERE content_id=$1")
-            .bind(identity.content_id.into_uuid())
+            .bind(reference.content_id.into_uuid())
             .fetch_one(&self.pool)
             .await
             .unwrap()
+    }
+    async fn ready_count(&self, reference: &ContentRef) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM artifact.content_refs WHERE content_id=$1 AND state=2",
+        )
+        .bind(reference.content_id.into_uuid())
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
     }
 }
 
@@ -97,133 +110,101 @@ async fn cloud_tiers_stream_roundtrip_and_interoperate_with_buffered_writes() {
         (8 << 20) + 17,
     ] {
         let bytes: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
-        let hash = Sha256::digest(&bytes);
-        let identity = f.identity();
-        let receipt = f
-            .blobs
-            .put_stream(identity, size as u64, hash, &mut Fragmented(&bytes))
-            .await
-            .unwrap();
-        assert_eq!(receipt.disposition, BlobPutDisposition::Created);
+        let reference = f.reference(&bytes);
         assert_eq!(
-            f.inline_count(identity).await,
-            i64::from(size <= INLINE_CONTENT_MAX_BYTES)
+            f.content
+                .put_stream_at(f.tenant, &reference, &mut Fragmented(&bytes))
+                .await
+                .unwrap(),
+            reference
         );
-        if size <= INLINE_CONTENT_MAX_BYTES {
+        // The content store chooses the tier: inline up to the boundary.
+        let inline = size <= INLINE_CONTENT_MAX_BYTES;
+        assert_eq!(f.inline_count(&reference).await, i64::from(inline));
+        let identity = f.identity(&reference);
+        let locator = f.remote.derive_locator(identity).unwrap();
+        if inline {
             assert_eq!(
-                f.remote.read(identity, &receipt.locator).await,
+                f.remote.read(identity, &locator).await,
                 Err(BlobStoreError::NotFound)
             );
+        } else {
+            assert_eq!(f.remote.read(identity, &locator).await.unwrap(), bytes);
         }
-        assert_eq!(
-            f.blobs.read(identity, &receipt.locator).await.unwrap(),
-            bytes
-        );
+        assert_eq!(f.content.read(f.tenant, &reference).await.unwrap(), bytes);
         let mut sink = Sink(Vec::new());
-        f.blobs
-            .copy_to(identity, &receipt.locator, size as u64, hash, &mut sink)
+        f.content
+            .copy_to(f.tenant, &reference, &mut sink)
             .await
             .unwrap();
         assert_eq!(sink.0, bytes);
         // Retry a stream and cross API forms without duplicating or replacing it.
         assert_eq!(
-            f.blobs
-                .put_stream(identity, size as u64, hash, &mut bytes.as_slice())
+            f.content
+                .put_stream_at(f.tenant, &reference, &mut bytes.as_slice())
                 .await
-                .unwrap()
-                .disposition,
-            BlobPutDisposition::AlreadyPresent
+                .unwrap(),
+            reference
         );
         assert_eq!(
-            f.blobs
-                .put(PutBlob {
-                    identity,
-                    sha256: hash,
-                    bytes: bytes.clone()
-                })
+            f.content
+                .put_at(
+                    reference.content_id,
+                    PutContent {
+                        tenant_id: f.tenant,
+                        media_type: reference.media_type.clone(),
+                        bytes: bytes.clone(),
+                    }
+                )
                 .await
-                .unwrap()
-                .disposition,
-            BlobPutDisposition::AlreadyPresent
+                .unwrap(),
+            reference
         );
-        let buffered = f.identity();
-        let prior = f
-            .blobs
-            .put(PutBlob {
-                identity: buffered,
-                sha256: hash,
-                bytes: bytes.clone(),
-            })
+        let buffered = f.reference(&bytes);
+        f.content
+            .put_at(
+                buffered.content_id,
+                PutContent {
+                    tenant_id: f.tenant,
+                    media_type: buffered.media_type.clone(),
+                    bytes: bytes.clone(),
+                },
+            )
             .await
             .unwrap();
-        let mut sink = Sink(Vec::new());
-        f.blobs
-            .copy_to(buffered, &prior.locator, size as u64, hash, &mut sink)
-            .await
-            .unwrap();
-        assert_eq!(sink.0, bytes);
         assert_eq!(
-            f.blobs
-                .put_stream(buffered, size as u64, hash, &mut bytes.as_slice())
+            f.content
+                .put_stream_at(f.tenant, &buffered, &mut bytes.as_slice())
                 .await
-                .unwrap()
-                .disposition,
-            BlobPutDisposition::AlreadyPresent
+                .unwrap(),
+            buffered
         );
-        // Fresh readers must still reject incorrect metadata and another identity.
-        assert_eq!(
-            f.blobs
-                .copy_to(
-                    identity,
-                    &receipt.locator,
-                    size as u64,
-                    Sha256::digest(b"wrong"),
-                    &mut Sink(Vec::new())
-                )
-                .await,
-            Err(Error::HashMismatch)
+        // Fresh readers must still reject incorrect metadata and another tenant.
+        let mut wrong = reference.clone();
+        wrong.sha256 = Sha256::digest(b"wrong");
+        assert!(
+            f.content
+                .copy_to(f.tenant, &wrong, &mut Sink(Vec::new()))
+                .await
+                .is_err()
         );
         assert_eq!(
-            f.blobs
-                .copy_to(
-                    identity,
-                    &receipt.locator,
-                    size as u64 + 1,
-                    hash,
-                    &mut Sink(Vec::new())
-                )
-                .await,
-            Err(Error::LengthMismatch)
-        );
-        assert_eq!(
-            f.blobs
-                .copy_to(
-                    f.identity(),
-                    &receipt.locator,
-                    size as u64,
-                    hash,
-                    &mut Sink(Vec::new())
-                )
+            f.content
+                .copy_to(TenantId::generate(), &reference, &mut Sink(Vec::new()))
                 .await,
             Err(Error::Unauthorized)
         );
         if size > 0 {
             let changed = vec![255; size];
+            let mut conflicting = reference.clone();
+            conflicting.sha256 = Sha256::digest(&changed);
             assert!(matches!(
-                f.blobs
-                    .put_stream(
-                        identity,
-                        size as u64,
-                        Sha256::digest(&changed),
-                        &mut changed.as_slice()
-                    )
+                f.content
+                    .put_stream_at(f.tenant, &conflicting, &mut changed.as_slice())
                     .await,
                 Err(Error::IdentityConflict | Error::HashMismatch)
             ));
-            assert_eq!(
-                f.blobs.read(identity, &receipt.locator).await.unwrap(),
-                bytes
-            );
+            assert_eq!(f.content.read(f.tenant, &reference).await.unwrap(), bytes);
         }
     }
 }
@@ -239,35 +220,28 @@ async fn invalid_or_cancelled_streams_do_not_publish_and_exact_retry_recovers() 
     let f = Fixture::new().await;
     for size in [5_127, INLINE_CONTENT_MAX_BYTES + 1] {
         let bytes = vec![5; size];
-        let hash = Sha256::digest(&bytes);
-        let identity = f.identity();
-        let locator = f.blobs.derive_locator(identity).unwrap();
-        for (mut source, expected) in [
-            (&bytes[..size - 1], Error::LengthMismatch),
-            (bytes.as_slice(), Error::HashMismatch),
+        let reference = f.reference(&bytes);
+        // Each declared identity of a failed stream stays unpublished.
+        let mut wrong = f.reference(&bytes);
+        wrong.sha256 = Sha256::digest(b"wrong");
+        for (declared, mut source, expected) in [
+            (&reference, &bytes[..size - 1], Error::LengthMismatch),
+            (&wrong, bytes.as_slice(), Error::HashMismatch),
         ] {
-            let expected_hash = if expected == Error::HashMismatch {
-                Sha256::digest(b"wrong")
-            } else {
-                hash
-            };
             assert_eq!(
-                f.blobs
-                    .put_stream(identity, size as u64, expected_hash, &mut source)
+                f.content
+                    .put_stream_at(f.tenant, declared, &mut source)
                     .await
                     .unwrap_err(),
                 expected
             );
-            assert_eq!(f.inline_count(identity).await, 0);
-            assert_eq!(
-                f.blobs.read(identity, &locator).await,
-                Err(BlobStoreError::NotFound)
-            );
+            assert_eq!(f.inline_count(declared).await, 0);
+            assert_eq!(f.ready_count(declared).await, 0);
         }
         let extra = vec![5; size + 1];
         assert_eq!(
-            f.blobs
-                .put_stream(identity, size as u64, hash, &mut extra.as_slice())
+            f.content
+                .put_stream_at(f.tenant, &reference, &mut extra.as_slice())
                 .await
                 .unwrap_err(),
             Error::LengthMismatch
@@ -275,34 +249,29 @@ async fn invalid_or_cancelled_streams_do_not_publish_and_exact_retry_recovers() 
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(30),
-                f.blobs
-                    .put_stream(identity, size as u64, hash, &mut BlockedSource)
+                f.content
+                    .put_stream_at(f.tenant, &reference, &mut BlockedSource)
             )
             .await
             .is_err()
         );
+        assert_eq!(f.ready_count(&reference).await, 0);
+        assert!(f.content.read(f.tenant, &reference).await.is_err());
         assert_eq!(
-            f.blobs.read(identity, &locator).await,
-            Err(BlobStoreError::NotFound)
-        );
-        assert_eq!(
-            f.blobs
-                .put_stream(identity, size as u64, hash, &mut bytes.as_slice())
+            f.content
+                .put_stream_at(f.tenant, &reference, &mut bytes.as_slice())
                 .await
-                .unwrap()
-                .disposition,
-            BlobPutDisposition::Created
+                .unwrap(),
+            reference
         );
+        assert_eq!(f.content.read(f.tenant, &reference).await.unwrap(), bytes);
     }
     // Bounds are enforced before ever consuming a blocked source.
+    let mut huge = f.reference(b"");
+    huge.byte_length = MAX_CONTENT_BYTES + 1;
     assert_eq!(
-        f.blobs
-            .put_stream(
-                f.identity(),
-                MAX_CONTENT_BYTES + 1,
-                Sha256::digest(b""),
-                &mut BlockedSource
-            )
+        f.content
+            .put_stream_at(f.tenant, &huge, &mut BlockedSource)
             .await
             .unwrap_err(),
         Error::TooLarge

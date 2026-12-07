@@ -729,13 +729,7 @@ async fn seed_source_run(
     .expect("seed Goal source Activity");
     let proof = b"postgres-standing-goal-source-proof";
     sqlx::query(
-        "INSERT INTO capability.runtime_snapshots (
-             runtime_snapshot_id, tenant_id, conversation_id, run_id,
-             schema_version, encoded_snapshot, content_hash, created_at_ms,
-             execution_grant_proof_schema, execution_grant_proof,
-             execution_grant_proof_hash, execution_grant_claims_hash
-         ) VALUES ($1, $2, $3, $4, 'musteragent.runtime.snapshot.v17', $5, $6, 1,
-                   $7, $8, $9, $10)",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) VALUES ($2, $6, $5, 1) ON CONFLICT DO NOTHING) INSERT INTO capability.runtime_snapshots (runtime_snapshot_id, tenant_id, conversation_id, run_id, schema_version, body_sha256, encoded_snapshot_envelope, content_hash, created_at_ms, execution_grant_proof_schema, execution_grant_proof, execution_grant_proof_hash, execution_grant_claims_hash) VALUES ($1, $2, $3, $4, 'musteragent.runtime.snapshot.v17', $6, ''::bytea, $6, 1, $7, $8, $9, $10)",
     )
     .bind(snapshot_id.into_uuid())
     .bind(tenant_id.into_uuid())

@@ -377,13 +377,18 @@ async fn real_parent_and_child_exchange_messages_tools_and_result() -> Result<()
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1, 2);
     let child = rows[0].0;
-    let parent_bytes: Vec<u8> = sqlx::query_scalar(
-        "SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1",
-    )
-    .bind(parent.runtime_snapshot_id.into_uuid())
-    .fetch_one(&smoke.pool)
-    .await?;
-    let child_bytes:Vec<u8>=sqlx::query_scalar("SELECT s.encoded_snapshot FROM runtime.runs r JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE r.run_id=$1").bind(child).fetch_one(&smoke.pool).await?;
+    let parent_bytes: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_runtime_snapshot_id(
+            &smoke.pool,
+            parent.runtime_snapshot_id.into_uuid(),
+        )
+        .await?;
+    let child_bytes: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &smoke.pool,
+            child,
+        )
+        .await?;
     let ceiling = musteragent_wire::ProtobufSnapshotCodec.decode_content(&parent_bytes)?;
     let derived = musteragent_wire::ProtobufSnapshotCodec.decode_content(&child_bytes)?;
     assert_eq!(derived.policy, ceiling.policy);

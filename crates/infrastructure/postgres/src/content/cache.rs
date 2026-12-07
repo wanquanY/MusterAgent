@@ -1,84 +1,31 @@
-//! A supervised notification listener clears process memory promptly. A fresh
-//! primary-database revision independently fences every read/publication, so a
-//! lost notification can never authorize stale content. No detached task.
+//! Process memory needs no revocation to stay correct: every read authorizes
+//! its references in its own metadata statement and serves cached bytes only
+//! under the row versions that statement returned (`read.rs`). Erasure only
+//! has to free memory, so each statement that deletes a tenant's content, or
+//! takes it out of READY, notifies that tenant's id once, and every process
+//! drops that tenant's entries. The listener runs no query, and no other
+//! tenant's entries or public release material are touched.
 use super::{PostgresContentError, PostgresContentStore};
-use musteragent_runtime_content::{ContentCacheError, ContentCacheStats, VerifiedContentCache};
+use musteragent_identity::TenantId;
+use musteragent_runtime_content::{ContentCacheStats, VerifiedContentCache};
 use sqlx::postgres::PgListener;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const INVALIDATION_CHANNEL: &str = "musteragent_content_invalidated";
+/// Written by `artifact.notify_content_erased` and
+/// `artifact.notify_content_retired` (migration 0009).
+const ERASURE_CHANNEL: &str = "musteragent_content_erased";
+/// How often a connected watch reports the cache counters.
+const COUNTERS_INTERVAL: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 #[path = "read/tests.rs"]
 mod tests;
 
-pub(super) struct ContentCacheState {
-    /// Retains only while an invalidation watch is connected. The handle is
-    /// the same for the life of the store, so a consumer composed before the
-    /// watch connects starts and stops retaining with it.
-    pub(super) bytes: Arc<VerifiedContentCache>,
-    revision: Mutex<Option<i64>>,
-}
-
-impl Default for ContentCacheState {
-    fn default() -> Self {
-        Self {
-            bytes: Arc::new(VerifiedContentCache::suspended()),
-            revision: Mutex::new(None),
-        }
-    }
-}
-
-impl ContentCacheState {
-    pub(super) fn observe(&self, revision: i64) -> Result<(), ContentCacheError> {
-        let mut known = self
-            .revision
-            .lock()
-            .map_err(|_| ContentCacheError::Unavailable)?;
-        if revision <= 0 {
-            return Err(ContentCacheError::Unavailable);
-        }
-        match *known {
-            Some(old) if old > revision => return Err(ContentCacheError::Invalidated),
-            Some(old) if old < revision => {
-                self.bytes.clear()?;
-                *known = Some(revision);
-                return Err(ContentCacheError::Invalidated);
-            }
-            _ => {
-                *known = Some(revision);
-            }
-        }
-        Ok(())
-    }
-
-    /// Records that a clear already covers every deletion up to `revision`,
-    /// so the first read that observes it does not clear again. A second
-    /// clear would only fence reads that began after the first one, and
-    /// their authorization already postdates that deletion.
-    fn cleared_through(&self, revision: i64) -> Result<(), ContentCacheError> {
-        let mut known = self
-            .revision
-            .lock()
-            .map_err(|_| ContentCacheError::Unavailable)?;
-        if revision > 0 && known.is_none_or(|old| old < revision) {
-            *known = Some(revision);
-        }
-        Ok(())
-    }
-}
-
 pub struct PostgresContentCacheWatch {
     listener: PgListener,
-    pool: sqlx::PgPool,
-    state: Arc<ContentCacheState>,
-}
-
-impl Drop for PostgresContentCacheWatch {
-    fn drop(&mut self) {
-        let _ = self.state.bytes.suspend_retention();
-    }
+    cache: Arc<VerifiedContentCache>,
 }
 
 impl PostgresContentCacheWatch {
@@ -86,30 +33,54 @@ impl PostgresContentCacheWatch {
         mut self,
         cancellation: CancellationToken,
     ) -> Result<(), PostgresContentError> {
+        let mut counters = tokio::time::interval(COUNTERS_INTERVAL);
+        counters.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reported = self.cache.stats()?;
         loop {
             tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Ok(()),
-                notification = self.listener.try_recv() => {
-                    // try_recv surfaces a reconnect gap as None. Both a
-                    // notification and a gap clear late-publication tokens.
-                    let notified = notification?.is_some();
-                    self.state.bytes.clear()?;
-                    if notified {
-                        // Every notification comes from the trigger that also
-                        // advanced the revision. A deletion committed after
-                        // this clear has its own notification still queued.
-                        let revision: i64 = sqlx::query_scalar(
-                            "SELECT revision FROM artifact.content_cache_revision WHERE singleton",
-                        )
-                        .fetch_one(&self.pool)
-                        .await?;
-                        self.state.cleared_through(revision)?;
-                    }
-                }
+                notification = self.listener.try_recv() => match notification? {
+                    Some(notification) => self.erased(notification.payload())?,
+                    // A reconnect gap may have lost an erasure: drop every
+                    // entry rather than keep erased bytes in memory.
+                    None => self.cache.clear()?,
+                },
+                _ = counters.tick() => reported = report_counters(&self.cache, reported)?,
             }
         }
     }
+
+    fn erased(&self, payload: &str) -> Result<(), PostgresContentError> {
+        match uuid::Uuid::parse_str(payload)
+            .ok()
+            .and_then(|tenant| TenantId::from_uuid(tenant).ok())
+        {
+            Some(tenant) => self.cache.invalidate_tenant(tenant)?,
+            None => self.cache.clear()?,
+        }
+        Ok(())
+    }
+}
+
+/// Logs the counters' growth since the last report, only when the cache was used.
+fn report_counters(
+    cache: &VerifiedContentCache,
+    reported: ContentCacheStats,
+) -> Result<ContentCacheStats, PostgresContentError> {
+    let current = cache.stats()?;
+    let hits = current.hits.saturating_sub(reported.hits);
+    let misses = current.misses.saturating_sub(reported.misses);
+    let evictions = current.evictions.saturating_sub(reported.evictions);
+    if hits != 0 || misses != 0 || evictions != 0 {
+        tracing::info!(
+            content.cache.hits = hits,
+            content.cache.misses = misses,
+            content.cache.evictions = evictions,
+            "content cache counters"
+        );
+    }
+    Ok(current)
 }
 
 impl PostgresContentStore {
@@ -122,13 +93,13 @@ impl PostgresContentStore {
                     self.connect_cache_watch().await?.run(cancellation.clone()).await
                 } => {
                     if result.is_err() {
-                        tracing::warn!("Content cache invalidation listener unavailable; authoritative uncached reads remain active");
+                        tracing::warn!("Content erasure listener unavailable; cached bytes stay authorized per read");
                     }
                 }
             }
             tokio::select! {
                 () = cancellation.cancelled() => return,
-                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => (),
+                () = tokio::time::sleep(Duration::from_secs(1)) => (),
             }
         }
     }
@@ -137,16 +108,14 @@ impl PostgresContentStore {
         &self,
     ) -> Result<PostgresContentCacheWatch, PostgresContentError> {
         let mut listener = crate::connect_listener(&self.pool).await?;
-        listener.listen(INVALIDATION_CHANNEL).await?;
-        self.content_cache.bytes.resume_retention()?;
+        listener.listen(ERASURE_CHANNEL).await?;
         Ok(PostgresContentCacheWatch {
             listener,
-            pool: self.pool.clone(),
-            state: self.content_cache.clone(),
+            cache: Arc::clone(&self.content_cache),
         })
     }
 
     pub fn cache_stats(&self) -> Result<ContentCacheStats, PostgresContentError> {
-        self.content_cache.bytes.stats().map_err(Into::into)
+        self.content_cache.stats().map_err(Into::into)
     }
 }

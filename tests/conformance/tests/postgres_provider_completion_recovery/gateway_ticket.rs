@@ -34,6 +34,7 @@ fn unavailable() -> ProviderError {
         retryable: false,
         retry_after_ms: None,
         diagnostic_ref: None,
+        encoded_body_bytes: None,
     }
 }
 

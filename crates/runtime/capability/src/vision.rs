@@ -1,5 +1,6 @@
 use std::sync::Arc;
 mod admission;
+mod budget;
 pub use admission::{VisionAdmissionBasis, validate_vision_admission};
 
 use musteragent_content_ref::{ContentRef, MediaType};
@@ -7,9 +8,11 @@ use musteragent_identity::{ContentId, InvocationId};
 use musteragent_model::{MAX_LOGICAL_VISION_IMAGES, VisionInputProfile};
 use musteragent_run::InvocationContext;
 use musteragent_runtime_content::{
-    ArtifactContentAuthorization, ContentStore, ContentStoreError, PutContent, verify_content,
+    ArtifactContentAuthorization, ContentStore, ContentStoreError, ModelImageRenditions,
+    PutContent, verify_content,
 };
 use musteragent_runtime_contract::{ApplicationFuture, OpaqueExternalRef};
+use musteragent_runtime_model::EncodedRequestSizer;
 use musteragent_runtime_snapshot::{
     ModelRouteSnapshot, ModelStreamBudgetSnapshot, PinnedModelRoute,
 };
@@ -49,7 +52,17 @@ pub enum VisionAnalysisMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisionModelImage {
     pub image_ref: ContentRef,
+    /// Original source `ContentId` when `image_ref` carries a derived
+    /// model-image rendition; `None` when `image_ref` is already the source.
+    pub source_content_id: Option<ContentId>,
     pub label: Option<String>,
+}
+
+impl VisionModelImage {
+    #[must_use]
+    pub fn prompt_content_id(&self) -> ContentId {
+        self.source_content_id.unwrap_or(self.image_ref.content_id)
+    }
 }
 
 /// Closed routing decision for one visual inspection.
@@ -130,6 +143,13 @@ pub struct VisionExecutionRequest {
     pub auxiliary_models: Vec<PinnedModelRoute>,
     pub stream_budget: ModelStreamBudgetSnapshot,
     pub task_context_refs: Vec<ContentRef>,
+    /// Binary-stripped wire-encoded base bytes of the plan that emitted this
+    /// Tool call (`None` for plans written by older binaries during rolling
+    /// release).
+    pub request_base_bytes: Option<u64>,
+    /// Effective per-request wire body limit enforced for this Run (`None`
+    /// falls back to the route's configured `request.max_body_bytes`).
+    pub effective_max_body_bytes: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -137,15 +157,23 @@ pub struct BuiltinVisionCapability {
     content: Arc<dyn ContentStore>,
     model: Arc<dyn VisionModelInvoker>,
     artifact_content: Option<Arc<dyn ArtifactContentAuthorization>>,
+    image_renditions: Option<Arc<dyn ModelImageRenditions>>,
+    request_sizer: Arc<dyn EncodedRequestSizer>,
 }
 
 impl BuiltinVisionCapability {
     #[must_use]
-    pub fn new(content: Arc<dyn ContentStore>, model: Arc<dyn VisionModelInvoker>) -> Self {
+    pub fn new(
+        content: Arc<dyn ContentStore>,
+        model: Arc<dyn VisionModelInvoker>,
+        request_sizer: Arc<dyn EncodedRequestSizer>,
+    ) -> Self {
         Self {
             content,
             model,
             artifact_content: None,
+            image_renditions: None,
+            request_sizer,
         }
     }
 
@@ -157,6 +185,14 @@ impl BuiltinVisionCapability {
         authorization: Arc<dyn ArtifactContentAuthorization>,
     ) -> Self {
         self.artifact_content = Some(authorization);
+        self
+    }
+
+    /// Resolves foreground model-image renditions before sizing native mounts
+    /// or invoking auxiliary vision routes.
+    #[must_use]
+    pub fn with_image_renditions(mut self, renditions: Arc<dyn ModelImageRenditions>) -> Self {
+        self.image_renditions = Some(renditions);
         self
     }
 
@@ -187,6 +223,9 @@ impl BuiltinVisionCapability {
             .map_err(|_| VisionCapabilityError::InvalidInput)?;
         input.validate()?;
         let images = self.resolve_images(&request.capability, &input).await?;
+        let effective_images =
+            budget::resolve_renditions(self.image_renditions.as_deref(), tenant_id, &images)
+                .await?;
         let mode = if pinned_model_supports_vision(&request.primary_model) {
             VisionExecutionMode::NativePrimary
         } else {
@@ -194,15 +233,12 @@ impl BuiltinVisionCapability {
         };
         let (model_result, partitions, degraded_joint_context) = match mode {
             VisionExecutionMode::NativePrimary => {
-                let profile = vision_input_profile(&request.primary_model)?;
-                validate_image_limits(&images, profile)?;
-                let partitions = partition_images(&images, profile)?;
-                if partitions.len() > 1 {
-                    return Err(match input.analysis_mode {
-                        VisionAnalysisMode::Joint => VisionCapabilityError::JointInputLimit,
-                        VisionAnalysisMode::Independent => VisionCapabilityError::InputLimit,
-                    });
-                }
+                let partitions = budget::check_native_primary_mount(
+                    &request,
+                    &input,
+                    &effective_images,
+                    self.request_sizer.as_ref(),
+                )?;
                 (
                     VisionModelResult {
                         analysis: NATIVE_MOUNT_MESSAGE.to_owned(),
@@ -214,7 +250,7 @@ impl BuiltinVisionCapability {
                 )
             }
             VisionExecutionMode::AuxiliaryVision => {
-                self.analyze_candidates(&request, &input, &images, parent.as_ref())
+                self.analyze_candidates(&request, &input, &effective_images, parent.as_ref())
                     .await?
             }
         };
@@ -270,18 +306,37 @@ impl BuiltinVisionCapability {
             if parent.is_some_and(OperationContext::stopping) {
                 return Err(VisionCapabilityError::ModelFailed);
             }
-            let partitions = match candidate_partitions(candidate, images, input) {
+            let context = candidate_context(&request.model_invocation_context, candidate, ordinal)?;
+            let base_invocation = VisionModelInvocation {
+                capture_provider_failure: request.auxiliary_models.len() > 1,
+                invocation_context: context.clone(),
+                model: candidate.clone(),
+                stream_budget: request.stream_budget,
+                images: Vec::new(),
+                question: input.question.clone(),
+                detail: input.detail,
+                analysis_mode: input.analysis_mode,
+                task_context: task_context.clone(),
+            };
+            let partitions = match budget::partition_auxiliary_images(
+                candidate,
+                &base_invocation,
+                images,
+                input,
+                self.request_sizer.as_ref(),
+            )
+            .await
+            {
                 Ok(partitions) => partitions,
                 Err(
-                    error @ (VisionCapabilityError::InputLimit
-                    | VisionCapabilityError::JointInputLimit),
+                    error @ (VisionCapabilityError::InputLimit { .. }
+                    | VisionCapabilityError::JointInputLimit { .. }),
                 ) => {
                     last_failure = error;
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            let context = candidate_context(&request.model_invocation_context, candidate, ordinal)?;
             let degraded = partitions.len() > 1 && input.analysis_mode == VisionAnalysisMode::Joint;
             let mut results = Vec::with_capacity(partitions.len());
             for (index, partition) in partitions.iter().enumerate() {
@@ -390,6 +445,7 @@ impl BuiltinVisionCapability {
                 .map_err(|_| VisionCapabilityError::UnsupportedImageContent)?;
             resolved.push(VisionModelImage {
                 image_ref,
+                source_content_id: None,
                 label: image.label.clone(),
             });
         }
@@ -539,75 +595,6 @@ fn vision_input_profile(
         .map_err(|_| VisionCapabilityError::RouteProfileInvalid)
 }
 
-fn validate_image_limits(
-    images: &[VisionModelImage],
-    profile: VisionInputProfile,
-) -> Result<(), VisionCapabilityError> {
-    if images.iter().any(|image| {
-        image.image_ref.byte_length > profile.max_bytes_per_image
-            || image.image_ref.byte_length > profile.max_total_image_bytes
-    }) {
-        Err(VisionCapabilityError::InputLimit)
-    } else {
-        Ok(())
-    }
-}
-
-fn partition_images(
-    images: &[VisionModelImage],
-    profile: VisionInputProfile,
-) -> Result<Vec<VisionPartition>, VisionCapabilityError> {
-    if images.is_empty() || profile.max_images_per_request == 0 {
-        return Err(VisionCapabilityError::InvalidInput);
-    }
-    let mut partitions = Vec::new();
-    let mut start = 0;
-    let mut count = 0;
-    let mut bytes = 0_u64;
-    for (index, image) in images.iter().enumerate() {
-        let next_bytes = bytes
-            .checked_add(image.image_ref.byte_length)
-            .ok_or(VisionCapabilityError::InputLimit)?;
-        if count > 0
-            && (count == profile.max_images_per_request
-                || next_bytes > profile.max_total_image_bytes)
-        {
-            partitions.push(VisionPartition { start, count });
-            start = index;
-            count = 0;
-            bytes = 0;
-        }
-        bytes = bytes
-            .checked_add(image.image_ref.byte_length)
-            .ok_or(VisionCapabilityError::InputLimit)?;
-        count += 1;
-    }
-    if count > 0 {
-        partitions.push(VisionPartition { start, count });
-    }
-    Ok(partitions)
-}
-
-fn candidate_partitions(
-    model: &PinnedModelRoute,
-    images: &[VisionModelImage],
-    input: &VisionInput,
-) -> Result<Vec<VisionPartition>, VisionCapabilityError> {
-    if !pinned_model_supports_vision(model) {
-        return Err(VisionCapabilityError::AuxiliaryRouteInvalid);
-    }
-    let profile = vision_input_profile(model)?;
-    validate_image_limits(images, profile)?;
-    let partitions = partition_images(images, profile)?;
-    if partitions.len() > 1
-        && input.analysis_mode == VisionAnalysisMode::Joint
-        && !input.allow_degraded_joint_context
-    {
-        return Err(VisionCapabilityError::JointInputLimit);
-    }
-    Ok(partitions)
-}
-
 fn candidate_context(
     base: &InvocationContext,
     model: &PinnedModelRoute,
@@ -740,10 +727,20 @@ pub enum VisionCapabilityError {
     AuthorizationUnavailable,
     #[error("the authorized content is not a supported image")]
     UnsupportedImageContent,
-    #[error("the image batch exceeds the frozen visual input profile")]
-    InputLimit,
-    #[error("joint visual analysis cannot preserve same-request pixel context")]
-    JointInputLimit,
+    #[error(
+        "the image batch exceeds the frozen visual input profile (max_fit={max_fit}, oversized_single={oversized_single})"
+    )]
+    InputLimit {
+        max_fit: usize,
+        oversized_single: bool,
+    },
+    #[error(
+        "joint visual analysis cannot preserve same-request pixel context (max_fit={max_fit}, oversized_single={oversized_single})"
+    )]
+    JointInputLimit {
+        max_fit: usize,
+        oversized_single: bool,
+    },
     #[error("the current task context is corrupt or unsupported")]
     TaskContextInvalid,
     #[error("the Run has no pinned Admin auxiliary vision route")]

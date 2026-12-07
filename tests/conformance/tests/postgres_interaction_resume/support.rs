@@ -231,6 +231,7 @@ impl ExecutionPolicySource for FixedExecutionPolicy {
                 snapshot,
                 admitted_at,
                 model_route_count: NonZeroU32::new(1).expect("one route"),
+                sealed_snapshot: None,
             })
         })
     }
@@ -238,6 +239,7 @@ impl ExecutionPolicySource for FixedExecutionPolicy {
     fn tool_execution_policy(
         &self,
         _attempt: &AttemptContext,
+        _execution: &PinnedRunExecutionPolicy,
         _wire_name: &WireName,
         _default_mode: ToolExecutionMode,
     ) -> ApplicationFuture<'_, Result<ToolExecutionPolicyDecision, LoopPortError>> {

@@ -107,10 +107,18 @@ impl Stream for ObservedStream<'_> {
     type Item = Result<ModelStreamEvent, ProviderError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let next = self.inner.as_mut().poll_next(cx);
-        if matches!(
-            &next,
-            Poll::Ready(Some(Ok(ModelStreamEvent::ResponseCompleted { .. })))
-        ) {
+        let is_definitive_terminal = match &next {
+            Poll::Ready(Some(Ok(
+                ModelStreamEvent::ResponseCompleted { .. } | ModelStreamEvent::ResponseError(_),
+            ))) => true,
+            Poll::Ready(Some(Err(error))) => !matches!(
+                error.kind,
+                musteragent_runtime_model::ProviderErrorKind::Transport
+                    | musteragent_runtime_model::ProviderErrorKind::Timeout
+            ),
+            _ => false,
+        };
+        if is_definitive_terminal {
             self.control.terminal.store(true, Ordering::SeqCst);
         }
         next

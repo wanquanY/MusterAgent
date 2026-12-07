@@ -1573,11 +1573,15 @@ fn validate_completion(
     }
     // Liveness validates the exact recovery proof in this same transaction.
     if existing.recorded_outcome.is_none()
-        && outcome.is_activity_read_recovery_candidate(
+        && (outcome.is_activity_read_recovery_candidate(
             &existing.invocation,
             existing.retry_contract,
             attempt,
-        )
+        ) || outcome.is_activity_write_recovery_candidate(
+            &existing.invocation,
+            existing.retry_contract,
+            attempt,
+        ))
     {
         return Ok(());
     }

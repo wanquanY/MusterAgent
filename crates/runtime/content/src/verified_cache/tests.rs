@@ -11,6 +11,10 @@ fn reference(bytes: &[u8]) -> ContentRef {
     }
 }
 
+fn version() -> ContentVersion {
+    ContentVersion::new("101:102")
+}
+
 fn put(
     cache: &VerifiedContentCache,
     tenant: TenantId,
@@ -19,7 +23,7 @@ fn put(
 ) -> Arc<[u8]> {
     let read = cache.begin_read(tenant).expect("read generation");
     cache
-        .publish_after_authorization(&read, reference, bytes.to_vec())
+        .publish_after_authorization(&read, reference, &version(), bytes.to_vec())
         .expect("verified publication")
 }
 
@@ -33,7 +37,7 @@ fn identical_content_is_shared_only_inside_the_exact_tenant_and_reference() {
     let original = put(&cache, first, &reference, bytes);
     let read = cache.begin_read(first).expect("read");
     let hit = cache
-        .get_after_authorization(&read, &reference)
+        .get_after_authorization(&read, &reference, &version())
         .expect("lookup")
         .expect("hit");
     assert!(Arc::ptr_eq(&original, &hit));
@@ -41,7 +45,7 @@ fn identical_content_is_shared_only_inside_the_exact_tenant_and_reference() {
     let other = cache.begin_read(second).expect("read");
     assert!(
         cache
-            .get_after_authorization(&other, &reference)
+            .get_after_authorization(&other, &reference, &version())
             .expect("lookup")
             .is_none()
     );
@@ -49,7 +53,7 @@ fn identical_content_is_shared_only_inside_the_exact_tenant_and_reference() {
     changed.media_type = MediaType::new("application/json").expect("media type");
     assert!(
         cache
-            .get_after_authorization(&read, &changed)
+            .get_after_authorization(&read, &changed, &version())
             .expect("lookup")
             .is_none()
     );
@@ -57,7 +61,7 @@ fn identical_content_is_shared_only_inside_the_exact_tenant_and_reference() {
     changed.sha256 = Sha256::digest(b"different");
     assert!(
         cache
-            .get_after_authorization(&read, &changed)
+            .get_after_authorization(&read, &changed, &version())
             .expect("lookup")
             .is_none()
     );
@@ -65,7 +69,7 @@ fn identical_content_is_shared_only_inside_the_exact_tenant_and_reference() {
     changed.content_id = ContentId::generate();
     assert!(
         cache
-            .get_after_authorization(&read, &changed)
+            .get_after_authorization(&read, &changed, &version())
             .expect("lookup")
             .is_none()
     );
@@ -82,7 +86,7 @@ fn deletion_fences_a_delayed_read_even_if_no_entry_existed_yet() {
         .expect("generation before metadata");
     cache.invalidate_tenant(tenant).expect("erasure commit");
     assert_eq!(
-        cache.publish_after_authorization(&pending, &reference, bytes.to_vec()),
+        cache.publish_after_authorization(&pending, &reference, &version(), bytes.to_vec()),
         Err(ContentCacheError::Invalidated)
     );
     assert_eq!(cache.stats().expect("stats").entries, 0);
@@ -99,20 +103,20 @@ fn deletion_rejects_a_previous_hit_and_preserves_other_authorized_tenants() {
     let pending = cache.begin_read(tenant).expect("old authorization view");
     cache.invalidate_tenant(tenant).expect("invalidate");
     assert_eq!(
-        cache.get_after_authorization(&pending, &reference),
+        cache.get_after_authorization(&pending, &reference, &version()),
         Err(ContentCacheError::Invalidated)
     );
     let fresh = cache.begin_read(tenant).expect("new view");
     assert!(
         cache
-            .get_after_authorization(&fresh, &reference)
+            .get_after_authorization(&fresh, &reference, &version())
             .expect("lookup")
             .is_none()
     );
     let fresh_other = cache.begin_read(other).expect("other new view");
     assert!(
         cache
-            .get_after_authorization(&fresh_other, &reference)
+            .get_after_authorization(&fresh_other, &reference, &version())
             .expect("lookup")
             .is_some()
     );
@@ -125,7 +129,7 @@ fn a_read_generation_cannot_be_reused_in_another_cache() {
     let second = VerifiedContentCache::default();
     let read = first.begin_read(TenantId::generate()).expect("read");
     assert_eq!(
-        second.publish_after_authorization(&read, &reference(b"x"), b"x".to_vec()),
+        second.publish_after_authorization(&read, &reference(b"x"), &version(), b"x".to_vec()),
         Err(ContentCacheError::Invalidated)
     );
 }
@@ -136,11 +140,11 @@ fn corrupt_bytes_are_never_published() {
     let read = cache.begin_read(TenantId::generate()).expect("read");
     let reference = reference(b"good");
     assert_eq!(
-        cache.publish_after_authorization(&read, &reference, b"evil".to_vec()),
+        cache.publish_after_authorization(&read, &reference, &version(), b"evil".to_vec()),
         Err(ContentCacheError::Content(ContentStoreError::HashMismatch))
     );
     assert_eq!(
-        cache.publish_after_authorization(&read, &reference, Vec::new()),
+        cache.publish_after_authorization(&read, &reference, &version(), Vec::new()),
         Err(ContentCacheError::Content(
             ContentStoreError::LengthMismatch
         ))
@@ -160,14 +164,14 @@ fn pressure_evicts_least_recently_used_without_changing_returned_bytes() {
     let read = cache.begin_read(tenant).expect("read");
     assert!(
         cache
-            .get_after_authorization(&read, &two)
+            .get_after_authorization(&read, &two, &version())
             .expect("hit")
             .is_some()
     );
     put(&cache, tenant, &three, b"3");
     assert!(
         cache
-            .get_after_authorization(&read, &one)
+            .get_after_authorization(&read, &one, &version())
             .expect("lookup")
             .is_none()
     );
@@ -219,7 +223,7 @@ fn clear_fences_reads_and_diagnostics_never_print_bytes_or_identity() {
     assert!(!diagnostics.contains(&reference.sha256.to_string()));
     cache.clear().expect("clear");
     assert_eq!(
-        cache.get_after_authorization(&read, &reference),
+        cache.get_after_authorization(&read, &reference, &version()),
         Err(ContentCacheError::Invalidated)
     );
     assert_eq!(cache.stats().expect("stats").retained_bytes, 0);
@@ -258,7 +262,7 @@ fn raw_and_derived_material_share_one_budget_and_one_lru() {
         .expect("publish authorized material");
     assert!(
         cache
-            .get_after_authorization(&read, &raw)
+            .get_after_authorization(&read, &raw, &version())
             .expect("authorized content lookup")
             .is_none()
     );
@@ -385,9 +389,8 @@ fn public_release_material_cannot_collide_with_private_tenant_material() {
     cache
         .publish_material_after_authorization(&read, "test.same-purpose", digest, Derived(vec![1]))
         .expect("private");
-    let generation = cache.begin_generation().expect("public generation");
     let public = cache
-        .publish_public_release_material(&generation, "test.same-purpose", digest, Derived(vec![2]))
+        .publish_public_release_material("test.same-purpose", digest, Derived(vec![2]))
         .expect("public");
     assert_eq!(
         cache
@@ -416,25 +419,25 @@ fn public_release_material_cannot_collide_with_private_tenant_material() {
             .expect("public is not user data")
             .is_some()
     );
+    // A tenant's erasure never fences public material: it belongs to no one.
+    let late = Sha256::digest(b"late");
+    cache
+        .publish_public_release_material("test.same-purpose", late, Derived(vec![3]))
+        .expect("public publication after a tenant erasure");
     assert!(
         cache
-            .publish_public_release_material(
-                &generation,
-                "test.same-purpose",
-                Sha256::digest(b"late"),
-                Derived(vec![3])
-            )
-            .is_err()
+            .public_release_material::<Derived>("test.same-purpose", late)
+            .expect("public lookup")
+            .is_some()
     );
 }
 
 #[test]
 fn public_catalogues_share_the_original_cache_budget_and_exact_dependency_key() {
     let cache = VerifiedContentCache::new(1400, 10);
-    let generation = cache.begin_generation().expect("generation");
     let first = Sha256::digest(b"source1/release1/index1/page1");
     cache
-        .publish_public_release_material(&generation, "test.page", first, Derived(vec![1; 400]))
+        .publish_public_release_material("test.page", first, Derived(vec![1; 400]))
         .expect("first");
     assert!(
         cache
@@ -453,7 +456,6 @@ fn public_catalogues_share_the_original_cache_budget_and_exact_dependency_key() 
     );
     cache
         .publish_public_release_material(
-            &generation,
             "test.page",
             Sha256::digest(b"second"),
             Derived(vec![2; 400]),
@@ -468,7 +470,6 @@ fn public_catalogues_share_the_original_cache_budget_and_exact_dependency_key() 
     assert!(cache.stats().expect("stats").retained_bytes <= 1400);
     let oversized = cache
         .publish_public_release_material(
-            &generation,
             "test.page",
             Sha256::digest(b"large"),
             Derived(vec![3; 2000]),
@@ -479,89 +480,72 @@ fn public_catalogues_share_the_original_cache_budget_and_exact_dependency_key() 
 }
 
 #[test]
-fn a_suspended_cache_reads_as_empty_and_one_handle_follows_every_transition() {
-    // The handle a consumer takes before the store may retain.
-    let cache = Arc::new(VerifiedContentCache::suspended());
-    let handle = Arc::clone(&cache);
+fn bytes_are_served_only_for_the_row_versions_the_read_authorized() {
+    let cache = VerifiedContentCache::default();
     let tenant = TenantId::generate();
-    let bytes = b"sealed prompt section";
+    let bytes = b"rewritten reference row";
     let reference = reference(bytes);
-    let digest = Sha256::digest(b"dependency");
-    let lookups = |cache: &VerifiedContentCache| {
-        let read = cache.begin_read(tenant).expect("read generation");
-        (
+    put(&cache, tenant, &reference, bytes);
+    let read = cache.begin_read(tenant).expect("read");
+    for other in ["101:103", "104:102", "101:-"] {
+        assert!(
             cache
-                .get_after_authorization(&read, &reference)
-                .expect("byte lookup")
-                .is_some(),
-            cache
-                .material_after_authorization::<Derived>(&read, "derived.v1", digest)
-                .expect("material lookup")
-                .is_some(),
-            cache
-                .public_release_material::<Derived>("public.v1", digest)
-                .expect("public lookup")
-                .is_some(),
-        )
-    };
-    let publish = |cache: &VerifiedContentCache| {
-        let generation = cache.begin_generation().expect("generation");
-        let read = generation.for_tenant(tenant);
-        assert_eq!(put(cache, tenant, &reference, bytes).as_ref(), bytes);
-        assert_eq!(
-            cache
-                .publish_material_after_authorization(
-                    &read,
-                    "derived.v1",
-                    digest,
-                    Derived(vec![7; 64]),
-                )
-                .expect("material publication")
-                .0,
-            vec![7; 64]
+                .get_after_authorization(&read, &reference, &ContentVersion::new(other))
+                .expect("lookup")
+                .is_none(),
+            "an entry cached under other row versions is never served"
         );
-        assert_eq!(
-            cache
-                .publish_public_release_material(
-                    &generation,
-                    "public.v1",
-                    digest,
-                    Derived(vec![9; 64]),
-                )
-                .expect("public publication")
-                .0,
-            vec![9; 64]
-        );
-    };
-
-    // Suspended: every publication returns its value and nothing is kept.
-    assert!(!handle.is_retaining());
-    publish(&handle);
-    assert_eq!(lookups(&handle), (false, false, false));
-    assert_eq!(handle.stats().expect("stats").entries, 0);
-
-    // The store's feed connects: the handle taken earlier now retains.
-    cache.resume_retention().expect("resume");
-    assert!(handle.is_retaining());
-    publish(&handle);
-    assert_eq!(lookups(&handle), (true, true, true));
-
-    // The feed drops: everything is discarded and later publications are not
-    // kept, through the very same handle.
-    let stale = handle.begin_read(tenant).expect("read before suspension");
-    cache.suspend_retention().expect("suspend");
-    assert_eq!(lookups(&handle), (false, false, false));
-    assert_eq!(
-        handle.get_after_authorization(&stale, &reference),
-        Err(ContentCacheError::Invalidated),
-        "a read begun before the transition must be authorized again"
+    }
+    assert!(
+        cache
+            .get_after_authorization(&read, &reference, &version())
+            .expect("lookup")
+            .is_some()
     );
-    publish(&handle);
-    assert_eq!(lookups(&handle), (false, false, false));
-    let stats = handle.stats().expect("stats");
-    assert_eq!((stats.entries, stats.retained_bytes), (0, 0));
+}
 
-    // Resuming starts empty: nothing published while suspended reappears.
-    cache.resume_retention().expect("resume again");
-    assert_eq!(lookups(&handle), (false, false, false));
+#[test]
+fn one_tenants_erasure_leaves_other_tenants_entries_and_reads_in_flight() {
+    let cache = VerifiedContentCache::default();
+    let erased = TenantId::generate();
+    // A tenant whose fence stripe differs from the erased tenant's.
+    let other = std::iter::repeat_with(TenantId::generate)
+        .find(|tenant| stripe(*tenant) != stripe(erased))
+        .expect("tenant in another stripe");
+    let bytes = b"tenant bytes";
+    let reference = reference(bytes);
+    put(&cache, erased, &reference, bytes);
+    put(&cache, other, &reference, bytes);
+    let public = Sha256::digest(b"public");
+    cache
+        .publish_public_release_material("test.public", public, Derived(vec![1]))
+        .expect("public");
+    let in_flight = cache.begin_read(other).expect("read before the erasure");
+    let late = self::reference(b"late");
+
+    cache.invalidate_tenant(erased).expect("erasure");
+
+    let fresh = cache.begin_read(erased).expect("fresh read");
+    assert!(
+        cache
+            .get_after_authorization(&fresh, &reference, &version())
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        cache
+            .get_after_authorization(&in_flight, &reference, &version())
+            .expect("other tenant's read is not fenced")
+            .is_some()
+    );
+    cache
+        .publish_after_authorization(&in_flight, &late, &version(), b"late".to_vec())
+        .expect("other tenant's publication is not fenced");
+    assert!(
+        cache
+            .public_release_material::<Derived>("test.public", public)
+            .expect("public lookup")
+            .is_some()
+    );
+    assert_eq!(cache.stats().expect("stats").entries, 3);
 }

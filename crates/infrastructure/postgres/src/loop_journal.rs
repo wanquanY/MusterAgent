@@ -232,29 +232,20 @@ impl PostgresAgentLoopJournal {
         }
         let mut pending_model_recovery = None;
         let mut recovered_model_completion = None;
-        let mut replacement_attempt_scheduled = false;
         if let LoopPhase::ModelInFlight { invocation_id } = state.checkpoint.phase {
-            (
-                recovered_model_completion,
-                replacement_attempt_scheduled,
-                pending_model_recovery,
-            ) = self
+            (recovered_model_completion, pending_model_recovery) = self
                 .recover_abandoned_model(attempt, invocation_id, constraints, provider)
                 .await?;
             state = match self.load_state(attempt).await {
                 Ok(state) => state,
                 Err(PostgresAgentLoopJournalError::StaleAttempt) => {
-                    let checkpoint = if replacement_attempt_scheduled {
-                        self.load_unowned_checkpoint(attempt.run_id).await?
-                    } else {
-                        self.load_terminal_checkpoint(attempt.run_id).await?
-                    };
+                    let checkpoint = self.load_terminal_checkpoint(attempt.run_id).await?;
                     return Ok(RecoveredLoopState {
                         pending_model_recovery,
                         checkpoint,
                         pending_tool_calls: Vec::new(),
                         recovered_model_completion,
-                        replacement_attempt_scheduled,
+                        replacement_attempt_scheduled: false,
                     });
                 }
                 Err(error) => return Err(error),
@@ -284,7 +275,7 @@ impl PostgresAgentLoopJournal {
             checkpoint: state.checkpoint,
             pending_tool_calls,
             recovered_model_completion,
-            replacement_attempt_scheduled,
+            replacement_attempt_scheduled: false,
         })
     }
 
@@ -1547,6 +1538,7 @@ impl PostgresAgentLoopJournal {
                  continuation_ref = $8,
                  continuation_invocation_id = $9,
                  consecutive_empty_responses = $10,
+                 orphan_closures = 0,
                  checkpoint_version = checkpoint_version + 1,
                  updated_at_ms = $11
              WHERE run_id = $1 AND attempt_id = $2

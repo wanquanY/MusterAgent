@@ -27,6 +27,7 @@ pub enum HandoffProjection {
 pub struct ProviderContextCompilation {
     pub projection: HandoffProjection,
     pub messages: Vec<CanonicalMessage>,
+    pub kept_indices: Vec<usize>,
     pub exact_assistant_entries: usize,
     pub portable_assistant_entries: usize,
 }
@@ -88,8 +89,9 @@ fn compile_message_sequence<'a>(
     let mut exact_assistant_entries = 0_usize;
     let mut portable_assistant_entries = 0_usize;
     let mut messages = Vec::with_capacity(entries.len());
+    let mut kept_indices = Vec::with_capacity(entries.len());
 
-    for (original, origin) in entries {
+    for (index, (original, origin)) in entries.enumerate() {
         let mut message = original.clone();
         if message.role == CanonicalRole::Assistant {
             if assistant_origin_matches(origin, target, target_hash) {
@@ -105,6 +107,7 @@ fn compile_message_sequence<'a>(
             }
         }
         messages.push(message);
+        kept_indices.push(index);
     }
 
     let projection = if compacted_handoff {
@@ -119,6 +122,7 @@ fn compile_message_sequence<'a>(
     Ok(ProviderContextCompilation {
         projection,
         messages,
+        kept_indices,
         exact_assistant_entries,
         portable_assistant_entries,
     })

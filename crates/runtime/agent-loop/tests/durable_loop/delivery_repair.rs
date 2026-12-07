@@ -192,6 +192,7 @@ async fn repair_transport_interruption_remains_physical_failure_not_semantic_rej
             retryable: true,
             retry_after_ms: None,
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         }),
     ])]));
     let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));

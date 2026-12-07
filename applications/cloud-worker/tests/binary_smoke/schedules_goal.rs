@@ -146,12 +146,12 @@ async fn schedules_preserve_goal_authority_without_duplicate_goal_and_observe_re
     let cut = PostgresDialogueContextSourceStore::new(smoke.pool.clone())
         .cut(actor, agent, dialogue, DialogueCursor { epoch: 1, seq: 0 })
         .await?;
-    let bytes: Vec<u8> = sqlx::query_scalar(
-        "SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1",
-    )
-    .bind(source.runtime_snapshot_id.into_uuid())
-    .fetch_one(&smoke.pool)
-    .await?;
+    let bytes: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_runtime_snapshot_id(
+            &smoke.pool,
+            source.runtime_snapshot_id.into_uuid(),
+        )
+        .await?;
     let mut content = musteragent_wire::ProtobufSnapshotCodec.decode_content(&bytes)?;
     let old = content.agent.persona_content_ref.clone();
     content.agent = AgentVersionSnapshot::from_resolved(&definition, &version)?;
@@ -188,7 +188,7 @@ async fn schedules_preserve_goal_authority_without_duplicate_goal_and_observe_re
         now,
         &musteragent_wire::ProtobufSnapshotCodec,
     )?;
-    sqlx::query("UPDATE capability.runtime_snapshots SET schema_version=$2,encoded_snapshot=$3,content_hash=$4 WHERE runtime_snapshot_id=$1").bind(source.runtime_snapshot_id.into_uuid()).bind(snapshot.content.schema_version.as_str()).bind(snapshot.encoded_content).bind(snapshot.content_hash.into_bytes().as_slice()).execute(&smoke.pool).await?;
+    sqlx::query("WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $4, $3, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version=$2,content_hash=$4,body_sha256=$4,encoded_snapshot_envelope=''::bytea WHERE runtime_snapshot_id=$1").bind(source.runtime_snapshot_id.into_uuid()).bind(snapshot.content.schema_version.as_str()).bind(snapshot.encoded_content).bind(snapshot.content_hash.into_bytes().as_slice()).execute(&smoke.pool).await?;
     sqlx::query("UPDATE conversation.participants SET agent_ref=$2 WHERE participant_id=$1")
         .bind(source.executor_id.into_uuid())
         .bind(agent.into_uuid())
@@ -211,7 +211,12 @@ async fn schedules_preserve_goal_authority_without_duplicate_goal_and_observe_re
         )
         .await?
         .ok_or("goal-derived schedule did not fire")?;
-    let bytes:Vec<u8>=sqlx::query_scalar("SELECT s.encoded_snapshot FROM runtime.runs r JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE r.run_id=$1").bind(run.into_uuid()).fetch_one(&smoke.pool).await?;
+    let bytes: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &smoke.pool,
+            run.into_uuid(),
+        )
+        .await?;
     assert_eq!(
         musteragent_wire::ProtobufSnapshotCodec
             .decode_content(&bytes)?

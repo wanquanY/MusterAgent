@@ -19,6 +19,7 @@ impl ExecutionPolicySource for CompactionGatePolicy {
             snapshot: activity_fixture::snapshot(self.execution),
             admitted_at: self.admitted_at,
             model_route_count: NonZeroU32::MIN,
+            sealed_snapshot: None,
         };
         Box::pin(async move { Ok(policy) })
     }
@@ -112,6 +113,7 @@ fn overflow_stream_error() -> ProviderError {
         retryable: false,
         retry_after_ms: None,
         diagnostic_ref: None,
+        encoded_body_bytes: None,
     }
 }
 
@@ -371,6 +373,7 @@ async fn unclassified_failures_stay_terminal_under_v7() {
                 retryable: false,
                 retry_after_ms: None,
                 diagnostic_ref: None,
+                encoded_body_bytes: None,
             },
         )])]));
         let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));
@@ -706,4 +709,106 @@ async fn explicit_context_limit_after_tool_arguments_recovers_without_dispatch()
     assert_eq!(tools.validations.load(Ordering::SeqCst), 0);
     assert!(lock(&journal.tool_results).is_empty());
     assert_eq!(provider.requests().len(), 1);
+}
+
+fn request_too_large_error(bytes: u64) -> ProviderError {
+    ProviderError {
+        kind: ProviderErrorKind::InvalidRequest,
+        safe_code: ProviderErrorCode::RequestTooLarge,
+        retryable: false,
+        retry_after_ms: None,
+        diagnostic_ref: None,
+        encoded_body_bytes: Some(bytes),
+    }
+}
+
+#[tokio::test]
+async fn request_too_large_retries_while_the_request_shrinks() {
+    // Case 1: first 413 schedules retry, second attempt succeeds.
+    let fixture = Fixture::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Script::Events(vec![Err(request_too_large_error(18_000_000))]),
+        Script::Events(assistant_events("recovered-413", "recovered after 413")),
+    ]));
+    let tools = Arc::new(CompletingTools);
+    let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));
+    let runtime = overflow_loop_runtime_with_recovery(
+        &fixture,
+        provider.clone(),
+        tools.clone(),
+        journal.clone(),
+        Some(VersionedKey::new(CONTEXT_COMPACTION_POLICY_V7).expect("valid test fixture")),
+        true,
+    );
+    assert_durable_failure(
+        runtime
+            .execute(
+                fixture.attempt.clone(),
+                fixture.telemetry(),
+                InvocationSupervisor::new(),
+            )
+            .await,
+        AgentLoopFailureStage::ModelExecution,
+        ErrorCode::RequestTooLarge,
+        true,
+    );
+    assert!(matches!(
+        runtime
+            .execute(
+                fixture.attempt.clone(),
+                fixture.telemetry(),
+                InvocationSupervisor::new(),
+            )
+            .await,
+        AgentLoopExit::Completed { .. }
+    ));
+    assert_eq!(provider.requests().len(), 2);
+
+    // Case 2: every further 413 retries too; the planner, which must shrink
+    // each replan, is what ends a Run that cannot fit.
+    let fixture = Fixture::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Script::Events(vec![Err(request_too_large_error(18_000_000))]),
+        Script::Events(vec![Err(request_too_large_error(12_000_000))]),
+        Script::Events(assistant_events(
+            "recovered-twice",
+            "recovered after two 413s",
+        )),
+    ]));
+    let tools = Arc::new(CompletingTools);
+    let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));
+    let runtime = overflow_loop_runtime_with_recovery(
+        &fixture,
+        provider.clone(),
+        tools.clone(),
+        journal.clone(),
+        Some(VersionedKey::new(CONTEXT_COMPACTION_POLICY_V7).expect("valid test fixture")),
+        true,
+    );
+    for _ in 0..2 {
+        assert_durable_failure(
+            runtime
+                .execute(
+                    fixture.attempt.clone(),
+                    fixture.telemetry(),
+                    InvocationSupervisor::new(),
+                )
+                .await,
+            AgentLoopFailureStage::ModelExecution,
+            ErrorCode::RequestTooLarge,
+            true,
+        );
+    }
+    assert!(matches!(
+        runtime
+            .execute(
+                fixture.attempt.clone(),
+                fixture.telemetry(),
+                InvocationSupervisor::new(),
+            )
+            .await,
+        AgentLoopExit::Completed { .. }
+    ));
+    assert!(lock(&journal.failures).is_empty());
+    assert_eq!(provider.requests().len(), 3);
 }

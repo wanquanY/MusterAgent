@@ -209,12 +209,13 @@ impl PostgresModelInvocationStore {
                  purpose, route_role, status, model_route_ref, route_identity_hash,
                  credential_grant_ref,
                  requested_model_key, pricing_version_ref, idempotency_key,
-                 request_content_id, request_hash, continuation_input_ref, started_at_ms, parent_invocation_id
+                 request_content_id, request_hash, continuation_input_ref, started_at_ms, parent_invocation_id,
+                 request_byte_length
              ) VALUES (
                  $1, $2, $3, $4, $5,
                  $6, $7, $8, $9, $10,
                  $11, $12, $13, $14, $15,
-                 $16, $17, $18, $19
+                 $16, $17, $18, $19, $20
              )
              ON CONFLICT DO NOTHING",
         )
@@ -237,6 +238,7 @@ impl PostgresModelInvocationStore {
         .bind(continuation_input)
         .bind(invocation.started_at.unix_millis())
         .bind(parent_invocation_id.map(InvocationId::into_uuid))
+        .bind(to_i64(invocation.request_ref.byte_length)?)
         .execute(&mut *connection)
         .await?;
         if result.rows_affected() == 1 {

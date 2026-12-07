@@ -26,6 +26,7 @@ pub struct ToolServices {
     pub releases: Vec<musteragent_identity::ProductReleaseRef>,
     /// Text for the retryable `browser_execution_unavailable` tool failure.
     pub browser_unavailable_notice: musteragent_tool_executor::BrowserUnavailableNotice,
+    pub image_renditions: Option<Arc<dyn musteragent_runtime_content::ModelImageRenditions>>,
 }
 
 /// Compose default Task behavior per invocation's verified actor, not process identity.
@@ -105,6 +106,7 @@ fn product_dispatcher(
         metering,
         releases: _,
         browser_unavailable_notice,
+        image_renditions,
     } = services;
     let codec = Arc::new(ProtobufLedgerPayloadCodec);
     let clock = Arc::new(SystemRuntimeClock);
@@ -501,11 +503,22 @@ fn product_dispatcher(
                 content.clone(),
                 history.clone(),
             ))),
-            Kind::Vision => Some(Arc::new(VisionCapabilityHandler::new(
-                manifest,
-                BuiltinVisionCapability::new(content.clone(), vision.clone())
-                    .with_artifact_content_authorization(artifacts.clone()),
-            ))),
+            Kind::Vision => {
+                let mut runtime = BuiltinVisionCapability::new(
+                    content.clone(),
+                    vision.clone(),
+                    Arc::new(
+                        musteragent_model_providers::ProviderEncodedRequestSizer::new(Arc::new(
+                            crate::RuntimeModelContentResolver::new(content.clone()),
+                        )),
+                    ),
+                )
+                .with_artifact_content_authorization(artifacts.clone());
+                if let Some(renditions) = image_renditions.clone() {
+                    runtime = runtime.with_image_renditions(renditions);
+                }
+                Some(Arc::new(VisionCapabilityHandler::new(manifest, runtime)))
+            }
             // These capabilities require host physical ports or later orchestration.
             // The registry returns CapabilityUnavailable without executing effects.
             Kind::Time

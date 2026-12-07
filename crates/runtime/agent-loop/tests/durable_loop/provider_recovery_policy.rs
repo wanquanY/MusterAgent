@@ -14,6 +14,7 @@ async fn provider_retryability_is_preserved_at_the_attempt_boundary() {
             retryable: false,
             retry_after_ms: None,
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         },
     )])]));
     let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));
@@ -49,6 +50,7 @@ pub(super) async fn loop_model_route_immutable() {
             retryable: true,
             retry_after_ms: None,
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         })]),
         Script::Events(vec![
             Ok(ModelStreamEvent::ResponseStarted {
@@ -116,6 +118,7 @@ async fn eighth_failed_provider_start_is_terminal_despite_arbitrary_ownership_nu
             retryable: true,
             retry_after_ms: None,
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         },
     )])]));
     let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));
@@ -185,6 +188,7 @@ async fn malicious_policy_cannot_fallback_for_a_disallowed_failure_code() {
         retryable: true,
         retry_after_ms: None,
         diagnostic_ref: None,
+        encoded_body_bytes: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![Script::Events(events)]));
     let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));
@@ -245,6 +249,7 @@ async fn assert_adversarial_terminal_after_provider_evidence(
         retryable: true,
         retry_after_ms: None,
         diagnostic_ref: None,
+        encoded_body_bytes: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![Script::Events(events)]));
     let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));
@@ -346,6 +351,7 @@ impl AdversarialFallbackPolicy {
                 snapshot,
                 admitted_at: UtcTimestamp::from_unix_millis(1_000),
                 model_route_count: non_zero_u32(2),
+                sealed_snapshot: None,
             },
             behavior,
         }
@@ -527,6 +533,7 @@ async fn persistent_outages_keep_original_route_beyond_fast_retries_then_resume(
                     retryable: true,
                     retry_after_ms: Some(90_000),
                     diagnostic_ref: None,
+                    encoded_body_bytes: None,
                 })])
             })
             .collect::<Vec<_>>();
@@ -619,6 +626,7 @@ async fn persistent_rate_limit_after_tool_completion_preserves_results_without_r
             retryable: true,
             retry_after_ms: Some(10_000),
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         })]),
         Script::Events(assistant_events(
             "resumed-after-tool",
@@ -690,6 +698,7 @@ async fn persistent_runs_terminate_hard_blockers_without_fallback_or_repair_wait
                 retryable: true,
                 retry_after_ms: None,
                 diagnostic_ref: None,
+                encoded_body_bytes: None,
             },
         )])]));
         let journal = Arc::new(FixtureJournal::new(fixture.checkpoint()));
@@ -794,6 +803,7 @@ async fn new_persistent_admissions_try_a_sealed_alternate_only_for_upstream_fail
                 retryable,
                 retry_after_ms: Some(9000),
                 diagnostic_ref: None,
+                encoded_body_bytes: None,
             })]),
             Script::Events(vec![
                 Ok(ModelStreamEvent::ResponseStarted {
@@ -872,6 +882,7 @@ async fn persistent_round_remembers_a_temporary_primary_when_the_last_backup_nee
                     retryable: safe_code.permits_dependency_recovery(),
                     retry_after_ms: None,
                     diagnostic_ref: None,
+                    encoded_body_bytes: None,
                 })])
             })
             .collect(),

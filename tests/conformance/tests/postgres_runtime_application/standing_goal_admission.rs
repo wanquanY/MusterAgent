@@ -443,13 +443,13 @@ async fn standing_goal_continuation_is_fenced_idempotent_and_keeps_the_frozen_pr
     let snapshot = |run_id: RunId| {
         let pool = f.pool.clone();
         async move {
-            let encoded: Vec<u8> = sqlx::query_scalar(
-                "SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE run_id = $1",
-            )
-            .bind(run_id.into_uuid())
-            .fetch_one(&pool)
-            .await
-            .expect("persisted Snapshot");
+            let encoded: Vec<u8> =
+                musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+                    &pool,
+                    run_id.into_uuid(),
+                )
+                .await
+                .expect("persisted Snapshot");
             ProtobufSnapshotCodec
                 .decode_runtime_snapshot(&encoded)
                 .expect("decode Snapshot")

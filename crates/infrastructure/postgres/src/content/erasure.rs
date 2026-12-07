@@ -30,6 +30,27 @@ pub(crate) async fn tombstone_in_transaction(
         sqlx::query("UPDATE artifact.content_refs SET state=$3,updated_at_ms=floor(extract(epoch FROM clock_timestamp())*1000)::bigint WHERE tenant_id=$1 AND content_id=$2 AND state<>$3")
             .bind(tenant.into_uuid()).bind(reference.content_id.into_uuid()).bind(CONTENT_TOMBSTONED)
             .execute(&mut *tx).await?;
+        // Derived model renditions inherit their source image's erasure.
+        sqlx::query(
+            "UPDATE artifact.content_refs
+             SET state = $3,
+                 updated_at_ms = floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
+             WHERE tenant_id = $1
+               AND state <> $3
+               AND content_id IN (
+                   SELECT COALESCE(rendition_content_id, quarantined_rendition_content_id)
+                   FROM artifact.model_image_renditions
+                   WHERE tenant_id = $1
+                     AND source_content_id = $2
+                     AND COALESCE(rendition_content_id, quarantined_rendition_content_id) IS NOT NULL
+                     AND COALESCE(rendition_content_id, quarantined_rendition_content_id) <> $2
+               )",
+        )
+        .bind(tenant.into_uuid())
+        .bind(reference.content_id.into_uuid())
+        .bind(CONTENT_TOMBSTONED)
+        .execute(&mut *tx)
+        .await?;
     }
     Ok(())
 }

@@ -1,5 +1,8 @@
 //! Prepare one model request from the sealed run context.
 use super::*;
+use crate::{ContextPlanMode, TOOLS_CLOSED_INSTRUCTION};
+
+mod body_budget;
 
 impl DurableContextPlanner {
     pub(super) async fn prepare(
@@ -208,6 +211,12 @@ impl DurableContextPlanner {
                 input.consecutive_empty_responses,
             )
         })?;
+        if input.mode == ContextPlanMode::FinalReply {
+            instructions.push(
+                ModelText::new(TOOLS_CLOSED_INSTRUCTION)
+                    .map_err(|_| ContextPlanError::invariant())?,
+            );
+        }
         let mut rejection_directive = Vec::new();
         observe_context_plan_stage(run_id, "model_action_rejection_instruction", || {
             super::instruction_rendering::append_model_action_rejection_with_catalog(
@@ -321,7 +330,8 @@ impl DurableContextPlanner {
                 .compaction_policy_ref
                 .as_str(),
         );
-        let recover_capacity = provider_driven && material.context_capacity_exceeded;
+        let recover_capacity = provider_driven
+            && (material.context_capacity_exceeded || material.context_capacity_cause.is_some());
         // The prior rolling summary remains compressible; the private repair
         // source itself is irreducible and must fit before any summary call.
         if (repair.is_some() && base_prefix_tokens >= input_budget)
@@ -338,30 +348,33 @@ impl DurableContextPlanner {
             observe_context_plan_stage(run_id, "provider_history_projection", || {
                 material_reuse.history(&material, &logical_entries, active_route, false)
             })?;
-        let uncompressed_provider_messages = uncompressed_tool_history
-            .messages
-            .iter()
-            .collect::<Vec<_>>();
-        let vision_tool_available = tools
-            .iter()
-            .any(|tool| tool.key.logical_key() == "vision.analyze")
-            && material
-                .runtime_snapshot
-                .auxiliary_models
-                .iter()
-                .any(|aux| {
-                    aux.role == AuxiliaryModelRole::Vision && aux.model.route.accepts_native_image()
-                });
-        let uncompressed_provider_input =
-            observe_context_plan_stage(run_id, "route_presentation", || {
-                present_messages_for_route_with_vision_tool(
-                    &uncompressed_provider_messages,
-                    active_route,
-                    vision_tool_available,
-                )
-            })?;
+        let uncompressed_provider_input = uncompressed_tool_history.messages.clone();
+        let plan_sizer = self.request_sizer.new_plan_session();
+        let target_max_body_bytes = capacity::effective_max_body_bytes(active_route, &material);
+        let has_aux_vision = auxiliary_model_route(
+            &material.runtime_snapshot.auxiliary_models,
+            AuxiliaryModelRole::Vision,
+        )
+        .is_ok();
+        let (uncompressed_input_tokens, preview_request_base_bytes) = self
+            .estimate_uncompressed_input_tokens(body_budget::MediaTokenPreview {
+                ids: &ids,
+                input: &input,
+                material: &material,
+                active_route,
+                credential_grant_ref,
+                instructions: &instructions,
+                uncompressed_input: &uncompressed_provider_input,
+                message_tiers: &uncompressed_tool_history.message_tiers,
+                runtime_events: &runtime_events,
+                tools: &tools,
+                target_max_body_bytes,
+                has_aux_vision,
+                sizer: plan_sizer.as_ref(),
+            })
+            .await?;
         let uncompressed_tokens = effective_prefix_tokens
-            .saturating_add(estimate_messages(&uncompressed_provider_input))
+            .saturating_add(uncompressed_input_tokens)
             .saturating_add(estimate_runtime_event_tokens(
                 &logical_entries
                     .iter()
@@ -454,9 +467,24 @@ impl DurableContextPlanner {
                     entry.message.tool_calls.iter().chain(paged)
                 }),
             );
+        let body_limit_recovery = material.context_capacity_cause
+            == Some(crate::ContextCapacityCause::RequestBodyTooLarge);
+        let media_budget_handles_body_limit = if recover_capacity
+            && body_limit_recovery
+            && let Some(preview_request_base_bytes) = preview_request_base_bytes
+        {
+            Self::media_budget_handles_body_limit(body_budget::BodyLimitProbe {
+                target_max_body_bytes,
+                preview_request_base_bytes,
+                rejected_encoded_body_bytes: material.rejected_encoded_body_bytes,
+            })
+        } else {
+            false
+        };
+        let recover_capacity_with_compaction = recover_capacity && !media_budget_handles_body_limit;
         if native_history
             && !shared_prefix_compacted
-            && (threshold_reached || recover_capacity || narration_bootstrap)
+            && (threshold_reached || recover_capacity_with_compaction || narration_bootstrap)
             && baseline.summary.is_none_or(|summary| !summary.compacted)
             && logical_entries
                 .iter()
@@ -479,7 +507,7 @@ impl DurableContextPlanner {
             ))
             .await;
         }
-        let compress_for_provider = (recover_capacity && !shared_prefix_compacted)
+        let compress_for_provider = (recover_capacity_with_compaction && !shared_prefix_compacted)
             || threshold_reached
             || (repair.is_some() && uncompressed_tokens > input_budget);
         let (logical_retained, mut compacted) =
@@ -492,7 +520,7 @@ impl DurableContextPlanner {
                         return capacity::select_native(
                             |entry| authority::protected(&material, entry),
                             &logical_entries,
-                            recover_capacity
+                            recover_capacity_with_compaction
                                 || (measured_trigger
                                     && material
                                         .measured_usage
@@ -534,12 +562,16 @@ impl DurableContextPlanner {
         } else {
             logical_retained
         };
-        let recovered_tail = if recover_capacity {
-            Some(capacity::bounded_tool_entries(
+        // Without `context_read` nothing can move into a reference: compaction
+        // and the planner's shrink check decide alone.
+        let recovered_tail = if recover_capacity_with_compaction
+            && tools
+                .iter()
+                .any(|tool| tool.name.as_str() == "context_read")
+        {
+            Some(capacity::bounded_entries(
                 &retained,
-                tools
-                    .iter()
-                    .any(|tool| tool.name.as_str() == "context_read"),
+                target_max_body_bytes / 2,
             )?)
         } else {
             None
@@ -551,7 +583,7 @@ impl DurableContextPlanner {
             .is_empty()
             .then(|| input.continuation_ref.clone())
             .flatten();
-        if compress_for_provider {
+        if compress_for_provider || body_limit_recovery {
             request_continuation_ref = None;
         }
         let mut summary = observe_context_plan_stage(run_id, "summary_projection", || {
@@ -562,7 +594,7 @@ impl DurableContextPlanner {
         // With only the newest atomic exchange left, the prior checkpoint may
         // still dominate the rejected request. Recompress that checkpoint with
         // its original provenance instead of declaring the request irreducible.
-        let recompress_checkpoint = (recover_capacity
+        let recompress_checkpoint = (recover_capacity_with_compaction
             || (repair.is_some() && uncompressed_tokens > input_budget))
             && !shared_prefix_compacted
             && compacted.is_empty()
@@ -598,7 +630,7 @@ impl DurableContextPlanner {
             let compaction = observe_context_plan_future(
                 run_id,
                 "summary_generation",
-                self.generate_summary(
+                Box::pin(self.generate_summary(
                     &input,
                     &material,
                     material.runtime_compaction_source()?,
@@ -609,7 +641,7 @@ impl DurableContextPlanner {
                     uncompressed_tokens,
                     input_budget,
                     summary_budget,
-                ),
+                )),
             )
             .await;
             match compaction {
@@ -731,20 +763,18 @@ impl DurableContextPlanner {
                         && (!compacted.is_empty() || recompress_checkpoint),
                 )
             })?;
-        let provider_messages = provider_tool_history.messages.iter().collect::<Vec<_>>();
-        let mut provider_input =
-            observe_context_plan_stage(run_id, "retained_route_presentation", || {
-                present_messages_for_route_with_vision_tool(
-                    &provider_messages,
-                    active_route,
-                    vision_tool_available,
-                )
-            })?;
+        let mut provider_input = provider_tool_history.messages;
+        let mut message_tiers = provider_tool_history.message_tiers;
         if request_continuation_ref.is_none() {
+            let before_len = provider_input.len();
             attach_history_summary(&mut provider_input, summary_text.as_deref())?;
+            if provider_input.len() > before_len {
+                message_tiers.insert(0, incremental_material::EntryMediaTier::History);
+            }
         }
         if let Some(turn) = &model_action_correction_turn {
             provider_input.push(turn.clone());
+            message_tiers.push(incremental_material::EntryMediaTier::History);
         }
         let causation_id = observe_context_plan_stage(run_id, "causation_resolution", || {
             last_causation_id(&material)
@@ -760,11 +790,6 @@ impl DurableContextPlanner {
                     .iter()
                     .flat_map(|entry| entry.runtime_events.iter().cloned()),
             );
-            dialogue_images::present_history(
-                active_route,
-                &uncompressed_provider_input,
-                &mut original,
-            )?;
             Some(original)
         } else {
             None
@@ -774,9 +799,6 @@ impl DurableContextPlanner {
                 .iter()
                 .flat_map(|entry| entry.runtime_events.iter().cloned()),
         );
-        observe_context_plan_stage(run_id, "dialogue_image_presentation", || {
-            dialogue_images::present_history(active_route, &provider_input, &mut runtime_events)
-        })?;
         let mut request = CanonicalModelRequest {
             invocation: InvocationContext {
                 invocation_id: ids.invocation_id,
@@ -810,8 +832,29 @@ impl DurableContextPlanner {
             stream_budget: material.runtime_snapshot.execution_policy.model_stream,
             max_output_tokens,
             temperature: temperature(&material),
+            effective_max_body_bytes: Some(target_max_body_bytes),
         };
-        if let Some(projection) = &self.projection {
+        let need_final_body_bytes = recover_capacity
+            || body_limit_recovery
+            || material.run_request_too_large_rejected_bytes.is_some();
+        let media_outcome = media_budget::apply(
+            &mut request,
+            media_budget::MediaBudgetInput {
+                run_id,
+                image_renditions: &material.image_renditions,
+                attachment_display_names: &material.attachment_display_names,
+                message_tiers: &message_tiers,
+                effective_max_body_bytes: target_max_body_bytes,
+                sizer: plan_sizer.as_ref(),
+                has_media_inspect: dialogue::media_inspect_available(&material),
+                has_video_narrate: dialogue::video_narrate_available(&material),
+                has_aux_vision,
+                need_final_body_bytes,
+                inline_content_unavailable: material.inline_content_unavailable,
+            },
+        )
+        .await?;
+        let projected = if let Some(projection) = &self.projection {
             let view = projection
                 .project(
                     &input.attempt,
@@ -824,15 +867,15 @@ impl DurableContextPlanner {
                 .await?;
             request.instructions = view.instructions;
             request.input = view.input;
-        }
+            true
+        } else {
+            false
+        };
         if repair.is_some() {
             observe_context_plan_stage(run_id, "delivery_repair_request", || {
                 delivery_repair::validate_material_request(&material, &request)
             })?;
         }
-        observe_context_plan_stage(run_id, "dialogue_input_capacity", || {
-            dialogue::validate_input_capacity(&material, &request)
-        })?;
         observe_context_plan_stage(run_id, "canonical_request_validation", || {
             request.validate().map_err(|error| {
                 tracing::error!(
@@ -846,49 +889,32 @@ impl DurableContextPlanner {
                 ContextPlanError::invariant()
             })
         })?;
-        let request_bytes = observe_context_plan_stage(run_id, "model_request_encoding", || {
-            self.codec.encode_model_request(&request)
-        })?;
-        if recover_capacity {
-            let mut original = request.clone();
-            original.input = uncompressed_provider_input;
-            if input.continuation_ref.is_none() {
-                attach_history_summary(&mut original.input, previous_summary_text.as_deref())?;
-            }
-            if let Some(turn) = model_action_correction_turn {
-                original.input.push(turn);
-            }
-            original.runtime_events =
-                original_runtime_events.ok_or_else(ContextPlanError::invariant)?;
-            original.continuation_ref = input.continuation_ref.clone();
-            let previous_bytes = material
-                .rejected_request_bytes
-                .unwrap_or(self.codec.encode_model_request(&original)?.len() as u64);
-            if (request_bytes.len() as u64).saturating_add(128) >= previous_bytes {
-                let error = capacity::exceeded();
-                if let Some(pending) = &pending_compaction_resolution {
-                    self.plans
-                        .fail_compaction(ContextCompactionFailureCommit {
-                            attempt: input.attempt.clone(),
-                            invocation_id: pending.invocation_id,
-                            error: compaction_error_info(&error)?,
-                        })
-                        .await?;
-                }
-                return Err(error);
-            }
-        }
-        let request_ref = observe_context_plan_future(run_id, "model_request_persist", async {
-            self.content
-                .put(
-                    &input.attempt,
-                    material.run_context.tenant_id,
-                    ContextPlanContentKind::ModelRequest,
-                    request_bytes.clone(),
-                )
-                .await
+        let request = Arc::new(request);
+        let (planned_request, request_bytes) =
+            observe_context_plan_stage(run_id, "model_request_encoding", || {
+                crate::PlannedModelRequest::encode(self.codec.as_ref(), request.clone())
+            })?;
+        self.verify_recovery_body_target(body_budget::BodyLimitCheck {
+            input: &input,
+            material: &material,
+            request: &request,
+            request_bytes_len: request_bytes.len() as u64,
+            known_encoded_body_bytes: (!projected)
+                .then_some(media_outcome.final_encoded_body_bytes)
+                .flatten(),
+            target_max_body_bytes,
+            recover_capacity,
+            uncompressed_provider_input,
+            previous_summary_text: previous_summary_text.as_deref(),
+            model_action_correction_turn,
+            original_runtime_events,
+            pending_compaction_resolution: pending_compaction_resolution.as_ref(),
+            sizer: plan_sizer.as_ref(),
         })
         .await?;
+        // The request is identified, never stored: the plan commit records its
+        // digest and logical fingerprint.
+        let request_ref = planned_request.record.content_ref(ids.invocation_id)?;
         let after_tokens = estimate_instruction_tokens(&request.instructions)
             .saturating_add(estimate_tool_tokens(&request.tools))
             .saturating_add(estimate_runtime_event_tokens(&request.runtime_events))
@@ -955,6 +981,9 @@ impl DurableContextPlanner {
                         .iter()
                         .map(|completion| completion.delivery_id)
                         .collect(),
+                    request: planned_request,
+                    effective_max_body_bytes: Some(target_max_body_bytes),
+                    request_base_bytes: Some(media_outcome.request_base_bytes),
                 },
                 compaction_resolution,
             ),
@@ -973,7 +1002,9 @@ impl DurableContextPlanner {
             assistant_output_id: stored.assistant_output_id,
             reasoning_output_id: stored.reasoning_output_id,
             request_ref,
-            request,
+            // The plan store dropped its handle when the commit returned.
+            request: Arc::unwrap_or_clone(request),
+            tools_closed: input.mode == ContextPlanMode::FinalReply,
         })
     }
 }

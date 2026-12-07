@@ -5,8 +5,8 @@ use super::device_grant::{grant, keys, sign};
 use super::device_target::{now, schema, target};
 use super::*;
 use musteragent_postgres::{
-    PostgresContentStore, PostgresDeviceToolPublication, PostgresDialogueIntentHandoffStore,
-    PostgresTieredBlobStore,
+    ObservedObjectTier, PostgresContentStore, PostgresDeviceToolPublication,
+    PostgresDialogueIntentHandoffStore,
 };
 use musteragent_runtime_content::{ContentStore, PutContent};
 use musteragent_storage_protection::OpaqueRefKeyring;
@@ -47,10 +47,9 @@ impl Fixture {
         let key = DottedKey::new("test.device.publication").unwrap();
         let content = Arc::new(PostgresContentStore::new(
             pool.clone(),
-            Arc::new(PostgresTieredBlobStore::new(
-                pool.clone(),
-                Arc::new(crate::fixture::MemoryBlobs::default()),
-            )),
+            Arc::new(ObservedObjectTier::new(Arc::new(
+                crate::fixture::MemoryBlobs::default(),
+            ))),
             Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [48; 32])]).unwrap()),
         ));
         let mut command = input(owner, active.agent.dialogue_id);

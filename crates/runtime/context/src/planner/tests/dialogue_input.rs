@@ -39,7 +39,7 @@ fn event() -> CanonicalRuntimeEvent {
 }
 
 #[test]
-fn dialogue_input_history_and_current_images_share_one_signed_budget() {
+fn route_acceptance_rejects_nonvisual_image_but_allows_visual_images() {
     let event = event();
     let input = CanonicalMessage {
         role: CanonicalRole::User,
@@ -50,142 +50,14 @@ fn dialogue_input_history_and_current_images_share_one_signed_budget() {
         reasoning: None,
     };
     let mut route = model_route();
-    route.capabilities.insert(DottedKey::new("vision").unwrap());
-    route.parameters.insert(
-        DottedKey::new("vision.max_images_per_request").unwrap(),
-        ModelParameter::Int(1),
-    );
-    route.parameters.insert(
-        DottedKey::new("vision.max_bytes_per_image").unwrap(),
-        ModelParameter::Int(1024),
-    );
-    route.parameters.insert(
-        DottedKey::new("vision.max_total_image_bytes").unwrap(),
-        ModelParameter::Int(2048),
-    );
-    let validate = super::super::dialogue::validate_dialogue_input_capacity;
+    route
+        .capabilities
+        .insert(DottedKey::new("vision").expect("vision"));
+    let validate = super::super::dialogue::validate_route_acceptance;
     assert!(validate(&route, std::slice::from_ref(&input)).is_ok());
-    assert!(validate(&route, &[input.clone(), input.clone()]).is_err());
     route.capabilities.clear();
     assert!(validate(&route, &[input]).is_err());
     assert!(event.model_input_text().is_err());
-}
-
-#[test]
-fn real_six_4k_inspection_preserves_history_without_spending_image_capacity_twice() {
-    let mut history = event();
-    let CanonicalRuntimeEvent::AgentDialogueHistory {
-        input_attachments, ..
-    } = &mut history
-    else {
-        unreachable!()
-    };
-    let sample = input_attachments[0].clone();
-    // Exact sizes from the failing desktop Run, including unrelated old
-    // artwork and the user's original logo. No image bytes need fabrication.
-    let history_sizes = [
-        137156, 1397548, 277569, 1397548, 277569, 2914216, 2839201, 16668, 16668,
-    ];
-    *input_attachments = history_sizes
-        .into_iter()
-        .enumerate()
-        .map(|(ordinal, size)| {
-            let mut value = sample.clone();
-            value.ordinal = ordinal as u32;
-            value.attachment.content_ref.content_id = ContentId::generate();
-            value.attachment.content_ref.byte_length = size;
-            value.parts = vec![CanonicalContentPart::Image(
-                value.attachment.content_ref.clone(),
-            )];
-            value
-        })
-        .collect();
-    let original = history.clone();
-    let mut route = model_route();
-    route.capabilities.insert(DottedKey::new("vision").unwrap());
-    let mut inspection = CanonicalMessage {
-        role: CanonicalRole::User,
-        content: vec![],
-        tool_calls: vec![],
-        tool_call_id: None,
-        tool_name: None,
-        reasoning: None,
-    };
-    for size in [7160929, 7491286, 7017025, 6946617, 7172076, 7614045] {
-        let mut reference = sample.attachment.content_ref.clone();
-        reference.content_id = ContentId::generate();
-        reference.byte_length = size;
-        inspection
-            .content
-            .push(CanonicalContentPart::Image(reference));
-    }
-    let validate = |inspection: &CanonicalMessage, history: &CanonicalRuntimeEvent| {
-        let mut historical = inspection.clone();
-        historical.content = history
-            .dialogue_inputs()
-            .iter()
-            .flat_map(|observation| observation.parts.iter().cloned())
-            .collect();
-        super::super::dialogue::validate_dialogue_input_capacity(
-            &route,
-            &[historical, inspection.clone()],
-        )
-    };
-    assert_eq!(
-        validate(&inspection, &history).unwrap_err().code,
-        ErrorCode::ModelContextExceeded
-    );
-    super::super::dialogue_images::present_history(
-        &route,
-        std::slice::from_ref(&inspection),
-        std::slice::from_mut(&mut history),
-    )
-    .unwrap();
-    validate(&inspection, &history).unwrap();
-    history.validate_dialogue_inputs().unwrap();
-    let CanonicalRuntimeEvent::AgentDialogueHistory {
-        input_attachments: presented,
-        ..
-    } = history
-    else {
-        unreachable!()
-    };
-    let CanonicalRuntimeEvent::AgentDialogueHistory {
-        input_attachments: source,
-        ..
-    } = original
-    else {
-        unreachable!()
-    };
-    assert_eq!(presented.len(), source.len());
-    for (shown, source) in presented.iter().zip(&source) {
-        assert_eq!(shown.attachment, source.attachment);
-        assert_eq!(shown.entry_id, source.entry_id);
-    }
-    assert!(
-        presented
-            .iter()
-            .any(|value| matches!(value.parts.as_slice(), [CanonicalContentPart::Text(_)]))
-    );
-    assert!(matches!(
-        presented.last().unwrap().parts.as_slice(),
-        [CanonicalContentPart::Image(_)]
-    ));
-    // An old checkpoint remains readable; substituting the retained source
-    // cannot turn its projection into authorized evidence for another image.
-    let mut changed = presented
-        .iter()
-        .find(|value| matches!(value.parts.as_slice(), [CanonicalContentPart::Text(_)]))
-        .unwrap()
-        .clone();
-    changed.attachment.content_ref.sha256 = Sha256::digest(b"substituted");
-    assert_ne!(
-        changed.parts[0],
-        musteragent_runtime_model::DialogueInputObservation::historical_image_reference(
-            &changed.attachment.content_ref
-        )
-        .unwrap()
-    );
 }
 
 #[test]
@@ -295,21 +167,21 @@ fn dialogue_media_cannot_be_silently_dropped_as_document_metadata() {
     }
 }
 
-#[test]
-fn current_document_projection_preserves_source_identity_without_native_upload() {
+#[tokio::test]
+async fn current_document_projection_preserves_source_identity_without_native_upload() {
     let file = ContentRef {
         content_id: ContentId::generate(),
         media_type: MediaType::new(
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
-        .unwrap(),
+        .expect("media type"),
         byte_length: 4096,
         sha256: Sha256::digest(b"opaque document"),
     };
     let original = CanonicalMessage {
         role: CanonicalRole::User,
         content: vec![
-            CanonicalContentPart::Text(ModelText::new("Convert this document").unwrap()),
+            CanonicalContentPart::Text(ModelText::new("Convert this document").expect("text")),
             CanonicalContentPart::File(file.clone()),
         ],
         tool_calls: vec![],
@@ -317,9 +189,10 @@ fn current_document_projection_preserves_source_identity_without_native_upload()
         tool_name: None,
         reasoning: None,
     };
-    let projected =
-        super::super::route_presentation::present_message_without_opaque_documents(&original)
-            .unwrap();
+    let projected = super::present_messages_with_media_budget(&[&original], &model_route(), true)
+        .await
+        .expect("media budget projection")
+        .remove(0);
     assert!(
         projected
             .content
@@ -328,21 +201,14 @@ fn current_document_projection_preserves_source_identity_without_native_upload()
     );
     assert!(projected.content.iter().any(|part| matches!(part, CanonicalContentPart::Text(text) if text.as_str().contains(&file.content_id.to_string()))));
     assert!(
-        super::super::dialogue::validate_dialogue_input_capacity(&model_route(), &[projected])
-            .is_ok()
+        super::super::dialogue::validate_route_acceptance(&model_route(), &[projected]).is_ok()
     );
     assert!(
         matches!(&original.content[1], CanonicalContentPart::File(reference) if reference == &file)
     );
-    // Projection must not hide unsupported native media from the capacity check.
     let image = CanonicalMessage {
         content: event().dialogue_inputs()[0].parts.clone(),
         ..original
     };
-    let projected =
-        super::super::route_presentation::present_message_without_opaque_documents(&image).unwrap();
-    assert!(
-        super::super::dialogue::validate_dialogue_input_capacity(&model_route(), &[projected])
-            .is_err()
-    );
+    assert!(super::super::dialogue::validate_route_acceptance(&model_route(), &[image]).is_err());
 }

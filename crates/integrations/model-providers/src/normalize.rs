@@ -1,22 +1,24 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use musteragent_identity::ToolCallId;
+use musteragent_identity::{DottedKey, ToolCallId};
 use musteragent_model::{ApiFormat, ModelKey};
 use musteragent_runtime_model::{
-    JsonValue, ModelRouteRef, ModelStreamEvent, ModelUsage, ProviderError, ProviderErrorCode,
-    ProviderErrorKind, ProviderReasoningReplayItem, ProviderRequestRef, ProviderToolCallReplay,
-    StopReason,
+    CacheObservation, JsonValue, ModelRouteRef, ModelStreamEvent, ModelUsage, ProviderError,
+    ProviderErrorCode, ProviderErrorKind, ProviderReasoningReplayItem, ProviderRequestRef,
+    ProviderToolCallReplay, ReasoningDropObservation, StopReason,
 };
 use musteragent_runtime_snapshot::{ModelStreamBudgetSnapshot, RunExecutionPolicySnapshot};
 use musteragent_tool::WireName;
 use serde_json::Value;
 
 mod arguments;
+mod cache_observation;
 mod error;
 mod google;
 mod identity;
 pub(crate) use google::GoogleContinuation;
 pub mod overflow;
+mod reasoning_drop;
 mod support;
 pub use error::NormalizeError;
 use support::*;
@@ -92,6 +94,11 @@ pub struct ProviderNormalizer {
     pending_stop: Option<StopReason>,
     latest_usage: ModelUsage,
     interaction_usage: Option<ModelUsage>,
+    usage_decoder: cache_observation::UsageDecoderSelection,
+    anthropic_cache: cache_observation::AnthropicCacheAccumulator,
+    cache_observation: Option<CacheObservation>,
+    interaction_cache_observation: Option<CacheObservation>,
+    reasoning_dropped: Option<ReasoningDropObservation>,
     stream_budget: ModelStreamBudgetSnapshot,
 }
 
@@ -129,8 +136,61 @@ impl ProviderNormalizer {
             pending_stop: None,
             latest_usage: ModelUsage::default(),
             interaction_usage: None,
+            usage_decoder: cache_observation::UsageDecoderSelection::default_for_format(format),
+            anthropic_cache: cache_observation::AnthropicCacheAccumulator::default(),
+            cache_observation: None,
+            interaction_cache_observation: None,
+            reasoning_dropped: None,
             stream_budget: RunExecutionPolicySnapshot::production_defaults().model_stream,
         })
+    }
+
+    #[must_use]
+    pub fn with_route_capabilities(mut self, capabilities: &BTreeSet<DottedKey>) -> Self {
+        self.usage_decoder =
+            cache_observation::UsageDecoderSelection::resolve(self.format, capabilities);
+        self
+    }
+
+    /// Inspects HTTP response headers for presence-only diagnostics.
+    /// Never parses unpublished header values.
+    pub fn observe_response_headers(&mut self, headers: &reqwest::header::HeaderMap) {
+        if matches!(
+            self.format,
+            ApiFormat::AnthropicMessages | ApiFormat::BedrockInvokeModel
+        ) {
+            let present =
+                headers.contains_key(reasoning_drop::ANTHROPIC_THINKING_PREFIX_MISMATCH_HEADER);
+            reasoning_drop::record_prefix_mismatch_header(&mut self.reasoning_dropped, present);
+        }
+    }
+
+    /// Observes a non-streaming Anthropic Messages response object for
+    /// observation-only `usage` and `input_transformations`.
+    pub fn observe_anthropic_message_response(&mut self, value: &Value) {
+        let Some(object) = value.as_object() else {
+            return;
+        };
+        if let Some(usage) = object.get("usage")
+            && let Some(obs) = self.anthropic_cache.observe(usage, self.usage_decoder)
+        {
+            self.cache_observation = Some(obs);
+        }
+        if let Some(transforms) = object.get("input_transformations")
+            && let Some(obs) = reasoning_drop::parse_anthropic_input_transformations(transforms)
+        {
+            reasoning_drop::update_observation(&mut self.reasoning_dropped, obs);
+        }
+    }
+
+    #[must_use]
+    pub const fn cache_observation(&self) -> Option<CacheObservation> {
+        self.cache_observation
+    }
+
+    #[must_use]
+    pub const fn reasoning_dropped(&self) -> Option<&ReasoningDropObservation> {
+        self.reasoning_dropped.as_ref()
     }
 
     pub(crate) fn with_gateway(mut self, gateway: bool) -> Self {
@@ -319,6 +379,12 @@ impl ProviderNormalizer {
                 )?),
             );
         }
+        if let Some(obs) = self.interaction_cache_observation.take() {
+            let summed =
+                cache_observation::sum_cache_observations(self.google.completed_cache, obs);
+            self.google.completed_cache = Some(summed);
+            self.cache_observation = Some(summed);
+        }
         Ok(events)
     }
 
@@ -373,6 +439,9 @@ impl ProviderNormalizer {
             }
         }
         if let Some(usage) = object.get("usage").filter(|value| !value.is_null()) {
+            if let Some(obs) = cache_observation::decode_openai_chat(usage, self.usage_decoder) {
+                self.cache_observation = Some(obs);
+            }
             events.push(ModelStreamEvent::Usage(openai_usage(usage)?));
         }
         Ok(events)
@@ -446,6 +515,11 @@ impl ProviderNormalizer {
         if let Some(response) = object.get("response").and_then(Value::as_object) {
             self.capture_response_ref(response.get("id"))?;
             self.capture_response_model_key(response.get("model"))?;
+            if let Some(transforms) = response.get("input_transformations")
+                && let Some(obs) = reasoning_drop::parse_openai_input_transformations(transforms)
+            {
+                reasoning_drop::update_observation(&mut self.reasoning_dropped, obs);
+            }
         }
         self.capture_response_ref(object.get("response_id"))?;
         let mut events = Vec::new();
@@ -602,6 +676,11 @@ impl ProviderNormalizer {
                     self.observe_response_argument_snapshots(response)?;
                     self.capture_openai_response_reasoning(response)?;
                     if let Some(usage) = response.get("usage") {
+                        if let Some(obs) =
+                            cache_observation::decode_openai_responses(usage, self.usage_decoder)
+                        {
+                            self.cache_observation = Some(obs);
+                        }
                         events.push(ModelStreamEvent::Usage(openai_responses_usage(usage)?));
                     }
                     self.pending_stop = if event_type == "response.incomplete" {
@@ -679,9 +758,18 @@ impl ProviderNormalizer {
                 self.capture_response_model_key(message.get("model"))?;
                 events.extend(self.ensure_started());
                 if let Some(usage) = message.get("usage") {
+                    if let Some(obs) = self.anthropic_cache.observe(usage, self.usage_decoder) {
+                        self.cache_observation = Some(obs);
+                    }
                     let usage = anthropic_usage(usage, Some(self.latest_usage))?;
                     self.latest_usage = usage;
                     events.push(ModelStreamEvent::Usage(usage));
+                }
+                if let Some(transforms) = message.get("input_transformations")
+                    && let Some(obs) =
+                        reasoning_drop::parse_anthropic_input_transformations(transforms)
+                {
+                    reasoning_drop::update_observation(&mut self.reasoning_dropped, obs);
                 }
             }
             "content_block_start" => {
@@ -865,9 +953,18 @@ impl ProviderNormalizer {
                     self.pending_stop = Some(stop_reason(reason, self.format)?);
                 }
                 if let Some(usage) = object.get("usage") {
+                    if let Some(obs) = self.anthropic_cache.observe(usage, self.usage_decoder) {
+                        self.cache_observation = Some(obs);
+                    }
                     let usage = anthropic_usage(usage, Some(self.latest_usage))?;
                     self.latest_usage = usage;
                     events.push(ModelStreamEvent::Usage(usage));
+                }
+                if let Some(transforms) = object.get("input_transformations")
+                    && let Some(obs) =
+                        reasoning_drop::parse_anthropic_input_transformations(transforms)
+                {
+                    reasoning_drop::update_observation(&mut self.reasoning_dropped, obs);
                 }
             }
             "message_stop" => {
@@ -1022,6 +1119,11 @@ impl ProviderNormalizer {
             }
             "metadata" => {
                 if let Some(usage) = object.get("usage") {
+                    if let Some(obs) =
+                        cache_observation::decode_bedrock_converse(usage, self.usage_decoder)
+                    {
+                        self.cache_observation = Some(obs);
+                    }
                     events.push(ModelStreamEvent::Usage(bedrock_usage(usage)?));
                 }
             }
@@ -1222,6 +1324,7 @@ impl ProviderNormalizer {
                 retryable: false,
                 retry_after_ms: None,
                 diagnostic_ref: self.response_ref.clone(),
+                encoded_body_bytes: None,
             })]);
         }
         let metadata = crate::failure_metadata::FailureMetadata::from_body(value);
@@ -1233,6 +1336,20 @@ impl ProviderNormalizer {
                 retryable,
                 retry_after_ms: metadata.retry_after_ms,
                 diagnostic_ref: self.response_ref.clone(),
+                encoded_body_bytes: None,
+            })]);
+        }
+        if provider_error_status(value, 0) == Some(413)
+            || provider_error_is_request_too_large(value, 0)
+        {
+            self.terminal = true;
+            return Ok(vec![ModelStreamEvent::ResponseError(ProviderError {
+                kind: ProviderErrorKind::InvalidRequest,
+                safe_code: ProviderErrorCode::RequestTooLarge,
+                retryable: false,
+                retry_after_ms: None,
+                diagnostic_ref: self.response_ref.clone(),
+                encoded_body_bytes: None,
             })]);
         }
         let kind = provider_error_kind(value).unwrap_or(default_kind);
@@ -1260,6 +1377,7 @@ impl ProviderNormalizer {
             ),
             retry_after_ms: None,
             diagnostic_ref: self.response_ref.clone(),
+            encoded_body_bytes: None,
         })])
     }
 }
@@ -1291,11 +1409,15 @@ fn provider_error_status(value: &Value, depth: u8) -> Option<u16> {
         }
     }
     // Google and a few OpenAI-compatible gateways encode the HTTP status as a
-    // numeric `code`. String codes remain semantic codes and are handled below.
-    if let Some(status) = object.get("code").and_then(Value::as_u64)
-        && let Ok(status) = u16::try_from(status)
-    {
-        return Some(status);
+    // numeric `code` or `status`. String codes remain semantic codes and are
+    // handled below.
+    for key in ["code", "status"] {
+        if let Some(status) = object.get(key).and_then(Value::as_u64)
+            && let Ok(status) = u16::try_from(status)
+            && (100..=599).contains(&status)
+        {
+            return Some(status);
+        }
     }
     for key in ["error", "response", "details", "cause"] {
         if let Some(status) = object
@@ -1326,6 +1448,33 @@ const fn provider_error_kind_from_status(status: u16) -> Option<ProviderErrorKin
         500..=599 => Some(ProviderErrorKind::Server),
         _ => None,
     }
+}
+
+fn provider_error_is_request_too_large(value: &Value, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    for key in ["code", "type"] {
+        if object.get(key).and_then(Value::as_str).is_some_and(|code| {
+            crate::failure_metadata::request_too_large_code(
+                code.trim().to_ascii_lowercase().as_str(),
+            )
+        }) {
+            return true;
+        }
+    }
+    for key in ["error", "response", "details", "cause"] {
+        if object
+            .get(key)
+            .is_some_and(|nested| provider_error_is_request_too_large(nested, depth + 1))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn provider_error_code_kind(value: &Value, depth: u8) -> Option<ProviderErrorKind> {

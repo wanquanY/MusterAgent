@@ -49,9 +49,13 @@ pub(super) async fn readiness(
     state: &JournalState,
 ) -> Result<musteragent_loop::RunCompletionReadiness, PostgresAgentLoopJournalError> {
     use musteragent_loop::RunCompletionReadiness as R;
-    if state.checkpoint.phase == LoopPhase::ReadyForModel {
-        super::tool_recovery::require_permit(conn, state.tenant_id, state.checkpoint.run_id)
-            .await?;
+    if state.checkpoint.phase == LoopPhase::ReadyForModel
+        && super::tool_recovery::read_stop(conn, state.tenant_id, state.checkpoint.run_id)
+            .await?
+            .is_some()
+    {
+        // The turn's final call without Tools runs before the Run ends.
+        return Ok(R::Continue);
     }
     if state.checkpoint.phase == LoopPhase::ReadyForModel
         && crate::agent_dialogue::capability::completed(

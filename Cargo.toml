@@ -76,6 +76,7 @@ members = [
   "crates/runtime/memory",
   "crates/runtime/model",
   "crates/runtime/projection",
+  "crates/runtime/raster-image",
   "crates/runtime/resource",
   "crates/runtime/run",
   "crates/runtime/scheduler",
@@ -144,6 +145,7 @@ musteragent-execution-grant = { version = "0.1.0", path = "crates/runtime/execut
 musteragent-runtime-execution-plan = { version = "0.1.0", path = "crates/runtime/execution-plan" }
 musteragent-runtime-model = { version = "0.1.0", path = "crates/runtime/model" }
 musteragent-runtime-file-query = { version = "0.1.0", path = "crates/runtime/file-query" }
+musteragent-raster-image = { version = "0.1.0", path = "crates/runtime/raster-image" }
 musteragent-runtime-resource = { version = "0.1.0", path = "crates/runtime/resource" }
 musteragent-context = { version = "0.1.0", path = "crates/runtime/context" }
 musteragent-memory = { version = "0.1.0", path = "crates/domains/memory" }

@@ -659,6 +659,12 @@ pub(crate) fn canonical_request(
         stream_budget: request.stream_budget,
         max_output_tokens,
         temperature: Some(0.0),
+        effective_max_body_bytes: Some(
+            musteragent_model::RequestBodyProfile::from_route(&request.model.route).map_or(
+                musteragent_model::DEFAULT_MAX_REQUEST_BODY_BYTES,
+                |profile| profile.max_body_bytes,
+            ),
+        ),
     };
     canonical
         .validate()
@@ -698,8 +704,9 @@ fn vision_input_content(
             .map_or_else(|| format!("Image {}", index + 1), ToOwned::to_owned);
         content.push(CanonicalContentPart::Text(
             musteragent_runtime_model::ModelText::new(format!(
-                "The next image is ordered image {} with label: {label}",
-                index + 1
+                "The next image is ordered image {} with content_id=\"{}\" and label: {label}",
+                index + 1,
+                image.prompt_content_id(),
             ))
             .map_err(|_| VisionCapabilityError::InvalidInput)?,
         ));

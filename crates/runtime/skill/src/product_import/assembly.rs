@@ -62,7 +62,8 @@ impl SkillProductApplication {
         // Each attempt owns its staging identities. A failed put/unknown commit
         // must not delete deduplicated bytes another command may already use.
         // Original Content GC reclaims unreferenced stages after its grace period;
-        // lifecycle foreign keys retain every committed package atomically.
+        // the skill_versions foreign keys on instructions, manifest and package
+        // retain all three refs of every committed version atomically.
         let instructions_ref = self
             .content
             .put_reclaimable_at(

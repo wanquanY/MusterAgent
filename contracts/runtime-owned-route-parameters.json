@@ -1,0 +1,11 @@
+{
+  "schema_version": "musteragent.runtime-owned-route-parameters.v1",
+  "parameters": [
+    "reasoning_budget_tokens",
+    "reasoning_effort",
+    "request.max_body_bytes",
+    "vision.max_bytes_per_image",
+    "vision.max_images_per_request",
+    "vision.max_total_image_bytes"
+  ]
+}

@@ -285,10 +285,7 @@ async fn seed_running_loop_inner(
         ),
     };
     sqlx::query(
-        "INSERT INTO capability.runtime_snapshots (
-             runtime_snapshot_id, tenant_id, conversation_id, run_id,
-             schema_version, encoded_snapshot, content_hash, created_at_ms
-         ) VALUES ($1, $2, $3, $4, $8, $5, $6, $7)",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) VALUES ($2, $6, $5, $7) ON CONFLICT DO NOTHING) INSERT INTO capability.runtime_snapshots (runtime_snapshot_id, tenant_id, conversation_id, run_id, schema_version, body_sha256, encoded_snapshot_envelope, content_hash, created_at_ms) VALUES ($1, $2, $3, $4, $8, $6, ''::bytea, $6, $7)",
     )
     .bind(fixture.runtime_snapshot_id.into_uuid())
     .bind(fixture.tenant_id.into_uuid())
@@ -497,10 +494,7 @@ pub(crate) async fn seed_parallel_run(pool: &PgPool, base: Fixture) -> (Fixture,
     .expect("seed parallel Activity");
     let encoded = musteragent_conformance::fixtures::model_journal::snapshot_bytes(fixture.run_id);
     sqlx::query(
-        "INSERT INTO capability.runtime_snapshots (
-             runtime_snapshot_id, tenant_id, conversation_id, run_id,
-             schema_version, encoded_snapshot, content_hash, created_at_ms
-         ) VALUES ($1, $2, $3, $4, 'musteragent.runtime.snapshot.v17', $5, $6, $7)",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) VALUES ($2, $6, $5, $7) ON CONFLICT DO NOTHING) INSERT INTO capability.runtime_snapshots (runtime_snapshot_id, tenant_id, conversation_id, run_id, schema_version, body_sha256, encoded_snapshot_envelope, content_hash, created_at_ms) VALUES ($1, $2, $3, $4, 'musteragent.runtime.snapshot.v17', $6, ''::bytea, $6, $7)",
     )
     .bind(fixture.runtime_snapshot_id.into_uuid())
     .bind(fixture.tenant_id.into_uuid())

@@ -100,7 +100,7 @@ pub(super) fn encode(v: &AgentContextCommand) -> Result<wire::AgentContextComman
     })
 }
 pub(super) fn decode(v: wire::AgentContextCommand) -> Result<AgentContextCommand> {
-    if !matches!(v.schema_version, 1..=4) {
+    if !matches!(v.schema_version, 1..=5) {
         return Err(AgentContextCodecError::Invalid);
     }
     use wire::agent_context_command::Operation as W;
@@ -173,10 +173,10 @@ pub(super) fn decode(v: wire::AgentContextCommand) -> Result<AgentContextCommand
 }
 fn schema(command: &AgentContextCommand) -> u32 {
     match command {
-        AgentContextCommand::CommitPlan { plan, .. } if plan.plan_selection.is_some() => 4,
-        AgentContextCommand::CommitPlan { plan, .. } if plan.snapshot.delivery_repair.is_some() => {
-            3
-        }
+        // v5: the commit carries its exact canonical request; the Home no
+        // longer receives a request content upload. Every older commit
+        // version is rejected.
+        AgentContextCommand::CommitPlan { .. } => 5,
         AgentContextCommand::ReadMaterial(input)
             if matches!(
                 input.invocation_timing,
@@ -210,6 +210,9 @@ fn input(v: &ContextPlanInput) -> Result<wire::AgentContextPlanInput> {
     Ok(wire::AgentContextPlanInput {
         mode: match v.mode {
             ContextPlanMode::ToolCapable => 1,
+            // Only a local journal closes a Run's Tools; a hosted peer's
+            // plan is always Tool-capable.
+            ContextPlanMode::FinalReply => return Err(AgentContextCodecError::Invalid),
         },
         canonical_attempt_metadata: checked(metadata::encode_attempt(&v.attempt))?,
         next_iteration: v.next_iteration,

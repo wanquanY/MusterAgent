@@ -1,7 +1,29 @@
 use super::*;
 
 impl DurableToolExecutor {
-    pub(super) async fn require_approval(
+    /// The approval stage of a preparation as a heap future: it composes the
+    /// immutable prompt and every rejected-approval finish, which would
+    /// otherwise sit inline in the preparation's state and poll frame.
+    pub(super) fn require_approval<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        call: &'a PlannedToolCall,
+        material: &'a ToolExecutionMaterial,
+        durable: DurableToolInvocation,
+        authorization: InvocationAuthorization,
+        policy: ApprovalRequestPolicy,
+    ) -> ApplicationFuture<'a, Result<PreparedTool, LoopPortError>> {
+        Box::pin(self.require_approval_inner(
+            attempt,
+            call,
+            material,
+            durable,
+            authorization,
+            policy,
+        ))
+    }
+
+    async fn require_approval_inner(
         &self,
         attempt: &AttemptContext,
         call: &PlannedToolCall,

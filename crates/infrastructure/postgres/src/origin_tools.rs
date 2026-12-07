@@ -96,8 +96,9 @@ impl PostgresOriginTools {
                 SELECT c.invocation_id,t.tool_ref,t.idempotency_key,t.conversation_id,
                        CASE WHEN t.deadline_ms IS NULL THEN NULL ELSE
                          GREATEST(t.deadline_ms-(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint,0) END AS remaining_ms,
-                       CASE WHEN t.tool_ref='device.terminal.exec@4' THEN snap.encoded_snapshot END AS terminal_snapshot,
-                       CASE WHEN t.tool_ref='device.terminal.exec@4' THEN snap.content_hash END AS terminal_snapshot_hash
+                       CASE WHEN t.tool_ref='device.terminal.exec@4' THEN snap.runtime_snapshot_id END AS terminal_snapshot_id,
+                       CASE WHEN t.tool_ref='device.terminal.exec@4' THEN snap.content_hash END AS terminal_snapshot_hash,
+                       CASE WHEN t.tool_ref='device.terminal.exec@4' THEN snap.body_sha256 END AS terminal_snapshot_body
                 FROM tool.origin_tool_calls c JOIN tool.tool_invocations t USING(invocation_id)
                 JOIN agent.dialogue_user_intents i USING(intent_id) JOIN agent.dialogue_intent_admissions q USING(intent_id)
                 JOIN runtime.runs owner ON owner.run_id=t.run_id AND owner.tenant_id=t.tenant_id
@@ -114,10 +115,46 @@ impl PostgresOriginTools {
                 ORDER BY (c.claim_id IS NOT NULL) DESC,c.invocation_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
              ) UPDATE tool.origin_tool_calls c SET claim_id=$5 FROM next
              WHERE c.invocation_id=next.invocation_id
-             RETURNING c.invocation_id,c.request_ref,next.tool_ref,next.idempotency_key,next.conversation_id,next.terminal_snapshot,next.terminal_snapshot_hash,next.remaining_ms")
+             RETURNING c.invocation_id,c.request_ref,next.tool_ref,next.idempotency_key,next.conversation_id,next.terminal_snapshot_id,next.terminal_snapshot_hash,next.terminal_snapshot_body,next.remaining_ms")
             .bind(recipient.intent_id.into_uuid()).bind(recipient.installation_id.into_uuid())
             .bind(recipient.actor.tenant_id.into_uuid()).bind(recipient.actor.principal_id.into_uuid())
             .bind(claim_id).bind(recipient.device_id.into_uuid()).fetch_optional(&mut *tx).await.map_err(db)?;
+        // Only the terminal Tool needs the Run's permission mode, read from
+        // its sealed Snapshot through the Snapshot store.
+        let terminal_trusted = match &row {
+            Some(row)
+                if row
+                    .try_get::<Option<Uuid>, _>("terminal_snapshot_id")
+                    .map_err(db)?
+                    .is_some() =>
+            {
+                let reference = crate::sealed_snapshot_ref(
+                    recipient.actor.tenant_id,
+                    row,
+                    crate::SnapshotColumns {
+                        id: "terminal_snapshot_id",
+                        hash: "terminal_snapshot_hash",
+                        body: "terminal_snapshot_body",
+                    },
+                )
+                .map_err(|_| Error::Corrupt)?;
+                let sealed = crate::load_sealed_snapshot(
+                    &mut tx,
+                    &musteragent_persistence_codec::ProtobufSnapshotCodec,
+                    reference,
+                )
+                .await
+                .map_err(|error| match error {
+                    crate::SnapshotStoreError::Database(error) => db(error),
+                    _ => Error::Corrupt,
+                })?;
+                Some(
+                    sealed.content().policy.permission_mode
+                        == musteragent_policy::PermissionMode::Trusted,
+                )
+            }
+            _ => None,
+        };
         let call = row
             .map(|row| -> Result<_, Error> {
                 Ok(OriginToolCall {
@@ -125,31 +162,14 @@ impl PostgresOriginTools {
                         row.try_get("invocation_id").map_err(db)?,
                     )
                     .map_err(|_| Error::Corrupt)?,
-                    terminal_scope: match row
-                        .try_get::<Option<Vec<u8>>, _>("terminal_snapshot")
-                        .map_err(db)?
-                    {
-                        Some(bytes) => {
-                            use musteragent_content_ref::Sha256;
-                            use musteragent_context::RuntimeSnapshotDecoder;
-                            let hash: Vec<u8> =
-                                row.try_get("terminal_snapshot_hash").map_err(db)?;
-                            if Sha256::digest(&bytes).into_bytes().as_slice() != hash {
-                                return Err(Error::Corrupt);
-                            }
-                            let snapshot = musteragent_persistence_codec::ProtobufSnapshotCodec
-                                .decode_runtime_snapshot(&bytes)
-                                .map_err(|_| Error::Corrupt)?;
-                            let conversation = musteragent_identity::ConversationId::from_uuid(
+                    terminal_scope: match terminal_trusted {
+                        Some(trusted) => Some((
+                            musteragent_identity::ConversationId::from_uuid(
                                 row.try_get("conversation_id").map_err(db)?,
                             )
-                            .map_err(|_| Error::Corrupt)?;
-                            Some((
-                                conversation,
-                                snapshot.policy.permission_mode
-                                    == musteragent_policy::PermissionMode::Trusted,
-                            ))
-                        }
+                            .map_err(|_| Error::Corrupt)?,
+                            trusted,
+                        )),
                         None => None,
                     },
                     tool_ref: row.try_get("tool_ref").map_err(db)?,

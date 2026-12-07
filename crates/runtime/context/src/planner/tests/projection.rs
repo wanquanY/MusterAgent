@@ -478,6 +478,8 @@ fn provider_driven_fixture() -> (ContextMaterial, ContextPlanInput) {
         superseding_control_id: None,
         plan_selection: None,
         source_content_refs: Vec::new(),
+        image_renditions: std::collections::BTreeMap::new(),
+        attachment_display_names: std::collections::BTreeMap::new(),
         run_context: RunContext {
             tenant_id,
             conversation_id,
@@ -509,8 +511,12 @@ fn provider_driven_fixture() -> (ContextMaterial, ContextPlanInput) {
         delegation_completions: Vec::new(),
         model_action_rejection: None,
         context_capacity_exceeded: false,
+        context_capacity_cause: None,
         model_recovery: None,
         rejected_request_bytes: None,
+        rejected_encoded_body_bytes: None,
+        run_request_too_large_rejected_bytes: None,
+        inline_content_unavailable: false,
         entries: vec![first_user, assistant, follow_up],
         omitted_entries: Vec::new(),
         next_assistant_response_ordinal: NonZeroU32::new(1).expect("ordinal"),
@@ -561,6 +567,7 @@ async fn provider_driven_plan_with_projection_does_not_reject_when_local_estimat
         Arc::new(RecordingPlanStore),
         Arc::new(StubCodec),
         Arc::new(PanicCompactor),
+        Arc::new(musteragent_runtime_model::FixtureEncodedRequestSizer),
     );
     let called = Arc::new(AtomicBool::new(false));
     let projection = Arc::new(MarkerProjection {
@@ -594,5 +601,53 @@ async fn provider_driven_plan_with_projection_does_not_reject_when_local_estimat
         estimated_input.saturating_add(iteration.request.max_output_tokens.get())
             > iteration.request.route.context_window.get(),
         "test precondition: local estimate plus max_output_tokens must exceed context_window"
+    );
+}
+
+#[tokio::test]
+async fn final_reply_keeps_the_tools_and_appends_that_they_are_closed() {
+    let (material, input) = provider_driven_fixture();
+    let plan = |mode: ContextPlanMode| {
+        let material = material.clone();
+        let input = ContextPlanInput {
+            mode,
+            ..input.clone()
+        };
+        async move {
+            DurableContextPlanner::new(
+                Arc::new(StaticSource(material)),
+                Arc::new(InMemoryContentStore),
+                Arc::new(RecordingPlanStore),
+                Arc::new(StubCodec),
+                Arc::new(PanicCompactor),
+                Arc::new(musteragent_runtime_model::FixtureEncodedRequestSizer),
+            )
+            .prepare_model_iteration(input)
+            .await
+            .expect("prepare_model_iteration")
+        }
+    };
+    let capable = plan(ContextPlanMode::ToolCapable).await;
+    let last = plan(ContextPlanMode::FinalReply).await;
+    assert!(!capable.tools_closed);
+    assert!(last.tools_closed);
+    assert_eq!(last.request.tools, capable.request.tools);
+    assert_eq!(last.request.input, capable.request.input);
+    let closing = |iteration: &crate::ModelIteration| {
+        iteration
+            .request
+            .instructions
+            .iter()
+            .filter(|instruction| instruction.as_str() == crate::TOOLS_CLOSED_INSTRUCTION)
+            .count()
+    };
+    assert_eq!(closing(&capable), 0);
+    assert_eq!(closing(&last), 1);
+    assert!(
+        capable
+            .request
+            .instructions
+            .iter()
+            .all(|instruction| last.request.instructions.contains(instruction))
     );
 }

@@ -58,7 +58,9 @@ musteragent-runtime-contract.workspace = true
 musteragent-runtime-execution-plan.workspace = true
 musteragent-runtime-interaction.workspace = true
 musteragent-runtime-memory.workspace = true
-musteragent-runtime-model.workspace = true
+musteragent-runtime-model = { workspace = true, features = ["test-support"] }
+musteragent-raster-image.workspace = true
+flate2.workspace = true
 musteragent-runtime-privacy.workspace = true
 musteragent-runtime-resource.workspace = true
 musteragent-runtime-session.workspace = true

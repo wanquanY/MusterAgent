@@ -648,7 +648,6 @@ async fn process_shutdown_with_visible_partial_fails_closed_under_the_replacemen
     let runner = Arc::new(
         CloudWorkerRunner::new(
             WorkerRunnerPolicy {
-                max_inflight_runs: std::num::NonZeroUsize::new(1).expect("inflight Run"),
                 lease_duration: Duration::from_secs(180),
                 heartbeat_interval: Duration::from_millis(100),
                 shutdown_drain_timeout: Duration::from_secs(2),
@@ -659,11 +658,15 @@ async fn process_shutdown_with_visible_partial_fails_closed_under_the_replacemen
         )
         .expect("Cloud Worker runner"),
     );
-    let (dispatch_tx, dispatch_rx) = mpsc::channel(1);
+    let (dispatch_tx, dispatch_rx) = musteragent_scheduler::execution_capacity(
+        std::num::NonZeroUsize::new(1).expect("execution slot"),
+    )
+    .expect("execution capacity");
     dispatch_tx
-        .send(execution_receipt(fixture, &attempt))
-        .await
-        .expect("dispatch Attempt");
+        .try_acquire()
+        .expect("open claim queue")
+        .expect("free execution permit")
+        .hand_over(execution_receipt(fixture, &attempt));
     let process_cancellation = CancellationToken::new();
     let runner_cancellation = process_cancellation.clone();
     let runner_task =
@@ -766,9 +769,9 @@ async fn process_shutdown_with_visible_partial_fails_closed_under_the_replacemen
         }),
     )
     .await;
-    // Production admission seals the Persistent recovery policy (8ffd8a38f3):
-    // a NonResumable call whose partial is already sealed is closed as failed
-    // and the Run continues in a new physical invocation under a new Attempt.
+    // Production admission seals the Persistent recovery policy: a NonResumable
+    // call whose partial is already sealed is closed as an orphan and the same
+    // recovery Attempt re-plans a fresh physical invocation and completes the Run.
     let recovery_exit = recovery_runtime
         .execute(
             recovered_attempt.clone(),
@@ -777,17 +780,8 @@ async fn process_shutdown_with_visible_partial_fails_closed_under_the_replacemen
         )
         .await;
     assert!(
-        matches!(
-            recovery_exit,
-            AgentLoopExit::Failed {
-                stage: musteragent_loop::AgentLoopFailureStage::RecoverCheckpoint,
-                code: ErrorCode::DependencyUnavailable,
-                retryable: true,
-                receipt: None,
-                ..
-            }
-        ),
-        "the replacement fence schedules a new Attempt instead of resuming the call: {recovery_exit:?}"
+        matches!(recovery_exit, AgentLoopExit::Completed { .. }),
+        "the recovery Attempt must close the orphan and complete the Run itself: {recovery_exit:?}"
     );
 
     let durable: (i64, i64, i16, i64, i16, i16) = sqlx::query_as(
@@ -813,20 +807,20 @@ async fn process_shutdown_with_visible_partial_fails_closed_under_the_replacemen
         durable.0, 1,
         "the old public output remains an interrupted partial"
     );
-    assert_eq!(durable.1, 0, "recovery creates no stitched active output");
-    assert_eq!(durable.2, 3, "the interrupted physical Model fails closed");
     assert_eq!(
-        durable.3, 0,
-        "the replacement fence itself never dispatches a second physical Model"
+        durable.1, 1,
+        "the recovery Attempt commits a fresh complete reply"
     );
     assert_eq!(
-        durable.4, 3,
-        "the Run waits for its durable retry instead of terminating"
+        durable.2, 4,
+        "the interrupted physical Model closes as cancelled (orphan, not provider failure)"
     );
     assert_eq!(
-        durable.5, 4,
-        "the replacement Attempt ends without a Model call"
+        durable.3, 1,
+        "the recovery Attempt dispatches its own fresh physical Model invocation"
     );
+    assert_eq!(durable.4, 5, "the Run completes on the recovery Attempt");
+    assert_eq!(durable.5, 3, "the recovery Attempt succeeds");
 }
 
 #[tokio::test]
@@ -868,7 +862,6 @@ async fn worker_cancellation_fans_out_to_parallel_tools_and_closes_durable_invoc
     let runner = Arc::new(
         CloudWorkerRunner::new(
             WorkerRunnerPolicy {
-                max_inflight_runs: std::num::NonZeroUsize::new(1).expect("inflight Run"),
                 lease_duration: Duration::from_secs(1),
                 heartbeat_interval: Duration::from_millis(100),
                 shutdown_drain_timeout: Duration::from_secs(2),
@@ -882,11 +875,15 @@ async fn worker_cancellation_fans_out_to_parallel_tools_and_closes_durable_invoc
         )
         .expect("Cloud Worker runner"),
     );
-    let (dispatch_tx, dispatch_rx) = mpsc::channel(1);
+    let (dispatch_tx, dispatch_rx) = musteragent_scheduler::execution_capacity(
+        std::num::NonZeroUsize::new(1).expect("execution slot"),
+    )
+    .expect("execution capacity");
     dispatch_tx
-        .send(execution_receipt(fixture, &attempt))
-        .await
-        .expect("dispatch Attempt");
+        .try_acquire()
+        .expect("open claim queue")
+        .expect("free execution permit")
+        .hand_over(execution_receipt(fixture, &attempt));
     let process_cancellation = CancellationToken::new();
     let runner_cancellation = process_cancellation.clone();
     let runner_task =

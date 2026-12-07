@@ -142,7 +142,7 @@ async fn postgres_planner_continues_from_committed_standby_summary_after_http_pr
         .execution_policy
         .model_invocation_timing(database_now(&pool).await)
         .unwrap();
-    sqlx::query("UPDATE capability.runtime_snapshots SET encoded_snapshot=$1,content_hash=$2,schema_version=$4 WHERE runtime_snapshot_id=$3")
+    sqlx::query("WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $2, $1, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$3 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version = $4, content_hash = $2, body_sha256 = $2, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id=$3")
         .bind(snapshot.encoded_content).bind(snapshot.content_hash.into_bytes().to_vec()).bind(current.runtime_snapshot_id.into_uuid())
         .bind(snapshot.content.schema_version.as_str()).execute(&pool).await.unwrap();
     let wire = auxiliary_wire::Providers::start(role, routes, content.clone()).await;
@@ -187,6 +187,7 @@ async fn postgres_planner_continues_from_committed_standby_summary_after_http_pr
             )),
             Arc::new(CanonicalJsonContextCodec),
             compactor.clone(),
+            Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
         )
     };
     let input = ContextPlanInput {

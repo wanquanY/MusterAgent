@@ -32,6 +32,7 @@ pub(super) enum ModelConsumption {
         error: LoopPortError,
         retry_after_ms: Option<u64>,
         capacity_signal: crate::ContextCapacitySignal,
+        rejected_encoded_body_bytes: Option<u64>,
     },
 }
 

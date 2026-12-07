@@ -268,9 +268,17 @@ async fn scheduled_tool_keys(
         )
         .await?;
     assert!(fired.is_some(), "occurrence was not admitted");
-    let bytes: Vec<u8> = sqlx::query_scalar("SELECT s.encoded_snapshot FROM agent.owner_schedule_occurrences o JOIN runtime.runs r ON r.run_id=o.run_id JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE o.schedule_id=$1")
-        .bind(schedule)
-        .fetch_one(&smoke.pool)
+    let run_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT run_id FROM agent.owner_schedule_occurrences WHERE schedule_id=$1",
+    )
+    .bind(schedule)
+    .fetch_one(&smoke.pool)
+    .await?;
+    let bytes: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &smoke.pool,
+            run_id,
+        )
         .await?;
     let snapshot = musteragent_wire::ProtobufSnapshotCodec.decode_content(&bytes)?;
     let mut keys: Vec<String> = snapshot

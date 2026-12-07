@@ -22,6 +22,7 @@ mod auxiliary;
 mod material;
 pub(crate) use auxiliary::auxiliary_stop_confirmed;
 mod effect_terminal;
+mod held;
 mod lifecycle;
 mod model_lifecycle;
 mod observations;
@@ -120,13 +121,22 @@ impl PostgresFencedExecutionLivenessJournal {
             tx.rollback().await?;
             return Ok(existing);
         }
-        admission::validate(&prepared, &mut tx, &state, owner, &admission).await?;
+        let source = admission::validate(&prepared, &mut tx, &state, owner, &admission).await?;
+        let held = held::admitted(
+            &mut tx,
+            state.tenant_id,
+            owner.run_id,
+            admission.binding.scope,
+            &source,
+        )
+        .await?;
+        held::require_resource_free(&mut tx, state.tenant_id, held).await?;
         let now = self.clock.sample().map_err(StoreError::Rejected)?;
         let record: ExecutionRecord = admission
             .into_checkpoint(now)
             .map_err(|_| StoreError::Invalid)?
             .into();
-        self.commit(tx, &state, owner, None, &record).await?;
+        self.commit(tx, &state, owner, None, &record, held).await?;
         Ok(record)
     }
     async fn mutate_inner(
@@ -156,7 +166,7 @@ impl PostgresFencedExecutionLivenessJournal {
             tx.rollback().await?;
             return Ok(result);
         }
-        self.commit(tx, &state, owner, Some(&current), &result.next)
+        self.commit(tx, &state, owner, Some(&current), &result.next, None)
             .await?;
         Ok(result)
     }
@@ -294,9 +304,10 @@ impl StoreError {
             Self::Rejected(musteragent_execution_liveness::LivenessError::RevisionMismatch) => {
                 ErrorCode::IdempotencyConflict
             }
-            Self::Rejected(musteragent_execution_liveness::LivenessError::ClockUnavailable) => {
-                ErrorCode::DependencyUnavailable
-            }
+            Self::Rejected(
+                musteragent_execution_liveness::LivenessError::ClockUnavailable
+                | musteragent_execution_liveness::LivenessError::ResourceStillStopping,
+            ) => ErrorCode::DependencyUnavailable,
             Self::Rejected(_) => ErrorCode::InvalidCommand,
             Self::Stale
             | Self::Lane(CommitLaneError::StaleFence)

@@ -187,6 +187,7 @@ pub(crate) async fn retain_snapshot_sources(
         .collect::<Vec<_>>();
     references.sort_by_key(|reference| reference.content_id.into_uuid());
     references.dedup();
+    let mut owned = Vec::new();
     for reference in references {
         let row=sqlx::query("SELECT tenant_id,ownership_kind FROM artifact.content_refs WHERE content_id=$1 AND media_type=$2 AND byte_length=$3::bigint AND content_hash=$4 AND state=2 AND ((tenant_id=$5 AND ownership_kind=1) OR (tenant_id IS NULL AND ownership_kind=3)) FOR SHARE")
             .bind(reference.content_id.into_uuid()).bind(reference.media_type.as_str()).bind(reference.byte_length.to_string()).bind(reference.sha256.into_bytes().to_vec()).bind(tenant.into_uuid()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(DialogueStoreError::Corrupt)?;
@@ -195,11 +196,18 @@ pub(crate) async fn retain_snapshot_sources(
             .map_err(db)?
             .is_some()
         {
-            sqlx::query("INSERT INTO capability.runtime_snapshot_content_references(runtime_snapshot_id,tenant_id,content_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-                .bind(snapshot_id.into_uuid()).bind(tenant.into_uuid()).bind(reference.content_id.into_uuid()).execute(&mut *tx).await.map_err(db)?;
+            owned.push(reference.content_id.into_uuid());
         }
     }
-    Ok(())
+    if owned.is_empty() {
+        return Ok(());
+    }
+    crate::runtime_snapshot_store::retain_body_sources(tx, tenant, snapshot_id, &owned)
+        .await
+        .map_err(|error| match error {
+            crate::SnapshotStoreError::Database(error) => db(error),
+            _ => DialogueStoreError::Corrupt,
+        })
 }
 
 /// AdmissionMessage intentionally carries only the body projection. The exact

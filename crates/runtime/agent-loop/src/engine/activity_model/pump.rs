@@ -244,6 +244,7 @@ impl DurableAgentLoop {
                 retry_after_ms: failure.retry_after_ms,
                 provider_code: failure.provider_code,
                 capacity_signal: failure.capacity_signal,
+                rejected_encoded_body_bytes: failure.rejected_encoded_body_bytes,
             }),
             Ending::Eof => {
                 match state.into_outcome(iteration.request.route.provider_state_policy, budget) {
@@ -253,6 +254,7 @@ impl DurableAgentLoop {
                         retry_after_ms: None,
                         provider_code: None,
                         capacity_signal: crate::ContextCapacitySignal::NotCapacity,
+                        rejected_encoded_body_bytes: None,
                     }),
                 }
             }

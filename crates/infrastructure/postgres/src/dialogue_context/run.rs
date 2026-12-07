@@ -17,29 +17,36 @@ pub(crate) async fn run_cut(
 }
 
 async fn derived_goal(tx: &mut PgConnection, run: RunId, lock: bool) -> Result<bool, Error> {
-    use musteragent_runtime_snapshot::SnapshotCodec;
-    let row=sqlx::query("SELECT s.encoded_snapshot,s.content_hash,d.derived_snapshot_hash FROM runtime.derived_run_authorities d JOIN runtime.runs r ON r.run_id=d.run_id JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE d.run_id=$1")
+    let row=sqlx::query("SELECT r.tenant_id,s.runtime_snapshot_id,s.content_hash,s.body_sha256,d.derived_snapshot_hash FROM runtime.derived_run_authorities d JOIN runtime.runs r ON r.run_id=d.run_id JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE d.run_id=$1")
         .bind(run.into_uuid()).fetch_optional(&mut *tx).await.map_err(db)?;
     let Some(row) = row else {
         return Ok(false);
     };
-    let bytes: Vec<u8> = row.try_get("encoded_snapshot").map_err(db)?;
-    let hash = musteragent_content_ref::Sha256::digest(&bytes).into_bytes();
-    if row.try_get::<Vec<u8>, _>("content_hash").map_err(db)? != hash
-        || row
-            .try_get::<Vec<u8>, _>("derived_snapshot_hash")
-            .map_err(db)?
-            != hash
+    let tenant_id =
+        TenantId::from_uuid(row.try_get("tenant_id").map_err(db)?).map_err(|_| Error::Corrupt)?;
+    let reference = crate::sealed_snapshot_ref(tenant_id, &row, crate::SnapshotColumns::PLAIN)
+        .map_err(|_| Error::Corrupt)?;
+    if row
+        .try_get::<Vec<u8>, _>("derived_snapshot_hash")
+        .map_err(db)?
+        != reference.content_hash.into_bytes()
     {
         return Err(Error::Corrupt);
     }
-    let snapshot = musteragent_persistence_codec::ProtobufSnapshotCodec
-        .decode_content(&bytes)
-        .map_err(|_| Error::Corrupt)?;
-    let Some(authority) = snapshot.owner_goal_authority else {
+    let sealed = crate::load_sealed_snapshot(
+        tx,
+        &musteragent_persistence_codec::ProtobufSnapshotCodec,
+        reference,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::SnapshotStoreError::Database(error) => db(error),
+        _ => Error::Corrupt,
+    })?;
+    let Some(authority) = &sealed.content().owner_goal_authority else {
         return Ok(false);
     };
-    crate::standing_goal::owner_goal::run::validate_derived_authority(tx, &authority, lock).await?;
+    crate::standing_goal::owner_goal::run::validate_derived_authority(tx, authority, lock).await?;
     Ok(true)
 }
 

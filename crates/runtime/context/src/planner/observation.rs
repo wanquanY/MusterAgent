@@ -1,9 +1,9 @@
 //! Monotonic stage measurements without context or request material in traces.
 
-use std::future::Future;
 use std::time::Instant;
 
 use musteragent_identity::RunId;
+use musteragent_runtime_contract::ApplicationFuture;
 use tracing::{Instrument as _, Span};
 
 use crate::ContextPlanError;
@@ -90,10 +90,14 @@ pub(super) fn observe_context_plan_stage<T>(
     result.map_err(|error| log_context_plan_error(run_id, stage, error))
 }
 
+/// Observes one planning stage. The stage is a heap future (a port's, or a
+/// boxed one): this wrapper and its span keep the operation and a moved
+/// copy, and an unoptimized build copies an inline stage into the poll frame
+/// of every stage around it.
 pub(super) async fn observe_context_plan_future<T>(
     run_id: RunId,
     stage: &'static str,
-    operation: impl Future<Output = Result<T, ContextPlanError>>,
+    operation: ApplicationFuture<'_, Result<T, ContextPlanError>>,
 ) -> Result<T, ContextPlanError> {
     let mut observation = StageObservation::new(run_id, stage);
     let result = operation.instrument(observation.span.clone()).await;

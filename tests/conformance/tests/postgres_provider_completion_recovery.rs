@@ -20,6 +20,8 @@ mod intent_security_support;
 mod production_context;
 #[path = "postgres_provider_completion_recovery/read_fault.rs"]
 mod read_fault;
+#[path = "postgres_provider_completion_recovery/request_too_large_recovery.rs"]
+mod request_too_large_recovery;
 #[path = "support/running_loop.rs"]
 mod running_loop;
 #[path = "postgres_provider_completion_recovery/runtime_fixture.rs"]
@@ -77,7 +79,10 @@ use tokio::sync::Notify;
 use tokio_stream::wrappers::ReceiverStream;
 
 use context_recovery_support::{FixedTrace, SuccessfulCapability};
-use intent_security_support::{DeleteGateBlobStore, LargeToolThenFinalProvider};
+use intent_security_support::{
+    DeleteGateBlobStore, LargeToolThenFinalProvider, ObjectTierIntentProvider,
+    object_tier_plaintext_bytes,
+};
 use running_loop::{Fixture, attempt_telemetry, database_now, keyring, seed_running_loop};
 use support::model_iteration;
 use tool_material::production_tool_material_source;
@@ -169,6 +174,13 @@ impl AgentLoopJournal for FaultJournal {
             .recover_checkpoint(attempt, checkpoint, constraints)
     }
 
+    fn open_tool_recovery_stop(
+        &self,
+        attempt: &AttemptContext,
+    ) -> ApplicationFuture<'_, Result<Option<ErrorCode>, LoopPortError>> {
+        self.inner.open_tool_recovery_stop(attempt)
+    }
+
     fn begin_model(
         &self,
         attempt: &AttemptContext,
@@ -177,6 +189,16 @@ impl AgentLoopJournal for FaultJournal {
     ) -> ApplicationFuture<'_, Result<DurableLoopCheckpoint, LoopPortError>> {
         self.inner
             .begin_model(attempt, iteration, recovery_capability)
+    }
+
+    fn begin_model_outcome<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        iteration: &'a ModelIteration,
+        recovery_capability: ProviderRecoveryCapability,
+    ) -> ApplicationFuture<'a, Result<musteragent_loop::ModelBegin, LoopPortError>> {
+        self.inner
+            .begin_model_outcome(attempt, iteration, recovery_capability)
     }
 
     fn mark_model_dispatched(
@@ -376,6 +398,7 @@ impl ExecutionPolicySource for FixedExecutionPolicy {
             snapshot,
             admitted_at: self.now,
             model_route_count: NonZeroU32::MIN,
+            sealed_snapshot: None,
         };
         Box::pin(async move { Ok(policy) })
     }
@@ -508,7 +531,6 @@ impl ModelProvider for EmptyThenFinalProvider {
 
 struct SingleCompletionProvider {
     calls: AtomicUsize,
-    staging_fault: Option<Arc<DeleteGateBlobStore>>,
 }
 
 struct ReasoningThenFinalProvider {
@@ -538,7 +560,6 @@ impl SingleCompletionProvider {
     fn new() -> Self {
         Self {
             calls: AtomicUsize::new(0),
-            staging_fault: None,
         }
     }
 }
@@ -546,9 +567,6 @@ impl SingleCompletionProvider {
 impl ModelProvider for SingleCompletionProvider {
     fn stream(&self, _request: CanonicalModelRequest) -> ModelEventStream<'_> {
         assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
-        if let Some(gate) = &self.staging_fault {
-            gate.put_unavailable.store(true, Ordering::SeqCst);
-        }
         Box::pin(tokio_stream::iter(
             completion_with_usage_events().into_iter().map(Ok),
         ))

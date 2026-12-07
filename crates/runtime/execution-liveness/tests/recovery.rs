@@ -2,8 +2,9 @@ mod support;
 
 use musteragent_content_ref::Sha256;
 use musteragent_execution_liveness::{
-    Action, ClockSample, Closure, Event, ExecutionCheckpoint, ExecutionLiveness, LivenessError,
-    LocalInstant, Phase, RecoveryActivityProof, RecoveryTicket, StopReason,
+    Action, ClockSample, Closure, ControlStop, Event, ExecutionCheckpoint, ExecutionLiveness,
+    ExecutionRecord, LivenessError, LocalInstant, Phase, RecordMutation, RecoveryTicket,
+    StopReason,
 };
 use musteragent_identity::{
     AttemptId, FencingToken, HostClockEpochId, RunSeq, UtcTimestamp, VersionedKey,
@@ -64,18 +65,6 @@ fn new_binding(rig: &Rig) -> musteragent_runtime_contract::execution_liveness::E
     binding.owner_fence = FencingToken::new(2).expect("fence");
     binding
 }
-fn proof(rig: &Rig, ticket: &RecoveryTicket, mono: u64, count: u64) -> RecoveryActivityProof {
-    let mut observation = rig.observation(0, count, count);
-    observation.observed_at = LocalInstant {
-        epoch: ticket.started_at().monotonic.epoch,
-        elapsed: Duration::from_millis(mono),
-    };
-    RecoveryActivityProof {
-        binding: ticket.binding(),
-        nonce: ticket.nonce(),
-        observation,
-    }
-}
 
 #[test]
 fn checkpoint_round_trip_preserves_due_and_rejects_impossible_state() {
@@ -120,7 +109,7 @@ fn checkpoint_round_trip_preserves_due_and_rejects_impossible_state() {
 }
 
 #[test]
-fn active_recovery_requires_fresh_bound_work_and_preserves_original_operation() {
+fn retained_result_recovery_ticket_validates_nonce_and_window_and_closes_terminal() {
     let rig = Rig::new();
     let state = rig
         .apply(
@@ -145,33 +134,29 @@ fn active_recovery_requires_fresh_bound_work_and_preserves_original_operation() 
         now,
     )
     .expect("ticket proposal");
-    let mut bad = proof(&rig, &ticket, 6, 2);
-    bad.nonce = Sha256::digest(b"old-challenge");
     assert_eq!(
-        ticket.confirm_activity(bad, sample(epoch, 7, 1002)),
+        ticket.confirm_terminal(
+            binding,
+            Sha256::digest(b"old-challenge"),
+            sample(epoch, 7, 1002),
+        ),
         Err(LivenessError::RecoveryProofMismatch)
     );
     assert_eq!(
-        ticket.confirm_activity(proof(&rig, &ticket, 6, 1), sample(epoch, 7, 1002)),
-        Err(LivenessError::NonAdvancingEvidence)
+        ticket.confirm_terminal(binding, ticket.nonce(), sample(epoch, 15, 1010)),
+        Err(LivenessError::RecoveryWindowExpired)
     );
-    let recovered = ticket
-        .confirm_activity(proof(&rig, &ticket, 6, 2), sample(epoch, 7, 1002))
-        .expect("fresh task proof");
-    assert_eq!(recovered.next.binding(), binding);
-    assert_eq!(recovered.next.dispatched_at(), state.dispatched_at());
-    assert_eq!(recovered.next.accepted_at(), state.accepted_at());
+    let closed = ticket
+        .confirm_terminal(binding, ticket.nonce(), sample(epoch, 7, 1002))
+        .expect("retained terminal result");
+    assert_eq!(closed.next.binding(), binding);
+    assert_eq!(closed.next.dispatched_at(), state.dispatched_at());
+    assert_eq!(closed.next.accepted_at(), state.accepted_at());
     assert_eq!(
-        recovered.next.next_due().expect("due").elapsed,
-        Duration::from_millis(106)
+        closed.next.phase(),
+        Phase::Closed(Closure::TerminalObserved)
     );
-    assert_eq!(recovered.next.revision(), ticket.revision() + 1);
-    assert_eq!(
-        recovered
-            .next
-            .reduce(rig.command(&recovered.next, 8, Event::CheckDue)),
-        Err(LivenessError::BindingMismatch)
-    );
+    assert_eq!(closed.next.revision(), ticket.revision() + 1);
     let mut foreign = binding;
     foreign.producer_generation = positive(2);
     assert!(
@@ -180,7 +165,7 @@ fn active_recovery_requires_fresh_bound_work_and_preserves_original_operation() 
 }
 
 #[test]
-fn interrupted_verification_never_gets_a_second_window_and_cleanup_is_not_reset() {
+fn abandoning_a_recovery_ticket_closes_immediately_as_stop_unconfirmed() {
     let rig = Rig::new();
     let checkpoint = checkpoint(&rig, &running(&rig, None), 20);
     let epoch = HostClockEpochId::generate();
@@ -200,56 +185,44 @@ fn interrupted_verification_never_gets_a_second_window_and_cleanup_is_not_reset(
     )
     .expect("decode same committed ticket");
     assert_eq!(ticket, reloaded);
+    // Same epoch before due closes immediately without waiting for the window.
+    let immediate = ticket
+        .abandon(sample(epoch, 1, 101))
+        .expect("abandon closes at once");
     assert_eq!(
-        ticket.abandon(sample(epoch, 9, 109)),
-        Err(LivenessError::RecoveryStillPending)
+        immediate.action,
+        Action::RecordUnconfirmedStop(StopReason::RecoveryUnverified)
     );
     assert_eq!(
-        ticket.confirm_activity(proof(&rig, &ticket, 10, 1), sample(epoch, 10, 110)),
-        Err(LivenessError::RecoveryWindowExpired)
+        immediate.next.phase(),
+        Phase::Closed(Closure::StopUnconfirmed(StopReason::RecoveryUnverified))
     );
+    // Cross-epoch abandonment (older worker's persisted Recovering ticket) also
+    // closes immediately as StopUnconfirmed.
     let second_epoch = HostClockEpochId::generate();
-    let stopped = reloaded
+    let closed = reloaded
         .abandon(sample(second_epoch, 0, 105))
-        .expect("interrupted verification stops");
+        .expect("interrupted verification closes at once");
     assert_eq!(
-        stopped.action,
-        Action::RequestStop(StopReason::RecoveryUnverified)
+        closed.action,
+        Action::RecordUnconfirmedStop(StopReason::RecoveryUnverified)
     );
-    let checkpoint = stopped
+    assert_eq!(
+        closed.next.phase(),
+        Phase::Closed(Closure::StopUnconfirmed(StopReason::RecoveryUnverified))
+    );
+    let closed_checkpoint = closed
         .next
         .checkpoint(sample(second_epoch, 0, 105))
-        .expect("stop checkpoint");
+        .expect("closed checkpoint");
     assert!(
         RecoveryTicket::begin(
-            checkpoint.clone(),
+            closed_checkpoint,
             ticket.binding(),
             Sha256::digest(b"second"),
             sample(second_epoch, 1, 106)
         )
         .is_err()
-    );
-    let third_epoch = HostClockEpochId::generate();
-    let rebound = checkpoint
-        .rebind_passive(ticket.binding(), sample(third_epoch, 0, 113))
-        .expect("remaining cleanup");
-    assert_eq!(
-        rebound.next.next_due().expect("cleanup").elapsed,
-        Duration::from_millis(2)
-    );
-    let checkpoint = rebound
-        .next
-        .checkpoint(sample(third_epoch, 0, 113))
-        .expect("checkpoint");
-    let closed = checkpoint
-        .rebind_passive(
-            ticket.binding(),
-            sample(HostClockEpochId::generate(), 0, 116),
-        )
-        .expect("cleanup exhausted");
-    assert_eq!(
-        closed.next.phase(),
-        Phase::Closed(Closure::StopUnconfirmed(StopReason::RecoveryUnverified))
     );
 }
 
@@ -331,35 +304,35 @@ fn recovery_does_not_extend_business_deadline_or_treat_clock_regression_as_activ
         sample(epoch, 0, 90),
     )
     .expect("ticket");
-    // The wall clock advances only 1 ms while monotonic time advances 5 ms.
-    // The already anchored business deadline still expires at monotonic 10.
-    let recovered = ticket
-        .confirm_activity(proof(&rig, &ticket, 5, 1), sample(epoch, 5, 91))
-        .expect("fresh proof")
-        .next;
+    // Business deadline expired at 100 -> abandoning records BusinessDeadlineExpired.
+    let expired = ticket
+        .abandon(sample(epoch, 10, 100))
+        .expect("business expiry closes unconfirmed");
     assert_eq!(
-        recovered.next_due().expect("business due").elapsed,
-        Duration::from_millis(10)
+        expired.action,
+        Action::RecordUnconfirmedStop(StopReason::BusinessDeadlineExpired)
     );
-    let mut command = rig.command(&recovered, 10, Event::CheckDue);
-    command.binding = binding;
-    command.now.epoch = epoch;
     assert_eq!(
-        recovered.reduce(command).expect("business expiry").action,
-        Action::RequestStop(StopReason::BusinessDeadlineExpired)
+        expired.next.phase(),
+        Phase::Closed(Closure::StopUnconfirmed(
+            StopReason::BusinessDeadlineExpired
+        ))
     );
     let unknown = ticket
         .abandon(sample(HostClockEpochId::generate(), 0, 10))
-        .expect("clock uncertainty stops verification");
+        .expect("clock uncertainty closes unconfirmed");
     assert_eq!(
         unknown.action,
-        Action::RequestStop(StopReason::RecoveryUnverified)
+        Action::RecordUnconfirmedStop(StopReason::RecoveryUnverified)
+    );
+    assert_eq!(
+        unknown.next.phase(),
+        Phase::Closed(Closure::StopUnconfirmed(StopReason::RecoveryUnverified))
     );
 }
 
 #[test]
 fn committed_recovery_kind_prevents_reissuing_a_challenge_even_with_a_new_nonce() {
-    use musteragent_execution_liveness::{ExecutionRecord, RecordMutation};
     let rig = Rig::new();
     let record: ExecutionRecord = checkpoint(&rig, &running(&rig, None), 20).into();
     let binding = new_binding(&rig);
@@ -405,22 +378,22 @@ fn committed_recovery_kind_prevents_reissuing_a_challenge_even_with_a_new_nonce(
             )
             .is_err()
     );
-    let stopped = issued
+    let closed = issued
         .reduce(
             issued.revision(),
             RecordMutation::AbandonRecovery { rebound: binding },
             sample(HostClockEpochId::generate(), 0, 101),
         )
-        .expect("interrupted ticket");
+        .expect("interrupted ticket closes at once");
     assert_eq!(
-        stopped.action,
-        Action::RequestStop(StopReason::RecoveryUnverified)
+        closed.action,
+        Action::RecordUnconfirmedStop(StopReason::RecoveryUnverified)
     );
+    assert!(closed.next.is_closed());
 }
 
 #[test]
 fn coalesced_activity_is_bounded_and_does_not_manufacture_extra_idle_time() {
-    use musteragent_execution_liveness::{ExecutionRecord, RecordMutation};
     let rig = Rig::new();
     let record: ExecutionRecord = checkpoint(&rig, &rig.running(), 0).into();
     let mut stderr = rig.observation(90, 1, 20);
@@ -461,7 +434,7 @@ fn coalesced_activity_is_bounded_and_does_not_manufacture_extra_idle_time() {
 }
 
 #[test]
-fn successor_abandons_original_recovery_without_renewing_it_or_accepting_stale_owner() {
+fn successor_abandons_original_recovery_immediately_and_rejects_stale_owner() {
     let rig = Rig::new();
     let binding = new_binding(&rig);
     let epoch = HostClockEpochId::generate();
@@ -476,29 +449,133 @@ fn successor_abandons_original_recovery_without_renewing_it_or_accepting_stale_o
     successor.owner_attempt_id = musteragent_identity::AttemptId::generate();
     successor.owner_fence =
         musteragent_identity::FencingToken::new(binding.owner_fence.get() + 1).expect("fence");
+    let closed = ticket
+        .abandon_for(successor, sample(epoch, 1, 101))
+        .expect("fenced successor closes at once");
+    assert_eq!(closed.next.binding(), successor);
     assert_eq!(
-        ticket.abandon_for(successor, sample(epoch, 1, 101)),
-        Err(LivenessError::RecoveryStillPending)
+        closed.action,
+        Action::RecordUnconfirmedStop(StopReason::RecoveryUnverified)
     );
-    let due = ticket.due().elapsed.as_millis() as u64;
-    let stopped = ticket
-        .abandon_for(
-            successor,
-            sample(epoch, due, 100 + i64::try_from(due).expect("clock")),
-        )
-        .expect("fenced successor");
-    assert_eq!(stopped.next.binding(), successor);
     assert_eq!(
-        stopped.action,
-        Action::RequestStop(StopReason::RecoveryUnverified)
+        closed.next.phase(),
+        Phase::Closed(Closure::StopUnconfirmed(StopReason::RecoveryUnverified))
     );
     let mut stale = successor;
     stale.owner_fence = binding.owner_fence;
     assert_eq!(
-        ticket.abandon_for(
-            stale,
-            sample(epoch, due, 100 + i64::try_from(due).expect("clock"))
-        ),
+        ticket.abandon_for(stale, sample(epoch, 1, 101)),
         Err(LivenessError::BindingMismatch)
+    );
+}
+
+#[test]
+fn abandon_unobserved_closes_active_draining_and_stopping_checkpoints_at_once() {
+    let rig = Rig::new();
+    let epoch = HostClockEpochId::generate();
+    let binding = new_binding(&rig);
+    let now = sample(epoch, 5, 1000);
+
+    // Starting -> Closed(StopUnconfirmed(RecoveryUnverified))
+    let starting: ExecutionRecord = checkpoint(
+        &rig,
+        &rig.admitted(support::policy(100, &[ActivitySource::Stdout]), None),
+        5,
+    )
+    .into();
+    let closed_starting = starting
+        .reduce(
+            starting.revision(),
+            RecordMutation::AbandonRecovery { rebound: binding },
+            now,
+        )
+        .expect("close starting at once");
+    assert_eq!(
+        closed_starting.action,
+        Action::RecordUnconfirmedStop(StopReason::RecoveryUnverified)
+    );
+    assert!(closed_starting.next.is_closed());
+
+    // Running -> Closed(StopUnconfirmed(RecoveryUnverified))
+    let running_rec: ExecutionRecord = checkpoint(&rig, &running(&rig, None), 20).into();
+    let closed_running = running_rec
+        .reduce(
+            running_rec.revision(),
+            RecordMutation::AbandonRecovery { rebound: binding },
+            now,
+        )
+        .expect("close running at once");
+    assert!(matches!(
+        &closed_running.next,
+        ExecutionRecord::Checkpoint(cp)
+            if cp.state().phase() == Phase::Closed(Closure::StopUnconfirmed(StopReason::RecoveryUnverified))
+    ));
+
+    // Stopping (e.g. saved by an older worker) preserves its original StopReason.
+    let stopping_state = rig
+        .apply(
+            &running(&rig, None),
+            25,
+            Event::Stop(ControlStop::UserCancelled),
+        )
+        .next;
+    let stopping_rec: ExecutionRecord = checkpoint(&rig, &stopping_state, 25).into();
+    let closed_stopping = stopping_rec
+        .reduce(
+            stopping_rec.revision(),
+            RecordMutation::AbandonRecovery { rebound: binding },
+            now,
+        )
+        .expect("close stopping at once");
+    assert_eq!(
+        closed_stopping.action,
+        Action::RecordUnconfirmedStop(StopReason::UserCancelled)
+    );
+    assert!(matches!(
+        &closed_stopping.next,
+        ExecutionRecord::Checkpoint(cp)
+            if cp.state().phase() == Phase::Closed(Closure::StopUnconfirmed(StopReason::UserCancelled))
+    ));
+
+    // Draining -> Closed(StopUnconfirmed(PostExitDrainExpired or ExecutionFailed))
+    let draining_state = rig
+        .apply(
+            &running(&rig, None),
+            20,
+            Event::ExecutionEnded {
+                observed_at: rig.at(20),
+            },
+        )
+        .next;
+    let draining_rec: ExecutionRecord = checkpoint(&rig, &draining_state, 20).into();
+    let closed_draining = draining_rec
+        .reduce(
+            draining_rec.revision(),
+            RecordMutation::AbandonRecovery { rebound: binding },
+            sample(epoch, 5, 21),
+        )
+        .expect("close draining at once");
+    assert_eq!(
+        closed_draining.action,
+        Action::RecordUnconfirmedStop(StopReason::ExecutionFailed)
+    );
+    assert!(closed_draining.next.is_closed());
+
+    // Waiting is rejected with InvalidPhase.
+    let wait = DurableWaitBinding {
+        checkpoint_sequence: RunSeq::new(1).expect("sequence"),
+        identity: Sha256::digest(b"durable-wait"),
+    };
+    let waiting_state = rig
+        .apply(&running(&rig, None), 20, Event::EnterWait(wait))
+        .next;
+    let waiting_rec: ExecutionRecord = checkpoint(&rig, &waiting_state, 20).into();
+    assert_eq!(
+        waiting_rec.reduce(
+            waiting_rec.revision(),
+            RecordMutation::AbandonRecovery { rebound: binding },
+            now
+        ),
+        Err(LivenessError::InvalidPhase)
     );
 }

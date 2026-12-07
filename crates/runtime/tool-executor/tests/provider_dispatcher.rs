@@ -452,6 +452,8 @@ fn make_invocation_fixture(
         authorized_content: Vec::new(),
         prior_tool_results: Vec::new(),
         execution_grant_proof: None,
+        request_base_bytes: None,
+        effective_max_body_bytes: None,
     };
 
     let invocation_id = InvocationId::generate();

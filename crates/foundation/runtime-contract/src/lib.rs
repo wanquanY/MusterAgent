@@ -8,6 +8,7 @@ mod error;
 pub mod execution_assignment;
 pub mod execution_claim;
 pub mod execution_liveness;
+pub mod immutable_cache;
 mod input;
 mod output;
 mod recovery;
@@ -25,7 +26,10 @@ pub use command::{
 };
 pub use error::{
     CursorRecoveryAuthority, ErrorCategory, ErrorCode, ErrorDetails, ErrorInfo,
-    OpaqueDiagnosticRef, RuntimeError, RuntimeErrorContractError,
+    OpaqueDiagnosticRef, REQUEST_TOO_LARGE_USER_MESSAGE, RuntimeError, RuntimeErrorContractError,
+};
+pub use immutable_cache::{
+    ImmutableCache, ImmutableCacheBudget, ImmutableCacheStats, ImmutableKey,
 };
 pub use input::{
     AttachmentRef, InlineInput, InlineInputError, InputContent, ModelClass, ModelClassError,

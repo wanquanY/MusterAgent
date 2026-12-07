@@ -664,9 +664,7 @@ pub(super) async fn admit_production_compaction_snapshot(
     .expect("seal production compaction Snapshot");
     super::seed_builtin_skill_instruction_content(pool, &snapshot.content.skills, now).await;
     sqlx::query(
-        "UPDATE capability.runtime_snapshots
-         SET encoded_snapshot = $1, content_hash = $2, schema_version = $4
-         WHERE runtime_snapshot_id = $3",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $2, $1, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id = $3 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version = $4, content_hash = $2, body_sha256 = $2, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id = $3",
     )
     .bind(&snapshot.encoded_content)
     .bind(snapshot.content_hash.into_bytes().to_vec())

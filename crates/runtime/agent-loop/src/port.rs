@@ -311,6 +311,9 @@ pub struct ModelFailureCommit {
     /// Provider-directed minimum delay for a replacement physical Attempt.
     /// Recovery-created failures deliberately leave this unset.
     pub retry_after_ms: Option<u64>,
+    /// Exact encoded wire body bytes rejected by the Provider (populated for
+    /// body-too-large and context-capacity failures when known).
+    pub rejected_encoded_body_bytes: Option<u64>,
     pub resolution: ModelFailureResolution,
 }
 
@@ -655,6 +658,29 @@ pub trait ToolExecutor: Send + Sync {
     }
 }
 
+/// Outcome of attempting to admit one physical model invocation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelBegin {
+    /// The invocation was durably admitted (or the Run was already cancelled).
+    Committed(DurableLoopCheckpoint),
+    /// The Run's Tool calls reached a loop bound (`code` names it): a
+    /// Tool-capable call is not admitted and nothing was written. The step
+    /// is planned again as the turn's one final call without Tools, whose
+    /// reply ends the Run.
+    ToolsClosed { code: ErrorCode },
+}
+
+impl ModelBegin {
+    /// The checkpoint a committed begin left; `None` when nothing was written.
+    #[must_use]
+    pub fn checkpoint(&self) -> Option<&DurableLoopCheckpoint> {
+        match self {
+            Self::Committed(checkpoint) => Some(checkpoint),
+            Self::ToolsClosed { .. } => None,
+        }
+    }
+}
+
 /// Atomic Application boundary for Loop checkpoints and Ledger-visible facts.
 ///
 /// Implementations must fence every mutation by the supplied AttemptContext.
@@ -734,6 +760,18 @@ pub trait AgentLoopJournal: Send + Sync {
         })
     }
 
+    /// Returns the loop-bound error code if durable Tool history has already
+    /// closed Tools for the next model step. Checking before context planning
+    /// avoids committing a Tool-capable ContextPlan for a slot that requires
+    /// [`ContextPlanMode::FinalReply`]. Journals that defer plan commit to
+    /// [`Self::begin_model_outcome`] may leave this as `Ok(None)`.
+    fn open_tool_recovery_stop(
+        &self,
+        _attempt: &AttemptContext,
+    ) -> ApplicationFuture<'_, Result<Option<ErrorCode>, LoopPortError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Checks durable cancellation in the admission commit lane. A stop that
     /// wins this boundary returns a Cancelled checkpoint without starting an
     /// invocation; callers must honor that authoritative disposition.
@@ -743,6 +781,22 @@ pub trait AgentLoopJournal: Send + Sync {
         iteration: &ModelIteration,
         recovery_capability: ProviderRecoveryCapability,
     ) -> ApplicationFuture<'_, Result<DurableLoopCheckpoint, LoopPortError>>;
+
+    /// Admits one model invocation, distinguishing a Tool-recovery loop bound
+    /// ([`ModelBegin::ToolsClosed`]) from an ordinary port error so the Loop
+    /// can plan the turn's one final call without Tools.
+    fn begin_model_outcome<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        iteration: &'a ModelIteration,
+        recovery_capability: ProviderRecoveryCapability,
+    ) -> ApplicationFuture<'a, Result<ModelBegin, LoopPortError>> {
+        Box::pin(async move {
+            self.begin_model(attempt, iteration, recovery_capability)
+                .await
+                .map(ModelBegin::Committed)
+        })
+    }
 
     /// Commits the physical dispatch marker before invoking the Provider port.
     /// If this fails the Provider must not be called.

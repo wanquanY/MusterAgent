@@ -6,6 +6,7 @@ impl DurableAgentLoop {
     pub(in crate::engine) async fn execute_activity_model_step(
         &self,
         context: ModelStepContext<'_>,
+        cache_segments: &mut super::super::cache_segments::CacheSegmentTracker,
     ) -> ModelStep {
         let identity = InvocationTelemetryContext {
             attempt: context.telemetry.clone(),
@@ -16,7 +17,7 @@ impl DurableAgentLoop {
         let started = Instant::now();
         let mut observed = None;
         let step = span
-            .instrument(self.execute_activity_model_inner(context, &mut observed))
+            .instrument(self.execute_activity_model_inner(context, &mut observed, cache_segments))
             .await;
         let (outcome, error) = match &step {
             ModelStep::Exit(AgentLoopExit::Cancelled { .. }) => (TelemetryOutcome::Cancelled, None),

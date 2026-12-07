@@ -13,6 +13,9 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextPlanContentKind {
     StructuredSummary,
+    /// The request of a context-compaction model call (its slot keeps a
+    /// resolvable `request_content_id`). The planner's own model request is
+    /// never stored; see `ModelRequestRecord`.
     ModelRequest,
     CompactionSummary,
     CompactionPartial,

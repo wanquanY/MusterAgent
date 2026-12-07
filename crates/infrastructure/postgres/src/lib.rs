@@ -68,6 +68,8 @@ mod migration;
 mod model;
 mod model_dependency_recovery;
 pub use model_dependency_recovery::PostgresModelDependencyRecoveryStore;
+mod model_image_renditions;
+pub use model_image_renditions::PostgresModelImageRenditions;
 mod numeric;
 mod privacy_erasure;
 mod privacy_erasure_admission;
@@ -136,7 +138,9 @@ pub use content::{
     ContentGcPolicy, ContentGcReport, PostgresContentCacheWatch, PostgresContentError,
     PostgresContentStore,
 };
-pub use content_blob::{INLINE_CONTENT_MAX_BYTES, PostgresTieredBlobStore};
+pub use content_blob::{
+    INLINE_CONTENT_MAX_BYTES, INLINE_CONTENT_READ_MAX_BYTES, ObservedObjectTier,
+};
 pub use context_compaction_slot::{
     ContextCompactionDispatchState, PersistedContextCompactionSlot,
     PostgresContextCompactionSlotError, PostgresContextCompactionSlotStore,
@@ -150,9 +154,10 @@ pub use conversation_catalog::{
 pub use database_runtime::{
     DEFAULT_ACQUIRE_TIMEOUT, DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT, DEFAULT_IDLE_TIMEOUT,
     DEFAULT_LOCK_TIMEOUT, DEFAULT_MAX_LIFETIME, DEFAULT_POOL_OBSERVATION_INTERVAL,
-    DEFAULT_STATEMENT_TIMEOUT, LIVENESS_PROBE_AFTER_IDLE, PREPARED_STATEMENT_CACHE_CAPACITY,
-    PostgresDatabaseRuntime, PostgresPoolConfig, PostgresPoolConfigError, PostgresPoolSnapshot,
-    PostgresTimeouts, observe_postgres_pool,
+    DEFAULT_STATEMENT_TIMEOUT, LIVENESS_PROBE_AFTER_IDLE, PLAN_CACHE_MODE,
+    PREPARED_STATEMENT_CACHE_CAPACITY, PostgresAcquireWait, PostgresDatabaseRuntime,
+    PostgresPoolClass, PostgresPoolConfig, PostgresPoolConfigError, PostgresPoolSnapshot,
+    PostgresTimeouts, SLOW_ACQUIRE_WAIT, observe_postgres_pool,
 };
 pub use discovery::PostgresFencedDiscoveryToolCommitter;
 pub use dream_evidence::{PostgresDreamEvidenceError, PostgresDreamEvidenceMaterialSource};
@@ -162,7 +167,7 @@ pub use execution_plan::PostgresExecutionPlanStore;
 pub use file_edit_commit::{PostgresFencedFileEditToolCommitter, PostgresFencedFileEditToolError};
 pub use interaction::{PostgresInteractionError, PostgresInteractionStore};
 pub use interaction_application::PostgresInteractionApplicationStore;
-pub use learning::PostgresLearningError;
+pub use learning::{CompletedOutputRepair, PostgresLearningError};
 pub use ledger::{PostgresLedgerError, PostgresLedgerStore};
 pub use loop_journal::{PostgresAgentLoopJournal, PostgresAgentLoopJournalError};
 pub use loop_policy::{PostgresExecutionPolicySource, PostgresLoopControlQueue};
@@ -190,7 +195,7 @@ pub use resource_embeddings::{
     PostgresResourceEmbeddings, ResourceEmbeddingClaim, ResourceEmbeddingModel,
 };
 pub use runtime_application::PostgresRuntimeApplicationStore;
-pub use scheduler::PostgresDispatchStore;
+pub use scheduler::{PostgresDispatchStore, PostgresWorkerMembership};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use security_audit::PostgresSecurityAuditStore as PostgresSecurityAuditTestStore;
@@ -293,6 +298,19 @@ pub use owner_schedule_tools::PostgresOwnerScheduleTools;
 
 pub use memory::NativeMemoryReconciliation;
 
+mod lock_scope;
+pub use lock_scope::{LockScope, ObjectTierOperation};
+#[cfg(any(test, feature = "test-support"))]
+pub use lock_scope::{
+    LockScopeObservation, LockScopeObserver, LockScopeViolation, observe_lock_scopes,
+};
+
+pub mod runtime_snapshot_store;
+pub use runtime_snapshot_store::{
+    SnapshotColumns, SnapshotStoreError, load_sealed_snapshot, load_snapshot_bytes,
+    sealed_snapshot_ref, sealed_snapshot_ref_of_run,
+};
+
 mod public_reactions;
 
 mod sandbox_routing;
@@ -305,7 +323,9 @@ mod listener;
 pub use listener::connect_listener;
 
 mod notification;
-pub use notification::{PostgresWakeChannel, PostgresWakeSignal, PostgresWakeSignalError};
+pub use notification::{
+    PostgresDispatchSignal, PostgresWakeChannel, PostgresWakeSignal, PostgresWakeSignalError,
+};
 
 mod extension_journal;
 pub use extension_journal::{PostgresExtensionJournal, PostgresExtensionToolHistory};

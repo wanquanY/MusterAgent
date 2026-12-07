@@ -294,6 +294,7 @@ impl ErrorClass {
             | ErrorCode::InteractionResponseInvalid
             | ErrorCode::ContentIntegrityFailed
             | ErrorCode::ModelContextExceeded
+            | ErrorCode::RequestTooLarge
             | ErrorCode::ResourceMoveCycle => Self::Validation,
             ErrorCode::ToolNotExposed => Self::Validation,
             ErrorCode::Unauthenticated => Self::Authentication,

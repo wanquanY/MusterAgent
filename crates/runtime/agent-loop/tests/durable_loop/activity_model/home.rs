@@ -208,9 +208,9 @@ impl AgentLoopJournal for Journal {
     ) -> ApplicationFuture<'_, Result<musteragent_loop::RunCompletionReadiness, LoopPortError>>
     {
         if let Some(facts) = lock(&self.tool_recovery).as_ref()
-            && let Err(error) = facts.require_permit(&self.inner)
+            && facts.open_stop(&self.inner).is_some()
         {
-            return Box::pin(async move { Err(error) });
+            return Box::pin(async { Ok(musteragent_loop::RunCompletionReadiness::Continue) });
         }
         self.inner.completion_readiness(attempt)
     }
@@ -226,15 +226,37 @@ impl AgentLoopJournal for Journal {
         let attempt = attempt.clone();
         let iteration = iteration.clone();
         Box::pin(async move {
+            match self
+                .begin_model_outcome(&attempt, &iteration, recovery)
+                .await?
+            {
+                ModelBegin::Committed(checkpoint) => Ok(checkpoint),
+                ModelBegin::ToolsClosed { code } => Err(port_error(code, false)),
+            }
+        })
+    }
+    fn begin_model_outcome<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        iteration: &'a ModelIteration,
+        recovery: musteragent_runtime_model::ProviderRecoveryCapability,
+    ) -> ApplicationFuture<'a, Result<ModelBegin, LoopPortError>> {
+        let attempt = attempt.clone();
+        let iteration = iteration.clone();
+        Box::pin(async move {
             if let Some(facts) = lock(&self.tool_recovery).as_ref() {
-                facts.require_permit(&self.inner)?;
+                if iteration.tools_closed {
+                    facts.begin_final();
+                } else if let Some(code) = facts.open_stop(&self.inner) {
+                    return Ok(ModelBegin::ToolsClosed { code });
+                }
             }
             let result = self
                 .inner
                 .begin_model(&attempt, &iteration, recovery)
                 .await?;
             self.home.begin(&iteration);
-            Ok(result)
+            Ok(ModelBegin::Committed(result))
         })
     }
     fn append_model_events(

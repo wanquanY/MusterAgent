@@ -8,6 +8,7 @@ impl DurableContextPlanner {
         plans: Arc<dyn ContextPlanStore>,
         codec: Arc<dyn ContextCodec>,
         compactor: Arc<dyn ContextCompactor>,
+        request_sizer: Arc<dyn musteragent_runtime_model::EncodedRequestSizer>,
     ) -> Self {
         let material_cache = content.material_cache();
         let mut planner = Self::from_ports(
@@ -16,6 +17,7 @@ impl DurableContextPlanner {
             plans,
             codec,
             compactor,
+            request_sizer,
         );
         planner.material_cache = material_cache;
         planner
@@ -31,6 +33,7 @@ impl DurableContextPlanner {
         plans: Arc<dyn ContextPlanStore>,
         codec: Arc<dyn ContextCodec>,
         compactor: Arc<dyn ContextCompactor>,
+        request_sizer: Arc<dyn musteragent_runtime_model::EncodedRequestSizer>,
     ) -> Self {
         Self {
             projection: None,
@@ -40,6 +43,7 @@ impl DurableContextPlanner {
             plans,
             codec,
             compactor,
+            request_sizer,
             progress: Arc::new(NoopRunProgressCoordinator),
         }
     }

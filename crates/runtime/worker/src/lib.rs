@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,22 +12,25 @@ use musteragent_ledger::ExecutionReceipt;
 use musteragent_loop::{
     AgentLoopExit, AgentLoopFailureStage, CancellationCause, DurableAgentLoop,
     DurableAttemptOutcome, DurableExecutionReceipt, DurableRunOutcome, InvocationSupervisor,
+    LeaseConfirmation,
 };
 use musteragent_run::AttemptContext;
 use musteragent_runtime_contract::{ErrorCode, InterruptionReason};
 use musteragent_scheduler::{
-    AttemptCancellationStore, AttemptControlError, AttemptControlStore, AttemptStopIntent,
-    CoordinationForcedAbortRecovery, CoordinationForcedAbortRecoveryStore,
-    CoordinationForcedAbortStore, ForcedAbortTermination, LeaseHeartbeat,
+    AttemptCancellationStore, AttemptControlError, AttemptControlStore, AttemptRegistry,
+    AttemptStopIntent, AttemptStopReader, ClaimedAttempts, CoordinationForcedAbortRecovery,
+    CoordinationForcedAbortRecoveryStore, CoordinationForcedAbortStore, ForcedAbortTermination,
+    LeaseHeartbeat,
 };
 use musteragent_telemetry::{AttemptTelemetryContext, ErrorClass, RuntimeSpan, TelemetryOutcome};
 use thiserror::Error;
-use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 mod heartbeat;
+mod start;
+mod stop;
 use heartbeat::ConfirmedLease;
 
 pub type AttemptFuture<'a> = Pin<Box<dyn Future<Output = AgentLoopExit> + Send + 'a>>;
@@ -111,9 +113,10 @@ impl AttemptExecutor for ActivityKindAttemptExecutor {
     }
 }
 
+/// Lease and shutdown policy of the runner. Concurrency is the execution
+/// capacity the Scheduler claims against (`execution_capacity`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct WorkerRunnerPolicy {
-    pub max_inflight_runs: NonZeroUsize,
     pub lease_duration: Duration,
     pub heartbeat_interval: Duration,
     pub shutdown_drain_timeout: Duration,
@@ -121,9 +124,6 @@ pub struct WorkerRunnerPolicy {
 
 impl WorkerRunnerPolicy {
     pub fn validate(self) -> Result<Self, WorkerRunnerPolicyError> {
-        if self.max_inflight_runs.get() > 10_000 {
-            return Err(WorkerRunnerPolicyError::InvalidConcurrency);
-        }
         if self.lease_duration < Duration::from_secs(1)
             || self.lease_duration > Duration::from_secs(5 * 60)
         {
@@ -148,8 +148,6 @@ impl WorkerRunnerPolicy {
 
 #[derive(Debug, Error, Copy, Clone, Eq, PartialEq)]
 pub enum WorkerRunnerPolicyError {
-    #[error("Worker concurrency exceeds the supported ceiling")]
-    InvalidConcurrency,
     #[error("Worker lease duration must be within 1 second..=5 minutes")]
     InvalidLeaseDuration,
     #[error("heartbeat must run at least three times within each lease")]
@@ -221,6 +219,7 @@ pub struct RuntimeWorkerRunner {
     coordination_aborts: Arc<dyn CoordinationForcedAbortStore>,
     executor: Arc<dyn AttemptExecutor>,
     observer: Arc<dyn WorkerRunnerObserver>,
+    stop_routing: Option<stop::StopRouting>,
 }
 
 struct RejectingCoordinationForcedAbortStore;
@@ -250,7 +249,20 @@ impl RuntimeWorkerRunner {
             coordination_aborts: Arc::new(RejectingCoordinationForcedAbortStore),
             executor,
             observer: Arc::new(NoopWorkerRunnerObserver),
+            stop_routing: None,
         })
+    }
+
+    /// Multi-Worker homes: register every executing Attempt so a stop hint
+    /// reaches it at once; `reader` confirms the stop under the fence.
+    #[must_use]
+    pub fn with_stop_routing(
+        mut self,
+        registry: AttemptRegistry,
+        reader: Arc<dyn AttemptStopReader>,
+    ) -> Self {
+        self.stop_routing = Some(stop::StopRouting { registry, reader });
+        self
     }
 
     /// Installs the Runtime-home persistence boundary that atomically fences
@@ -272,17 +284,19 @@ impl RuntimeWorkerRunner {
         self
     }
 
+    /// Executes claimed Attempts until shutdown. Every Attempt arrives with
+    /// the execution permit the Scheduler claimed it under and keeps it until
+    /// it finishes, so concurrency never exceeds the execution capacity.
     pub async fn run(
         &self,
-        mut dispatch_rx: mpsc::Receiver<ExecutionReceipt>,
+        mut claimed: ClaimedAttempts,
         cancellation: CancellationToken,
     ) -> Result<(), WorkerRunnerError> {
-        let permits = Arc::new(Semaphore::new(self.policy.max_inflight_runs.get()));
         let attempts_cancel = cancellation.child_token();
         let mut attempts = JoinSet::new();
         let mut queue_open = true;
 
-        let mut outcome = 'supervision: loop {
+        let mut outcome = loop {
             tokio::select! {
                 biased;
                 () = cancellation.cancelled() => break Ok(()),
@@ -293,8 +307,8 @@ impl RuntimeWorkerRunner {
                         _ => break Err(WorkerRunnerError::AttemptTaskLost),
                     }
                 }
-                receipt = dispatch_rx.recv(), if queue_open => {
-                    let Some(receipt) = receipt else {
+                attempt = claimed.recv(), if queue_open => {
+                    let Some(attempt) = attempt else {
                         queue_open = false;
                         if cancellation.is_cancelled() {
                             break Ok(());
@@ -305,16 +319,11 @@ impl RuntimeWorkerRunner {
                         continue;
                     };
                     self.observer.dispatch_dequeued();
-                    let permit = tokio::select! {
-                        biased;
-                        () = cancellation.cancelled() => break 'supervision Ok(()),
-                        permit = Arc::clone(&permits).acquire_owned() => {
-                            match permit {
-                                Ok(permit) => permit,
-                                Err(_) => break 'supervision Err(WorkerRunnerError::SupervisorClosed),
-                            }
-                        }
-                    };
+                    let (receipt, permit) = attempt.into_parts();
+                    let stops = self
+                        .stop_routing
+                        .as_ref()
+                        .map(|routing| routing.register(receipt.fence.run_id));
                     let executor = Arc::clone(&self.executor);
                     let controls = Arc::clone(&self.controls);
                     let cancellations = Arc::clone(&self.cancellations);
@@ -338,6 +347,7 @@ impl RuntimeWorkerRunner {
                             policy,
                             receipt,
                             child_cancel,
+                            stops,
                         ).await;
                         let observation = observation(&exit, retry, started_at.elapsed());
                         if observation.attempt_outcome == TelemetryOutcome::Error {
@@ -642,6 +652,7 @@ const fn interaction_outcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_attempt(
     executor: Arc<dyn AttemptExecutor>,
     controls: Arc<dyn AttemptControlStore>,
@@ -650,61 +661,15 @@ async fn run_attempt(
     policy: WorkerRunnerPolicy,
     receipt: ExecutionReceipt,
     process_cancellation: CancellationToken,
+    stops: Option<stop::RoutedStops>,
 ) -> AgentLoopExit {
-    let mut attempt = attempt_context(&receipt);
+    let attempt = attempt_context(&receipt);
     let telemetry = (*receipt.telemetry).clone();
     let fence = receipt.fence;
-    let supervisor = InvocationSupervisor::new();
-    let initial_heartbeat_started = Instant::now();
-    let initial_heartbeat = tokio::select! {
-        biased;
-        () = process_cancellation.cancelled() => {
-            return surrender_after_save_point(&controls, &fence).await;
-        }
-        heartbeat = controls.heartbeat(&fence, policy.lease_duration) => heartbeat,
-    };
-    let (initial_stop_intent, mut confirmed_lease) = match initial_heartbeat {
-        Ok(heartbeat) => {
-            let Ok(lease) = ConfirmedLease::observe(
-                &heartbeat,
-                initial_heartbeat_started,
-                policy.heartbeat_interval,
-            ) else {
-                return AgentLoopExit::Interrupted {
-                    cause: CancellationCause::LeaseLost,
-                };
-            };
-            let stop_intent = heartbeat.stop_intent;
-            attempt.lease_expires_at = heartbeat.lease_expires_at;
-            tracing::info!(
-                name: "runtime.worker.start.stage",
-                run_id = fence.run_id.to_string().as_str(),
-                worker.start.stage = "lease_confirmed",
-                worker.start.elapsed_us =
-                    u64::try_from(initial_heartbeat_started.elapsed().as_micros())
-                        .unwrap_or(u64::MAX)
-            );
-            if let Some(intent) = stop_intent {
-                supervisor.cancel_with(stop_intent_cause(intent));
-            }
-            (stop_intent, lease)
-        }
-        Err(
-            AttemptControlError::LeaseLost
-            | AttemptControlError::DatabaseUnavailable
-            | AttemptControlError::ContractViolation,
-        ) => {
-            return AgentLoopExit::Interrupted {
-                cause: CancellationCause::LeaseLost,
-            };
-        }
-    };
-    if matches!(
-        initial_stop_intent,
-        Some(AttemptStopIntent::UserCancellation)
-    ) {
-        return finalize_initial_user_cancellation(&cancellations, &attempt).await;
-    }
+    let (supervisor, confirmation) = InvocationSupervisor::awaiting_lease_confirmation();
+    // The claim just created the lease. The first heartbeat confirms it and
+    // reads any stop intent while the Attempt performs its read-only start;
+    // the Attempt commits nothing until the confirmation opens its gate.
     let mut execution = executor.execute(
         DispatchedAttempt {
             context: attempt.clone(),
@@ -713,6 +678,25 @@ async fn run_attempt(
         telemetry,
         supervisor.clone(),
     );
+    let (initial_stop_intent, mut confirmed_lease) = match start::confirm_while_reading(
+        &mut execution,
+        confirmation,
+        &supervisor,
+        &controls,
+        &cancellations,
+        &attempt,
+        &fence,
+        policy,
+        &process_cancellation,
+    )
+    .await
+    {
+        start::StartOutcome::Running {
+            stop_intent,
+            confirmed_lease,
+        } => (stop_intent, confirmed_lease),
+        start::StartOutcome::Exit(exit) => return exit,
+    };
     let mut heartbeat = tokio::time::interval(policy.heartbeat_interval);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     heartbeat.tick().await;
@@ -746,7 +730,7 @@ async fn run_attempt(
                         cause: CancellationCause::SystemShutdown,
                     }
                 ) {
-                    surrender_after_save_point(&controls, &fence).await
+                    surrender_after_save_point(&controls, &fence, CancellationCause::SystemShutdown).await
                 } else {
                     exit
                 };
@@ -767,6 +751,19 @@ async fn run_attempt(
                 }
                 return exit;
             },
+            intent = stop::routed(stops.as_ref(), &fence) => {
+                return stop::stop_execution(
+                    intent,
+                    &mut execution,
+                    &supervisor,
+                    &controls,
+                    &coordination_aborts,
+                    &fence,
+                    policy,
+                    confirmed_lease,
+                )
+                .await;
+            }
             heartbeat_result = confirmed_lease.renew_at_interval(
                 &mut heartbeat, controls.as_ref(), &fence, policy.lease_duration
             ) => {
@@ -775,28 +772,17 @@ async fn run_attempt(
                         stop_intent: Some(intent),
                         ..
                     }) => {
-                        let cause = stop_intent_cause(intent);
-                        supervisor.cancel_with(cause);
-                        return match intent {
-                            AttemptStopIntent::UserCancellation => {
-                                drain_cancelled_execution(
-                                    &mut execution,
-                                    policy.shutdown_drain_timeout,
-                                    cause,
-                                ).await
-                            }
-                            intent @ AttemptStopIntent::CoordinationInterrupt { .. } => {
-                                finish_coordination_interrupt(
-                                    &mut execution,
-                                    &controls,
-                                    &coordination_aborts,
-                                    &fence,
-                                    policy,
-                                    intent,
-                                    confirmed_lease,
-                                ).await
-                            }
-                        };
+                        return stop::stop_execution(
+                            intent,
+                            &mut execution,
+                            &supervisor,
+                            &controls,
+                            &coordination_aborts,
+                            &fence,
+                            policy,
+                            confirmed_lease,
+                        )
+                        .await;
                     }
                     Ok(LeaseHeartbeat {
                         stop_intent: None,
@@ -1048,17 +1034,20 @@ fn attempt_context_from_fence(fence: &musteragent_ledger::AttemptFence) -> Attem
     }
 }
 
+/// Relinquishes an Attempt whose execution stopped at a durable save point
+/// without settling its Run: process shutdown, or a user stop the Attempt did
+/// not commit itself. The lease becomes recoverable at once; the Scheduler's
+/// recovery appends the abandonment and settles the Run.
 async fn surrender_after_save_point(
     controls: &Arc<dyn AttemptControlStore>,
     fence: &musteragent_ledger::AttemptFence,
+    cause: CancellationCause,
 ) -> AgentLoopExit {
     match controls
         .surrender(fence, InterruptionReason::SystemShutdown)
         .await
     {
-        Ok(()) => AgentLoopExit::Interrupted {
-            cause: CancellationCause::SystemShutdown,
-        },
+        Ok(()) => AgentLoopExit::Interrupted { cause },
         Err(AttemptControlError::LeaseLost) => AgentLoopExit::Interrupted {
             cause: CancellationCause::LeaseLost,
         },
@@ -1066,11 +1055,10 @@ async fn surrender_after_save_point(
             tracing::warn!(
                 run_id = %fence.run_id,
                 attempt_id = %fence.attempt_id,
-                "could not surrender shutdown Attempt; lease expiry remains recovery authority"
+                ?cause,
+                "could not surrender the stopped Attempt; lease expiry remains recovery authority"
             );
-            AgentLoopExit::Interrupted {
-                cause: CancellationCause::SystemShutdown,
-            }
+            AgentLoopExit::Interrupted { cause }
         }
     }
 }
@@ -1091,8 +1079,6 @@ fn attempt_context(receipt: &ExecutionReceipt) -> AttemptContext {
 pub enum WorkerRunnerError {
     #[error("Scheduler dispatch queue closed before process shutdown")]
     DispatchQueueClosed,
-    #[error("Worker task supervisor closed unexpectedly")]
-    SupervisorClosed,
     #[error("an Attempt task panicked or was cancelled outside supervision")]
     AttemptTaskLost,
 }
@@ -1105,7 +1091,9 @@ impl From<tokio::task::JoinError> for WorkerRunnerError {
 
 #[cfg(test)]
 mod tests {
+    mod heartbeat_overlap;
     mod heartbeat_regression;
+    mod routed_stop;
     mod shutdown_regression;
     use std::future::pending;
     use std::sync::Mutex;
@@ -1338,7 +1326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initial_user_cancellation_is_committed_without_constructing_execution() {
+    async fn initial_user_cancellation_is_committed_without_running_unconfirmed_execution() {
         let causes = Arc::new(Mutex::new(Vec::new()));
         let cancellations = Arc::new(RecordingCancellationStore::default());
         let runner = RuntimeWorkerRunner::new(
@@ -1352,8 +1340,7 @@ mod tests {
             }),
         )
         .expect("runner");
-        let (tx, rx) = mpsc::channel(1);
-        tx.send(receipt()).await.expect("dispatch");
+        let (tx, rx) = claimed(1, [receipt()]);
         drop(tx);
         assert_eq!(
             runner.run(rx, CancellationToken::new()).await,
@@ -1381,8 +1368,7 @@ mod tests {
             }),
         )
         .expect("runner");
-        let (tx, rx) = mpsc::channel(1);
-        tx.send(receipt()).await.expect("dispatch");
+        let (tx, rx) = claimed(1, [receipt()]);
         drop(tx);
         assert_eq!(
             runner.run(rx, CancellationToken::new()).await,
@@ -1403,7 +1389,7 @@ mod tests {
             Arc::new(NonCooperativeExecutor),
         )
         .expect("runner");
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = claimed(1, []);
         drop(tx);
 
         assert_eq!(
@@ -1424,7 +1410,7 @@ mod tests {
                 )
                 .expect("runner"),
             );
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = claimed(1, []);
             let cancellation = CancellationToken::new();
             let runner_cancellation = cancellation.clone();
             let task = tokio::spawn(async move { runner.run(rx, runner_cancellation).await });
@@ -1552,8 +1538,7 @@ mod tests {
             )
             .expect("runner"),
         );
-        let (tx, rx) = mpsc::channel(1);
-        tx.send(receipt()).await.expect("dispatch");
+        let (_scheduler, rx) = claimed(1, [receipt()]);
         let cancellation = CancellationToken::new();
         let runner_cancellation = cancellation.clone();
         let task = tokio::spawn(async move { runner.run(rx, runner_cancellation).await });
@@ -1584,6 +1569,7 @@ mod tests {
                 },
                 receipt(),
                 CancellationToken::new(),
+                None,
             ),
         )
         .await
@@ -1627,6 +1613,7 @@ mod tests {
                 },
                 claimed,
                 CancellationToken::new(),
+                None,
             ),
         )
         .await
@@ -1685,8 +1672,7 @@ mod tests {
             )
             .expect("runner"),
         );
-        let (tx, rx) = mpsc::channel(1);
-        tx.send(receipt()).await.expect("dispatch");
+        let (_scheduler, rx) = claimed(1, [receipt()]);
         let cancellation = CancellationToken::new();
         let child = cancellation.clone();
         let task = tokio::spawn(async move { runner.run(rx, child).await });
@@ -1804,9 +1790,28 @@ mod tests {
         );
     }
 
+    /// A claim queue already holding `receipts`; the returned capacity stands
+    /// in for the Scheduler, and dropping it closes the queue.
+    fn claimed(
+        slots: usize,
+        receipts: impl IntoIterator<Item = ExecutionReceipt>,
+    ) -> (musteragent_scheduler::ExecutionCapacity, ClaimedAttempts) {
+        let (capacity, attempts) = musteragent_scheduler::execution_capacity(
+            std::num::NonZeroUsize::new(slots).expect("slots"),
+        )
+        .expect("capacity");
+        for receipt in receipts {
+            capacity
+                .try_acquire()
+                .expect("open queue")
+                .expect("free permit")
+                .hand_over(receipt);
+        }
+        (capacity, attempts)
+    }
+
     fn policy() -> WorkerRunnerPolicy {
         WorkerRunnerPolicy {
-            max_inflight_runs: NonZeroUsize::new(2).expect("nonzero"),
             lease_duration: Duration::from_secs(1),
             heartbeat_interval: Duration::from_millis(100),
             shutdown_drain_timeout: Duration::from_secs(1),

@@ -1,6 +1,7 @@
 //! Public immutable release material uses an explicit non-tenant partition of
 //! the original bounded cache. It cannot collide with user Content or retain
-//! account/Agent authorization decisions.
+//! account/Agent authorization decisions, and no tenant's erasure discards or
+//! fences it: its key is a digest of every dependency and it belongs to no one.
 use super::*;
 
 impl VerifiedContentCache {
@@ -12,9 +13,12 @@ impl VerifiedContentCache {
         digest: Sha256,
     ) -> Result<Option<Arc<T>>, ContentCacheError> {
         let key = public_key::<T>(purpose, digest)?;
-        match self.lock()?.get(&key) {
+        let Some(entries) = &self.entries else {
+            return Ok(None);
+        };
+        match entries.get(&key).as_deref() {
             None => Ok(None),
-            Some(CacheValue::Material(value)) => value
+            Some(CacheValue::Material(value)) => Arc::clone(value)
                 .downcast::<T>()
                 .map(Some)
                 .map_err(|_| ContentStoreError::Invariant.into()),
@@ -26,7 +30,6 @@ impl VerifiedContentCache {
     /// source membership before constructing this derived public material.
     pub fn publish_public_release_material<T: RetainedContentMaterial>(
         &self,
-        generation: &ContentCacheGeneration,
         purpose: &'static str,
         digest: Sha256,
         value: T,
@@ -37,22 +40,14 @@ impl VerifiedContentCache {
             .checked_add(ENTRY_OVERHEAD_BYTES)
             .ok_or(ContentStoreError::TooLarge)?;
         let value = Arc::new(value);
-        let mut state = self.lock()?;
-        if !Arc::ptr_eq(&state.generation, &generation.0) {
-            return Err(ContentCacheError::Invalidated);
-        }
-        if !self.admits(&state, weight) {
+        let Some(entries) = &self.entries else {
             return Ok(value);
-        }
-        let retained = state.publish(
-            key,
-            CacheValue::Material(value),
-            weight,
-            self.max_entries,
-            self.max_bytes,
-        )?;
-        match retained {
-            CacheValue::Material(value) => value
+        };
+        match entries
+            .insert(key, CacheValue::Material(value), weight)
+            .as_ref()
+        {
+            CacheValue::Material(value) => Arc::clone(value)
                 .downcast::<T>()
                 .map_err(|_| ContentStoreError::Invariant.into()),
             CacheValue::Bytes(_) => Err(ContentStoreError::Invariant.into()),
@@ -69,6 +64,7 @@ impl VerifiedContentCache {
             .await
     }
 }
+
 fn public_key<T: RetainedContentMaterial>(
     purpose: &'static str,
     digest: Sha256,

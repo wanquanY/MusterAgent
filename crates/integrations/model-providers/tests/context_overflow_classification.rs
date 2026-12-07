@@ -186,3 +186,48 @@ fn terminal_stop_reason_classification_stays_unchanged() {
         None
     );
 }
+
+#[test]
+fn in_stream_413_and_request_too_large_classify_as_request_too_large_not_token_overflow() {
+    // Anthropic in-stream request_too_large error event.
+    let anthropic = replay(
+        ApiFormat::AnthropicMessages,
+        r#"{"event":"error","data":{"type":"error","error":{"type":"request_too_large","message":"Request exceeds maximum size"}}}"#,
+    );
+    assert_eq!(
+        response_error(&anthropic),
+        (
+            ProviderErrorKind::InvalidRequest,
+            ProviderErrorCode::RequestTooLarge,
+            false
+        )
+    );
+
+    // OpenAI Responses in-stream request_too_large error event.
+    let responses = replay(
+        ApiFormat::OpenAiResponses,
+        r#"{"event":"error","data":{"type":"error","error":{"code":"request_too_large","message":"Request entity too large"}}}"#,
+    );
+    assert_eq!(
+        response_error(&responses),
+        (
+            ProviderErrorKind::InvalidRequest,
+            ProviderErrorCode::RequestTooLarge,
+            false
+        )
+    );
+
+    // OpenAI Chat in-stream status 413 error event.
+    let chat = replay(
+        ApiFormat::OpenAiChatCompletions,
+        r#"{"data":{"error":{"status":413,"message":"Payload Too Large"}}}"#,
+    );
+    assert_eq!(
+        response_error(&chat),
+        (
+            ProviderErrorKind::InvalidRequest,
+            ProviderErrorCode::RequestTooLarge,
+            false
+        )
+    );
+}

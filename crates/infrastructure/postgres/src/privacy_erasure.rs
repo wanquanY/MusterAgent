@@ -507,6 +507,68 @@ impl PostgresPrivacyErasureStore {
         transaction.commit().await?;
         Ok(jobs)
     }
+
+    async fn append_derived_rendition_roots(
+        &self,
+        tenant_id: TenantId,
+        roots: &mut Vec<musteragent_runtime_contract::ResourceRef>,
+    ) -> Result<(), PostgresPrivacyErasureError> {
+        use musteragent_content_ref::{ContentRef, MediaType};
+        use musteragent_identity::ContentId;
+        use musteragent_runtime_contract::ResourceRef;
+
+        let mut existing_ids = std::collections::BTreeSet::new();
+        let mut source_ids = Vec::new();
+        for root in roots.iter() {
+            if let ResourceRef::Content(content) = root
+                && existing_ids.insert(content.content_id)
+            {
+                source_ids.push(content.content_id.into_uuid());
+            }
+        }
+        if source_ids.is_empty() {
+            return Ok(());
+        }
+        let rows = sqlx::query(
+            "SELECT DISTINCT c.content_id, c.media_type,
+                    c.byte_length::text AS byte_length, c.content_hash
+             FROM artifact.model_image_renditions AS r
+             JOIN artifact.content_refs AS c
+               ON c.tenant_id = r.tenant_id
+              AND c.content_id = COALESCE(r.rendition_content_id, r.quarantined_rendition_content_id)
+             WHERE r.tenant_id = $1
+               AND r.source_content_id = ANY($2::uuid[])
+               AND COALESCE(r.rendition_content_id, r.quarantined_rendition_content_id) IS NOT NULL
+               AND COALESCE(r.rendition_content_id, r.quarantined_rendition_content_id) <> r.source_content_id
+             ORDER BY c.content_id",
+        )
+        .bind(tenant_id.into_uuid())
+        .bind(&source_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &rows {
+            let content_id = ContentId::from_uuid(row.try_get("content_id")?)
+                .map_err(|_| PostgresPrivacyErasureError::CorruptState("rendition content id"))?;
+            if !existing_ids.insert(content_id) {
+                continue;
+            }
+            let media_type = MediaType::new(row.try_get::<String, _>("media_type")?)
+                .map_err(|_| PostgresPrivacyErasureError::CorruptState("rendition media type"))?;
+            let byte_length = row
+                .try_get::<String, _>("byte_length")?
+                .parse()
+                .map_err(|_| PostgresPrivacyErasureError::CorruptState("rendition byte length"))?;
+            let sha256 = Sha256::from_bytes(row.try_get::<Vec<u8>, _>("content_hash")?)
+                .map_err(|_| PostgresPrivacyErasureError::CorruptState("rendition content hash"))?;
+            roots.push(ResourceRef::Content(ContentRef {
+                content_id,
+                media_type,
+                byte_length,
+                sha256,
+            }));
+        }
+        Ok(())
+    }
 }
 
 impl ErasureJobStore for PostgresPrivacyErasureStore {
@@ -528,7 +590,12 @@ impl ErasureJobStore for PostgresPrivacyErasureStore {
         '_,
         Result<Vec<musteragent_runtime_contract::ResourceRef>, Self::Error>,
     > {
-        Box::pin(self.work_item_execution_roots(tenant_id, plan))
+        Box::pin(async move {
+            let mut roots = self.work_item_execution_roots(tenant_id, plan).await?;
+            self.append_derived_rendition_roots(tenant_id, &mut roots)
+                .await?;
+            Ok(roots)
+        })
     }
 
     fn create(
@@ -834,7 +901,33 @@ async fn require_completed_content_ciphertext_erased(
     .bind(receipt.erasure_job_id.into_uuid())
     .fetch_one(&mut *transaction)
     .await?;
-    if pending != 0 || recoverable_content_roots != 0 {
+    // Derived model image renditions are derived personal data and must also be
+    // tombstoned and stripped of physical storage locators before completion.
+    let recoverable_derived_renditions: i64 = sqlx::query_scalar(
+        "SELECT count(*)
+         FROM privacy_erasure.root_resources AS root
+         JOIN artifact.model_image_renditions AS rendition
+           ON rendition.tenant_id = root.tenant_id
+          AND rendition.source_content_id = root.content_id
+          AND COALESCE(rendition.rendition_content_id, rendition.quarantined_rendition_content_id) IS NOT NULL
+          AND COALESCE(rendition.rendition_content_id, rendition.quarantined_rendition_content_id) <> root.content_id
+         JOIN artifact.content_refs AS content
+           ON content.tenant_id = rendition.tenant_id
+          AND content.content_id = COALESCE(rendition.rendition_content_id, rendition.quarantined_rendition_content_id)
+         WHERE root.tenant_id = $1
+           AND root.erasure_job_id = $2
+           AND root.resource_kind = 7
+           AND (
+               content.state <> 3
+               OR content.storage_ref IS NOT NULL
+               OR content.storage_ref_protected IS NOT NULL
+           )",
+    )
+    .bind(receipt.tenant_id.into_uuid())
+    .bind(receipt.erasure_job_id.into_uuid())
+    .fetch_one(&mut *transaction)
+    .await?;
+    if pending != 0 || recoverable_content_roots != 0 || recoverable_derived_renditions != 0 {
         return Err(PostgresPrivacyErasureError::ContentCiphertextNotErased);
     }
     Ok(())

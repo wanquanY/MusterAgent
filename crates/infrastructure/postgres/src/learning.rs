@@ -15,9 +15,8 @@ use musteragent_runtime_memory::{
     ClaimedDreamJob, ClaimedTerminalRunLearning, DreamJobCreationDisposition, DreamLearningInput,
     LearningPersistenceDisposition, LearningWorkerFailureClass, LearningWorkflowStore,
     PendingDreamSchedule, RunLearningEvidenceSource, TerminalRunLearningInput,
-    automatic_dream_collection_id, dream_maintenance_run_id,
+    automatic_dream_collection_id,
 };
-use musteragent_runtime_snapshot::SnapshotCodec as _;
 use sqlx::Row as _;
 use thiserror::Error;
 use uuid::Uuid;
@@ -25,11 +24,13 @@ use uuid::Uuid;
 use crate::PostgresMemoryEvolutionStore;
 use crate::memory::{PostgresMemoryEvolutionError, propose_transaction};
 
+mod completed_output_repair;
+pub use completed_output_repair::CompletedOutputRepair;
+
 const COMPLETED_OUTPUT_RECOVERY_ACTIVE: &str =
     "musteragent.legacy.dream.completed-output-recovery@1";
 const COMPLETED_OUTPUT_RECOVERY_FAILED: &str =
     "musteragent.legacy.dream.completed-output-recovery-failed@1";
-const DREAM_SUBMISSION_WIRE_NAME: &str = "submit_experience_candidates";
 const LAST_MANUAL_REQUEST_GENERATION_SQL: &str =
     "SELECT COALESCE(max(manual_request_generation)::text, '0')
      FROM evolution.dream_jobs
@@ -425,37 +426,38 @@ impl LearningWorkflowStore for PostgresMemoryEvolutionStore {
             .bind(now.unix_millis())
             .execute(&mut *tx)
             .await?;
-            let id: Option<Uuid> = sqlx::query_scalar(
-                "SELECT dream_job_id FROM evolution.dream_jobs
+            // A failed Dream whose completed output the repair sweep proved
+            // (`completed_output_repair`) is reclaimed once, in claim order.
+            // The literal code keeps the partial index of migration 0008
+            // usable for every plan.
+            let candidate: Option<(Uuid, i16)> = sqlx::query_as(
+                "SELECT dream_job_id, status FROM evolution.dream_jobs
                  WHERE (status=1 AND available_at_ms <= $1 AND retry_count < 10)
                     OR (status=2 AND lease_expires_at_ms <= $1 AND retry_count < 9)
+                    OR (status=4
+                        AND last_error_code='musteragent.dream.completed-output-recoverable@1')
                  ORDER BY available_at_ms,dream_job_id FOR UPDATE SKIP LOCKED LIMIT 1",
             )
             .bind(now.unix_millis())
             .fetch_optional(&mut *tx)
             .await?;
-            let (id, completed_output_recovery) = match id {
-                Some(id) => (id, false),
-                None => match recoverable_completed_dream_job(&mut tx).await? {
-                    Some(id) => (id, true),
-                    None => {
-                        tx.rollback().await?;
-                        return Ok(None);
-                    }
-                },
+            let Some((id, status)) = candidate else {
+                tx.rollback().await?;
+                return Ok(None);
             };
+            let completed_output_recovery = status == 4;
             let updated = if completed_output_recovery {
                 sqlx::query(
                     "UPDATE evolution.dream_jobs
                      SET status=2,lease_owner=$2,lease_expires_at_ms=$3,
                          last_error_code=$4
-                     WHERE dream_job_id=$1 AND status=4
-                       AND last_error_code='musteragent.legacy.dream.contract-invalid@1'",
+                     WHERE dream_job_id=$1 AND status=4 AND last_error_code=$5",
                 )
                 .bind(id)
                 .bind(&worker_id)
                 .bind(lease_expires_at.unix_millis())
                 .bind(COMPLETED_OUTPUT_RECOVERY_ACTIVE)
+                .bind(completed_output_repair::RECOVERABLE)
                 .execute(&mut *tx)
                 .await?
             } else {
@@ -618,8 +620,7 @@ impl LearningWorkflowStore for PostgresMemoryEvolutionStore {
             let updated = sqlx::query(
                 "UPDATE evolution.dream_jobs
                  SET status=CASE WHEN last_error_code=$5 THEN 4 ELSE 1 END,
-                     last_error_code=CASE WHEN last_error_code=$5
-                         THEN 'musteragent.legacy.dream.contract-invalid@1' ELSE NULL END,
+                     last_error_code=CASE WHEN last_error_code=$5 THEN $6 ELSE NULL END,
                      available_at_ms=$4,lease_owner=NULL,lease_expires_at_ms=NULL
                  WHERE dream_job_id=$1 AND status=2 AND lease_owner=$2
                    AND lease_expires_at_ms=$3 AND lease_expires_at_ms >= $4",
@@ -629,6 +630,9 @@ impl LearningWorkflowStore for PostgresMemoryEvolutionStore {
             .bind(claimed.lease_expires_at.unix_millis())
             .bind(suspended_at.unix_millis())
             .bind(COMPLETED_OUTPUT_RECOVERY_ACTIVE)
+            // A suspended recovery keeps its proven output and is reclaimed
+            // when learning resumes.
+            .bind(completed_output_repair::RECOVERABLE)
             .execute(&self.pool)
             .await?;
             if updated.rows_affected() != 1 {
@@ -637,50 +641,6 @@ impl LearningWorkflowStore for PostgresMemoryEvolutionStore {
             Ok(LearningPersistenceDisposition::Applied)
         })
     }
-}
-
-/// Finds a failed Dream whose deterministic Maintenance Run and accepted Tool
-/// output are already terminal. The returned Job can be reclaimed once to
-/// finish validation/publication without issuing another Provider request.
-async fn recoverable_completed_dream_job(
-    transaction: &mut sqlx::PgConnection,
-) -> Result<Option<Uuid>, PostgresLearningError> {
-    let candidates: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT dream_job_id FROM evolution.dream_jobs
-         WHERE status = 4
-           AND last_error_code = 'musteragent.legacy.dream.contract-invalid@1'
-         ORDER BY available_at_ms, dream_job_id
-         FOR UPDATE SKIP LOCKED
-         LIMIT 32",
-    )
-    .fetch_all(&mut *transaction)
-    .await?;
-    for candidate in candidates {
-        let dream_job_id =
-            DreamJobId::from_uuid(candidate).map_err(|_| PostgresLearningError::Corrupt)?;
-        let run_id =
-            dream_maintenance_run_id(dream_job_id).map_err(|_| PostgresLearningError::Corrupt)?;
-        let has_completed_output: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                 SELECT 1
-                 FROM runtime.runs AS run
-                 JOIN runtime.pending_tool_calls AS pending
-                   ON pending.run_id = run.run_id
-                 WHERE run.run_id = $1 AND run.activity_kind = 5 AND run.status = 5
-                   AND pending.completed_at_ms IS NOT NULL
-                   AND pending.wire_name = $2
-                   AND pending.result_content_id IS NOT NULL
-             )",
-        )
-        .bind(run_id.into_uuid())
-        .bind(DREAM_SUBMISSION_WIRE_NAME)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if has_completed_output {
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(None)
 }
 
 impl RunLearningEvidenceSource for PostgresMemoryEvolutionStore {
@@ -1069,23 +1029,24 @@ async fn load_postgres_run_snapshot(
     pool: &sqlx::PgPool,
     tenant_id: TenantId,
     run_id: Uuid,
-) -> Result<musteragent_runtime_snapshot::RuntimeSnapshotContent, PostgresLearningError> {
-    let row = sqlx::query(
-        "SELECT encoded_snapshot,content_hash FROM capability.runtime_snapshots
-         WHERE tenant_id=$1 AND run_id=$2",
-    )
-    .bind(tenant_id.into_uuid())
-    .bind(run_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(PostgresLearningError::InvalidEvidence)?;
-    let bytes: Vec<u8> = row.try_get("encoded_snapshot")?;
-    if Sha256::digest(&bytes) != parse_hash(row.try_get("content_hash")?)? {
-        return Err(PostgresLearningError::InvalidEvidence);
-    }
-    ProtobufSnapshotCodec
-        .decode_content(&bytes)
-        .map_err(|_| PostgresLearningError::InvalidEvidence)
+) -> Result<
+    std::sync::Arc<musteragent_runtime_snapshot::RuntimeSnapshotContent>,
+    PostgresLearningError,
+> {
+    let evidence = |error: crate::SnapshotStoreError| match error {
+        crate::SnapshotStoreError::Database(error) => PostgresLearningError::from(error),
+        _ => PostgresLearningError::InvalidEvidence,
+    };
+    let mut connection = pool.acquire().await?;
+    let run_id = musteragent_identity::RunId::from_uuid(run_id)
+        .map_err(|_| PostgresLearningError::InvalidEvidence)?;
+    let reference = crate::sealed_snapshot_ref_of_run(&mut connection, tenant_id, run_id)
+        .await
+        .map_err(evidence)?;
+    crate::load_sealed_snapshot(&mut connection, &ProtobufSnapshotCodec, reference)
+        .await
+        .map(|sealed| sealed.shared_content())
+        .map_err(evidence)
 }
 
 async fn record_signal_transaction(

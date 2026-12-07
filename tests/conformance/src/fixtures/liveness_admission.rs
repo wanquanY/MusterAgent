@@ -80,7 +80,89 @@ async fn fixture_inner(
     let route = context_snapshot::snapshot_content(context.run_id, reference.clone())
         .model
         .route;
-    let snapshot = source_selection::isolated_snapshot(content, context, route).await;
+    let mut snapshot = source_selection::isolated_snapshot(content, context, route).await;
+    if let Some(requested) = tool_key {
+        let present = snapshot.content.tools.iter().any(|tool| {
+            if requested.contains('@') {
+                tool.manifest.key.as_str() == requested
+            } else {
+                tool.manifest.key.logical_key() == requested
+            }
+        });
+        if !present {
+            let definition = musteragent_tool::BuiltinToolCatalog::load_cloud()
+                .expect("cloud catalog")
+                .definitions()
+                .iter()
+                .chain(
+                    musteragent_tool::BuiltinToolCatalog::load_device()
+                        .expect("device catalog")
+                        .definitions()
+                        .iter(),
+                )
+                .find(|definition| {
+                    if requested.contains('@') {
+                        definition.key.as_str() == requested
+                    } else {
+                        definition.key.logical_key() == requested
+                    }
+                })
+                .expect("requested builtin tool")
+                .clone();
+            let provider_id = if let Some(existing) = snapshot
+                .content
+                .capabilities
+                .iter()
+                .find(|existing| existing.key.as_str() == definition.capability_key.as_str())
+            {
+                existing.provider_id
+            } else {
+                let provider_id = musteragent_identity::CapabilityProviderId::generate();
+                let mut allowed_scopes = definition.required_scopes.clone();
+                if allowed_scopes.is_empty() {
+                    allowed_scopes.insert(
+                        musteragent_identity::DottedKey::new("execute").expect("execute scope"),
+                    );
+                }
+                let grant = musteragent_capability::CapabilityGrantSnapshot {
+                    key: musteragent_capability::CapabilityKey::from_versioned_key(
+                        definition.capability_key.clone(),
+                    ),
+                    provider_id,
+                    location: musteragent_capability::CapabilityLocation::Cloud,
+                    effect: definition.effect,
+                    allowed_scopes,
+                    policy_decision: musteragent_policy::Decision::Allow,
+                };
+                snapshot.content.capabilities.push(grant);
+                snapshot
+                    .content
+                    .capabilities
+                    .sort_by(|left, right| left.key.cmp(&right.key));
+                provider_id
+            };
+            snapshot
+                .content
+                .tools
+                .push(musteragent_runtime_snapshot::ToolDefinitionSnapshot {
+                    manifest: definition.pin(provider_id),
+                    execution_target: definition.target,
+                    concurrency_class: definition.concurrency,
+                    idempotency: definition.idempotency,
+                    file_operation: definition.file_operation,
+                    title: definition.title,
+                    description: definition.description,
+                    tags: Vec::new(),
+                    when_to_use: None,
+                    input_schema_json: definition.input_schema_json,
+                    output_schema_json: definition.output_schema_json,
+                });
+            snapshot
+                .content
+                .tools
+                .sort_by(|left, right| left.manifest.key.cmp(&right.manifest.key));
+        }
+    }
     let snapshot = seal(snapshot, policy.clone());
     let tool = snapshot
         .content

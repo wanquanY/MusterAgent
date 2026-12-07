@@ -54,12 +54,12 @@ impl DurableContextPlanner {
                 let compacted = observe_context_plan_future(
                     input.attempt.run_id,
                     "dialogue_compaction",
-                    self.compact_dialogue_prefix(
+                    Box::pin(self.compact_dialogue_prefix(
                         input,
                         &window,
                         &material,
                         capacity.as_ref().map(|c| c.required_savings()),
-                    ),
+                    )),
                 )
                 .await?;
                 if compacted {
@@ -169,7 +169,7 @@ impl DurableContextPlanner {
         let generated = match observe_context_plan_future(
             input.attempt.run_id,
             "dialogue_summary",
-            self.generate_summary(
+            Box::pin(self.generate_summary(
                 input,
                 material,
                 window.history_source_at(coverage.through.seq, coverage.source_chain_sha256)?,
@@ -180,7 +180,7 @@ impl DurableContextPlanner {
                 before,
                 input_budget,
                 summary_budget,
-            ),
+            )),
         )
         .await?
         {
@@ -402,41 +402,39 @@ pub(super) fn validate_primary_cut(
     Ok(())
 }
 
-pub(super) fn validate_input_capacity(
-    material: &ContextMaterial,
-    request: &CanonicalModelRequest,
-) -> Result<(), ContextPlanError> {
-    // Input custody budgets apply to the Dialogue conversation surface.
-    if material.runtime_snapshot.uses_dialogue_admission() {
-        validate_dialogue_input_capacity(&request.route, &request.input)?;
-    }
-    Ok(())
+pub(super) fn media_inspect_available(material: &ContextMaterial) -> bool {
+    material.runtime_snapshot.capabilities.iter().any(|grant| {
+        grant.key.logical_key() == "media.inspect"
+            && grant.policy_decision != musteragent_policy::Decision::Deny
+    }) && material
+        .runtime_snapshot
+        .tools
+        .iter()
+        .any(|tool| tool.manifest.key.logical_key() == "media.inspect")
 }
-pub(super) fn validate_dialogue_input_capacity(
+
+pub(super) fn video_narrate_available(material: &ContextMaterial) -> bool {
+    material.runtime_snapshot.capabilities.iter().any(|grant| {
+        grant.key.as_str() == "video.narrate@1"
+            && grant.policy_decision != musteragent_policy::Decision::Deny
+    }) && material
+        .runtime_snapshot
+        .tools
+        .iter()
+        .any(|tool| tool.manifest.capability_key.as_str() == "video.narrate@1")
+}
+
+/// Post-budget route-acceptance invariant: after [`super::media_budget`] runs,
+/// every remaining inline binary part must be accepted natively by `route`.
+/// Capacity limits are owned solely by `MediaBudget`, never re-checked here.
+pub(super) fn validate_route_acceptance(
     route: &ModelRoute,
     input: &[CanonicalMessage],
 ) -> Result<(), ContextPlanError> {
-    let parts = input.iter().flat_map(|message| &message.content);
-    let mut images = 0_usize;
-    let mut bytes = 0_u64;
-    for part in parts {
+    for part in input.iter().flat_map(|message| &message.content) {
         match part {
-            CanonicalContentPart::Image(reference) => {
-                if !route.accepts_native_image() {
-                    return Err(ContextPlanError::invariant());
-                }
-                let profile = VisionInputProfile::from_route(route)
-                    .map_err(|_| ContextPlanError::invariant())?;
-                images = images.checked_add(1).ok_or_else(ContextPlanError::quota)?;
-                bytes = bytes
-                    .checked_add(reference.byte_length)
-                    .ok_or_else(ContextPlanError::quota)?;
-                if images > profile.max_images_per_request
-                    || bytes > profile.max_total_image_bytes
-                    || reference.byte_length > profile.max_bytes_per_image
-                {
-                    return Err(super::capacity::exceeded());
-                }
+            CanonicalContentPart::Image(_) if !route.accepts_native_image() => {
+                return Err(ContextPlanError::invariant());
             }
             CanonicalContentPart::Audio(_) if !route.accepts_native_audio() => {
                 return Err(ContextPlanError::invariant());

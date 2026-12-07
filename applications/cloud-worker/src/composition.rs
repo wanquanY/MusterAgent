@@ -8,7 +8,10 @@ use musteragent_runtime_capability::RuntimeClock;
 use musteragent_runtime_content::ContentStore;
 use musteragent_runtime_model::{MeteringPublicationEncoder, ModelProvider};
 use musteragent_runtime_worker::{RuntimeWorkerRunner, WorkerRunnerPolicy};
-use musteragent_scheduler::{DurableScheduler, SchedulerPolicy};
+use musteragent_scheduler::{
+    AttemptRegistry, ClaimedAttempts, DesignatedClaims, DesignationPolicy, DurableScheduler,
+    SchedulerPolicy, execution_capacity,
+};
 use musteragent_storage_protection::{OpaqueRefKeyring, ProtectedContentKeyring};
 use musteragent_wire::{
     CanonicalJsonContextCodec, ProtobufLedgerPayloadCodec, ProtobufSchedulerEventEncoder,
@@ -19,7 +22,6 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Composition failures retain their original typed source.
@@ -56,6 +58,7 @@ pub struct WorkerHost {
     pub extensions: crate::WorkerExtensionConfig,
     pub observer: Option<Arc<dyn musteragent_runtime_worker::WorkerRunnerObserver>>,
     pub liveness_clock: Arc<dyn musteragent_execution_liveness::LivenessHomeClock>,
+    pub image_renditions: Option<Arc<dyn musteragent_runtime_content::ModelImageRenditions>>,
 }
 
 /// Validated execution limits shared by scheduler and runner.
@@ -72,14 +75,19 @@ pub struct WorkerPolicy {
 pub struct CloudWorkerComposition {
     scheduler: DurableScheduler,
     runner: RuntimeWorkerRunner,
-    dispatch: mpsc::Receiver<musteragent_ledger::ExecutionReceipt>,
+    dispatch: ClaimedAttempts,
     database: PostgresDatabaseRuntime,
-    wake: Arc<PostgresWakeSignal>,
+    wake: Arc<PostgresDispatchSignal>,
     schedules: PostgresScheduleDispatcher,
     delegation: PostgresCloudDelegation,
+    evolution: Arc<PostgresMemoryEvolutionStore>,
     device_lineages: Option<PostgresWorkItemDeviceLineageSweep>,
     extensions: Arc<musteragent_extension::ExtensionHost>,
     extension_workspace: std::path::PathBuf,
+    image_rendition_backfill: Option<(
+        Arc<dyn musteragent_runtime_content::ModelImageRenditions>,
+        musteragent_runtime_content::ModelImageRenditionBackfillWorker,
+    )>,
 }
 impl CloudWorkerComposition {
     /// Verify the kernel schema and compose all durable owners before starting claims.
@@ -147,12 +155,22 @@ impl CloudWorkerComposition {
             )
             .with_execution_supervision(supervision.clone()),
         );
-        let material = Arc::new(PostgresContextMaterialSource::new(
+        let mut material_source = PostgresContextMaterialSource::new(
             host.database.clone(),
             host.content.clone(),
             Arc::new(ProtobufSnapshotCodec),
             codec.clone(),
-        ));
+        );
+        let image_rendition_backfill = if let Some(renditions) = host.image_renditions {
+            let (tx, rx) = musteragent_runtime_content::model_image_rendition_backfill_queue();
+            material_source = material_source
+                .with_image_renditions(Arc::clone(&renditions))
+                .with_image_rendition_backfill(tx);
+            Some((renditions, rx))
+        } else {
+            None
+        };
+        let material = Arc::new(material_source);
         let context = Arc::new(DurableContextPlanner::new(
             material.clone(),
             host.content.clone(),
@@ -162,6 +180,11 @@ impl CloudWorkerComposition {
             ),
             Arc::new(CanonicalJsonContextCodec),
             compactor,
+            Arc::new(
+                musteragent_model_providers::ProviderEncodedRequestSizer::new(Arc::new(
+                    crate::RuntimeModelContentResolver::new(host.content.clone()),
+                )),
+            ),
         ));
         let execution = Arc::new(PostgresExecutionPolicySource::new(
             host.database.pool().clone(),
@@ -213,14 +236,20 @@ impl CloudWorkerComposition {
             concurrency: policy.concurrency,
         });
         let database = host.database.clone();
-        let wake = Arc::new(PostgresWakeSignal::new());
+        let wake = Arc::new(PostgresDispatchSignal::new());
         let store = Arc::new(PostgresDispatchStore::with_interaction_expiry(
             host.database,
             Arc::new(ProtobufSchedulerEventEncoder),
             codec,
             host.reference_keys,
         ));
-        let (tx, dispatch) = mpsc::channel(policy.concurrency.get());
+        let (capacity, dispatch) = execution_capacity(policy.concurrency)?;
+        let member_id = musteragent_run::WorkerId::new(format!(
+            "{}:{}",
+            policy.worker_id.as_str(),
+            uuid::Uuid::now_v7()
+        ))?;
+        let attempts = AttemptRegistry::new();
         let scheduler = DurableScheduler::new(
             SchedulerPolicy {
                 claim_batch_size: policy.concurrency.get(),
@@ -230,23 +259,31 @@ impl CloudWorkerComposition {
             policy.worker_id,
             store.clone(),
             wake.clone(),
-            tx,
+            capacity,
         )?
+        .with_designated_claims(DesignatedClaims {
+            member_id,
+            claims: store.clone(),
+            membership: Arc::new(PostgresWorkerMembership::new(database.clone())),
+            policy: DesignationPolicy::DEFAULT,
+            attempts: attempts.clone(),
+        })
         .with_cancellation_recovery(journal.clone());
         let mut runner = RuntimeWorkerRunner::new(
             WorkerRunnerPolicy {
-                max_inflight_runs: policy.concurrency,
                 lease_duration: policy.lease,
                 heartbeat_interval: policy.heartbeat,
                 shutdown_drain_timeout: policy.drain,
             },
-            store,
+            store.clone(),
             journal,
             agent,
-        )?;
+        )?
+        .with_stop_routing(attempts, store);
         if let Some(observer) = host.observer {
             runner = runner.with_observer(observer);
         }
+        let evolution = Arc::new(PostgresMemoryEvolutionStore::new(database.clone()));
         Ok(Self {
             scheduler,
             runner,
@@ -254,10 +291,12 @@ impl CloudWorkerComposition {
             database,
             wake,
             schedules,
+            evolution,
             device_lineages: None,
             delegation,
             extensions,
             extension_workspace,
+            image_rendition_backfill,
         })
     }
 
@@ -294,11 +333,7 @@ impl CloudWorkerComposition {
         let listener = async {
             let result = self
                 .wake
-                .run(
-                    self.database.pool(),
-                    PostgresWakeChannel::Dispatch,
-                    generation.clone(),
-                )
+                .run(self.database.pool(), generation.clone())
                 .await;
             generation.cancel();
             result
@@ -338,14 +373,32 @@ impl CloudWorkerComposition {
                 }
             }
         };
-        let (scheduled, executed, listened, occurred, ()) =
-            tokio::join!(scheduler, runner, listener, occurrences, async {
+        let dream_repair = async {
+            let result = crate::dream_output_repair::run(self.evolution, generation.clone()).await;
+            generation.cancel();
+            result
+        };
+        let rendition_backfill = async {
+            if let Some((renditions, worker)) = self.image_rendition_backfill {
+                worker.run_until(renditions, generation.cancelled()).await;
+            }
+        };
+        let (scheduled, executed, listened, occurred, repaired, (), ()) = tokio::join!(
+            scheduler,
+            runner,
+            listener,
+            occurrences,
+            dream_repair,
+            async {
                 tokio::select! { _ = generation.cancelled() => {}, _ = lineages => {} }
-            });
+            },
+            rendition_backfill,
+        );
         scheduled?;
         executed?;
         listened?;
         occurred?;
+        repaired?;
         Ok(())
     }
 }

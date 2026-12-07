@@ -8,10 +8,11 @@ impl DirectModelProvider {
         request: CanonicalModelRequest,
         prepared: PreparedDirectRequest,
         control: Option<Arc<execution::ModelControl>>,
+        observation: Option<musteragent_runtime_model::ModelCallObservationHandle>,
     ) -> ModelEventStream<'_> {
         Box::pin(stream! {
             let stream_budget = request.stream_budget;
-            let PreparedDirectRequest { provider_revision, client, endpoint, mut outbound, credential_lease, timing, wire_credit, mut recovery_headers } = prepared;
+            let PreparedDirectRequest { provider_revision, client, endpoint, mut outbound, mut encoded_body_bytes, credential_lease, timing, wire_credit, mut recovery_headers, .. } = prepared;
             if let Some(lease) = credential_lease
                 && let Err(error) = lease.refresh(self, &mut outbound, &mut recovery_headers).await {
                 yield Err(error);
@@ -88,6 +89,7 @@ impl DirectModelProvider {
                         .get()
                         .min(MAX_PROVIDER_ERROR_BODY_BYTES),
                 ).await;
+                annotate_capacity_error(&request, &mut error, encoded_body_bytes);
                 dependency_recovery::observe_upstream(shared.take(), &mut error).await;
                 yield Err(error);
                 return;
@@ -115,17 +117,24 @@ impl DirectModelProvider {
             .and_then(|normalizer| normalizer.with_stream_budget(stream_budget))
             .and_then(|normalizer| normalizer.with_tool_definitions(&request.tools))
             .map(|normalizer| {
-                normalizer.with_gateway(endpoint.origin.is_gateway()).with_disclosed_reasoning_output(publish_disclosed_reasoning)
+                normalizer
+                    .with_route_capabilities(&request.route.capabilities)
+                    .with_gateway(endpoint.origin.is_gateway())
+                    .with_disclosed_reasoning_output(publish_disclosed_reasoning)
             });
             let mut state = ModelStreamState::default();
             let recovery_profile =
                 DirectProviderRecoveryProfile::for_api_format(request.route.api_format);
+            let mut normalizer_slot: Option<ProviderNormalizer> = None;
             // Every exit from this block is the single terminal outcome of the
             // physical generation; the shared dependency observation is
             // published once from `outcome` after the block.
             let outcome: Result<(), ProviderError> = 'generation: {
-            let mut normalizer = match normalizer_result {
-                Ok(value) => value,
+            let normalizer = match normalizer_result {
+                Ok(mut value) => {
+                    value.observe_response_headers(response.headers());
+                    normalizer_slot.insert(value)
+                }
                 Err(_) => break 'generation Err(protocol_error()),
             };
             if recovery_profile.wire_protocol == DirectProviderWireProtocol::AwsEventStream {
@@ -209,6 +218,7 @@ impl DirectModelProvider {
                                         for mut event in events {
                                             if let ModelStreamEvent::ResponseError(error) = &mut event
                                             {
+                                                annotate_capacity_error(&request, error, encoded_body_bytes);
                                                 existing_response::classify_terminal_error(error, recovered);
                                                 dependency_recovery::observe_upstream(shared.take(), error).await;
                                             }
@@ -365,6 +375,7 @@ impl DirectModelProvider {
                         };
                         for mut event in terminal {
                             if let ModelStreamEvent::ResponseError(error) = &mut event {
+                                annotate_capacity_error(&request, error, encoded_body_bytes);
                                 existing_response::classify_terminal_error(error, recovered);
                                 dependency_recovery::observe_upstream(shared.take(), error).await;
                             }
@@ -415,6 +426,7 @@ impl DirectModelProvider {
                     };
                     for mut event in normalized {
                         if let ModelStreamEvent::ResponseError(error) = &mut event {
+                            annotate_capacity_error(&request, error, encoded_body_bytes);
                             existing_response::classify_terminal_error(error, recovered);
                             dependency_recovery::observe_upstream(shared.take(), error).await;
                         }
@@ -442,10 +454,11 @@ impl DirectModelProvider {
                 let Some(continuation) = google_continuation.as_mut() else {
                     break 'generation Err(protocol_error());
                 };
-                let next = match continuation.next(request.route.api_format, proof) {
+                let (next, next_encoded_body_bytes) = match continuation.next(request.route.api_format, proof) {
                     Ok(next) => next,
                     Err(error) => break 'generation Err(error),
                 };
+                encoded_body_bytes = next_encoded_body_bytes;
                 // This is a new, provider-proven hop of the same generation,
                 // never a retry of an uncertain request. Supervision and the
                 // cumulative byte/event budgets span the complete generation.
@@ -455,7 +468,9 @@ impl DirectModelProvider {
                     Err(_) => break 'generation Err(timeout_error()),
                 };
                 if !response.status().is_success() {
-                    break 'generation Err(http_status_error(request.route.api_format, false, response, stream_budget.max_event_bytes.get().min(MAX_PROVIDER_ERROR_BODY_BYTES)).await);
+                    let mut error = http_status_error(request.route.api_format, false, response, stream_budget.max_event_bytes.get().min(MAX_PROVIDER_ERROR_BODY_BYTES)).await;
+                    annotate_capacity_error(&request, &mut error, encoded_body_bytes);
+                    break 'generation Err(error);
                 }
                 }
             }
@@ -474,6 +489,7 @@ impl DirectModelProvider {
                 };
                 for mut event in terminal {
                     if let ModelStreamEvent::ResponseError(error) = &mut event {
+                        annotate_capacity_error(&request, error, encoded_body_bytes);
                         existing_response::classify_terminal_error(error, recovered);
                         dependency_recovery::observe_upstream(shared.take(), error).await;
                     }
@@ -497,6 +513,14 @@ impl DirectModelProvider {
             }
             Ok(())
             };
+            if let (Some(handle), Some(normalizer)) = (observation.as_ref(), normalizer_slot.as_ref()) {
+                if let Some(cache) = normalizer.cache_observation() {
+                    let _ = handle.record_cache_observation(cache);
+                }
+                if let Some(dropped) = normalizer.reasoning_dropped() {
+                    let _ = handle.record_reasoning_dropped(dropped.clone());
+                }
+            }
             match outcome {
                 Ok(()) => {
                     // A terminal canonical ResponseError already published its
@@ -523,5 +547,354 @@ impl DirectModelProvider {
                 }
             }
         })
+    }
+}
+
+fn annotate_capacity_error(
+    request: &CanonicalModelRequest,
+    error: &mut ProviderError,
+    encoded_body_bytes: u64,
+) {
+    match error.safe_code {
+        ProviderErrorCode::RequestTooLarge => {
+            error.encoded_body_bytes = Some(encoded_body_bytes);
+            tracing::warn!(
+                invocation_id = %request.invocation.invocation_id,
+                provider.request_too_large = true,
+                model.request.body_bytes = encoded_body_bytes,
+                model.route.model_key = %request.route.resolved_model_key,
+                "Model Provider rejected request body as too large"
+            );
+        }
+        ProviderErrorCode::ContextWindowExceeded => {
+            error.encoded_body_bytes = Some(encoded_body_bytes);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::future::Future;
+    use std::num::NonZeroU64;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use futures_util::StreamExt as _;
+    use musteragent_activity::ActivityKind;
+    use musteragent_event_envelope::{ExecutionScope, RuntimeHome};
+    use musteragent_identity::{
+        ActivityId, AttemptId, AttemptNumber, ConversationId, CorrelationId, FencingToken,
+        HomeEpoch, InvocationId, LeaseId, LedgerRecordId, ParticipantId, RunId, RuntimeSnapshotId,
+        TenantId, UtcTimestamp, VersionedKey,
+    };
+    use musteragent_model::{
+        ApiFormat, CredentialGrantRef, ModelEntryId, ModelProviderId, ModelRoute,
+        PricingVersionRef, ProviderStatePolicy,
+    };
+    use musteragent_run::{AttemptContext, InvocationContext, RunContext, WorkerId};
+    use musteragent_runtime_model::dependency_recovery::{
+        DependencyAdmission, DependencyFuture, DependencyObservation, DependencyPermit,
+        DependencyRecoveryState, ModelDependencyKey, ModelDependencyRecoveryStore,
+    };
+    use musteragent_runtime_model::{
+        CachePolicy, CanonicalContentPart, CanonicalMessage, CanonicalModelRequest, CanonicalRole,
+        ModelCallObservation, ModelCallObservationHandle, ModelInvocationRouteRole, ModelText,
+        ProviderErrorCode, ReasoningPolicy,
+    };
+    use secrecy::SecretString;
+    use url::Url;
+
+    use crate::{
+        ContentResolver, ContentResolverError, CredentialMaterial, CredentialResolver,
+        CredentialResolverError, DirectModelProvider, ProviderAdapterConfig, ProviderEndpoint,
+        ProviderEndpointOrigin, ResolvedContent, StaticEndpointRegistry,
+    };
+
+    struct TestCredentials;
+    impl CredentialResolver for TestCredentials {
+        fn resolve<'a>(
+            &'a self,
+            _grant_ref: &'a CredentialGrantRef,
+            _route: &'a ModelRoute,
+            _route_role: ModelInvocationRouteRole,
+            _invocation_id: InvocationId,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<CredentialMaterial, CredentialResolverError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(CredentialMaterial::ApiKey(SecretString::from(
+                    "unit-test-secret",
+                )))
+            })
+        }
+    }
+
+    struct EmptyContent;
+    impl ContentResolver for EmptyContent {
+        fn resolve<'a>(
+            &'a self,
+            _tenant_id: TenantId,
+            _content_ref: &'a musteragent_content_ref::ContentRef,
+        ) -> Pin<Box<dyn Future<Output = Result<ResolvedContent, ContentResolverError>> + Send + 'a>>
+        {
+            Box::pin(async { Err(ContentResolverError::NotFound) })
+        }
+    }
+
+    struct CountingRecoveryStore {
+        endpoint_state: Mutex<DependencyRecoveryState>,
+        credential_state: Mutex<DependencyRecoveryState>,
+        observations: Mutex<Vec<DependencyObservation>>,
+    }
+
+    impl CountingRecoveryStore {
+        fn with_pending_endpoint_probe() -> Self {
+            let mut endpoint_state = DependencyRecoveryState::default();
+            let t0 = UtcTimestamp::from_unix_millis(1_000);
+            let permit = match endpoint_state
+                .acquire(InvocationId::generate(), t0, Duration::from_secs(5))
+                .expect("seed acquire")
+            {
+                DependencyAdmission::Ready(permit) => permit,
+                other => panic!("expected proceed permit, got {other:?}"),
+            };
+            endpoint_state
+                .observe(
+                    permit,
+                    DependencyObservation::Unavailable {
+                        retry_after_ms: Some(1_000),
+                    },
+                    t0,
+                )
+                .expect("seed outage");
+            Self {
+                endpoint_state: Mutex::new(endpoint_state),
+                credential_state: Mutex::new(DependencyRecoveryState::default()),
+                observations: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn scope(&self, key: &ModelDependencyKey) -> &Mutex<DependencyRecoveryState> {
+            if key.model_entry_id.is_some() {
+                &self.endpoint_state
+            } else {
+                &self.credential_state
+            }
+        }
+    }
+
+    impl ModelDependencyRecoveryStore for CountingRecoveryStore {
+        fn acquire<'a>(
+            &'a self,
+            key: &'a ModelDependencyKey,
+            invocation_id: InvocationId,
+            lifetime: Duration,
+        ) -> DependencyFuture<'a, DependencyAdmission> {
+            Box::pin(async move {
+                // Past the seeded 1s cooldown so the endpoint scope issues a probe permit.
+                let now = UtcTimestamp::from_unix_millis(10_000);
+                self.scope(key)
+                    .lock()
+                    .expect("state lock")
+                    .acquire(invocation_id, now, lifetime)
+            })
+        }
+
+        fn observe<'a>(
+            &'a self,
+            key: &'a ModelDependencyKey,
+            permit: DependencyPermit,
+            observation: DependencyObservation,
+        ) -> DependencyFuture<'a, ()> {
+            Box::pin(async move {
+                self.observations
+                    .lock()
+                    .expect("observations lock")
+                    .push(observation);
+                let now = UtcTimestamp::from_unix_millis(10_001);
+                self.scope(key)
+                    .lock()
+                    .expect("state lock")
+                    .observe(permit, observation, now)?;
+                Ok(())
+            })
+        }
+    }
+
+    async fn ok_sse_handler() -> impl IntoResponse {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        (StatusCode::OK, headers, "")
+    }
+
+    #[tokio::test]
+    async fn normalizer_construction_failure_emits_one_error_and_one_dependency_observation() {
+        let app = Router::new().route("/v1/messages", post(ok_sse_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve");
+        });
+
+        let provider_id: ModelProviderId = "019fa6de-38fd-7000-8000-000000000901"
+            .parse()
+            .expect("provider id");
+        let entry_id: ModelEntryId = "019fa6de-38fd-7000-8000-000000000902"
+            .parse()
+            .expect("entry id");
+        let endpoint = ProviderEndpoint {
+            model_provider_id: provider_id,
+            model_entry_id: entry_id,
+            api_format: ApiFormat::AnthropicMessages,
+            invocation_url: Url::parse(&format!("http://{addr}/v1/messages")).expect("url"),
+            connect_timeout: Duration::from_secs(2),
+            read_timeout: Duration::from_secs(2),
+            total_timeout: Duration::from_secs(4),
+            anthropic_version: Some("2023-06-01".to_owned()),
+            aws_region: None,
+            origin: ProviderEndpointOrigin::Direct,
+        };
+        let store = Arc::new(CountingRecoveryStore::with_pending_endpoint_probe());
+        let provider = DirectModelProvider::new(
+            Arc::new(StaticEndpointRegistry::new([endpoint], true).expect("registry")),
+            Arc::new(TestCredentials),
+            Arc::new(EmptyContent),
+            ProviderAdapterConfig::default(),
+        )
+        .expect("provider")
+        .with_dependency_recovery(store.clone());
+
+        let tenant_id = TenantId::generate();
+        let run_id = RunId::generate();
+        let request = CanonicalModelRequest {
+            invocation: InvocationContext {
+                invocation_id: InvocationId::generate(),
+                run_context: RunContext {
+                    tenant_id,
+                    conversation_id: ConversationId::generate(),
+                    activity_id: ActivityId::generate(),
+                    activity_kind: ActivityKind::Chat,
+                    run_id,
+                    executor_participant_id: ParticipantId::generate(),
+                    requested_by_participant_id: ParticipantId::generate(),
+                    parent_run_id: None,
+                    delegation_id: None,
+                    execution_scope: ExecutionScope::Tenant { tenant_id },
+                    control_home: RuntimeHome::Cloud,
+                    execution_home: RuntimeHome::Cloud,
+                    home_epoch: HomeEpoch::new(1).expect("epoch"),
+                    runtime_snapshot_id: RuntimeSnapshotId::generate(),
+                },
+                attempt_context: AttemptContext {
+                    attempt_id: AttemptId::generate(),
+                    run_id,
+                    attempt_number: AttemptNumber::new(1).expect("attempt"),
+                    worker_id: WorkerId::new("streaming-unit-worker").expect("worker"),
+                    lease_id: LeaseId::generate(),
+                    fencing_token: FencingToken::new(1).expect("fence"),
+                    lease_expires_at: UtcTimestamp::from_unix_millis(60_000),
+                },
+                parent_invocation_id: None,
+                causation_id: LedgerRecordId::generate(),
+                correlation_id: CorrelationId::generate(),
+                timing: musteragent_runtime_contract::execution_liveness::InvocationExecutionTiming::LegacyFixed {
+                    deadline: UtcTimestamp::from_unix_millis(60_000),
+                },
+            },
+            route: ModelRoute {
+                route_ref: VersionedKey::new("model.route.streaming-test@1").expect("route ref"),
+                resolved_model_key: "claude-sonnet-5-5".to_owned(),
+                model_provider_id: provider_id,
+                model_entry_id: entry_id,
+                api_format: ApiFormat::AnthropicMessages,
+                adapter_version: VersionedKey::new("adapter@1").expect("adapter"),
+                protocol_version: VersionedKey::new("protocol@1").expect("protocol"),
+                context_window: NonZeroU64::new(32_768).expect("ctx"),
+                max_output_tokens: NonZeroU64::new(4_096).expect("out"),
+                capabilities: BTreeSet::new(),
+                parameters: BTreeMap::new(),
+                fallback_route_refs: Vec::new(),
+                pricing_version_ref: PricingVersionRef::new("catalog:pricing.test@1")
+                    .expect("pricing"),
+                provider_state_policy: ProviderStatePolicy::Stateless,
+            },
+            route_role: ModelInvocationRouteRole::Chat,
+            credential_grant_ref: CredentialGrantRef::new("grant_streaming_test").expect("grant"),
+            continuation_ref: None,
+            runtime_events: Vec::new(),
+            instructions: vec![ModelText::new("Be helpful.").expect("sys")],
+            input: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                content: vec![CanonicalContentPart::Text(
+                    ModelText::new("Hello").expect("user"),
+                )],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                reasoning: None,
+            }],
+            tools: Vec::new(),
+            response_schema: None,
+            reasoning_policy: ReasoningPolicy::Disabled,
+            cache_policy: CachePolicy::Disabled,
+            stream_budget:
+                musteragent_runtime_snapshot::RunExecutionPolicySnapshot::production_defaults()
+                    .model_stream,
+            max_output_tokens: NonZeroU64::new(256).expect("out"),
+            temperature: None,
+            effective_max_body_bytes: None,
+        };
+
+        let prepared = provider.prepare_request(&request).await.expect("prepare");
+
+        // Force `ProviderNormalizer::new` to fail after HTTP 200 inside `'generation`.
+        let mut failing_request = request;
+        failing_request.route.resolved_model_key.clear();
+
+        let handle = ModelCallObservationHandle::new();
+        let events = tokio::time::timeout(
+            Duration::from_secs(4),
+            provider
+                .stream_prepared(failing_request, prepared, None, Some(handle.clone()))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("stream must terminate promptly");
+
+        let _ = shutdown_tx.send(());
+        server.await.expect("server join");
+
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            Err(error) if error.safe_code == ProviderErrorCode::ProtocolViolation
+        ));
+        assert_eq!(
+            *store.observations.lock().expect("observations"),
+            vec![DependencyObservation::Abandoned]
+        );
+        assert_eq!(handle.snapshot(), ModelCallObservation::default());
     }
 }

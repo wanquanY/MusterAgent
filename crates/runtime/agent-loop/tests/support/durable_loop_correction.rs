@@ -371,6 +371,7 @@ impl ExecutionPolicySource for ObservedExecutionPolicy {
             snapshot: self.execution,
             admitted_at: UtcTimestamp::from_unix_millis(1_000),
             model_route_count: NonZeroU32::MIN,
+            sealed_snapshot: None,
         };
         Box::pin(async move { Ok(execution) })
     }

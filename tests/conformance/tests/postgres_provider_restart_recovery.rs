@@ -18,8 +18,8 @@ use musteragent_content_ref::MediaType;
 use musteragent_context::{ContextCodec, RuntimeSnapshotDecoder};
 use musteragent_identity::UtcTimestamp;
 use musteragent_loop::{
-    AgentLoopClock, AgentLoopExit, AgentLoopFailureStage, AgentLoopJournal, ContextPlanError,
-    ContextPlanInput, ContextPlanner, DefaultLoopPolicy, DurableAgentLoop, DurableLoopCheckpoint,
+    AgentLoopClock, AgentLoopExit, AgentLoopJournal, ContextPlanError, ContextPlanInput,
+    ContextPlanner, DefaultLoopPolicy, DurableAgentLoop, DurableLoopCheckpoint,
     ExecutionPolicySource, InvocationSupervisor, LoopControlQueue, LoopPortError,
     ModelActionRejectionCommit, ModelCompletionCommit, ModelEventBatch, ModelFailureCommit,
     ModelInvocationObservation, ModelIteration, ModelRecoveryConstraints, PinnedRunExecutionPolicy,
@@ -101,6 +101,13 @@ impl AgentLoopJournal for PersistentAppendFailureJournal {
             .recover_checkpoint(attempt, checkpoint, constraints)
     }
 
+    fn open_tool_recovery_stop(
+        &self,
+        attempt: &AttemptContext,
+    ) -> ApplicationFuture<'_, Result<Option<ErrorCode>, LoopPortError>> {
+        self.inner.open_tool_recovery_stop(attempt)
+    }
+
     fn begin_model(
         &self,
         attempt: &AttemptContext,
@@ -109,6 +116,16 @@ impl AgentLoopJournal for PersistentAppendFailureJournal {
     ) -> ApplicationFuture<'_, Result<DurableLoopCheckpoint, LoopPortError>> {
         self.inner
             .begin_model(attempt, iteration, recovery_capability)
+    }
+
+    fn begin_model_outcome<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        iteration: &'a ModelIteration,
+        recovery_capability: ProviderRecoveryCapability,
+    ) -> ApplicationFuture<'a, Result<musteragent_loop::ModelBegin, LoopPortError>> {
+        self.inner
+            .begin_model_outcome(attempt, iteration, recovery_capability)
     }
 
     fn mark_model_dispatched(
@@ -252,6 +269,7 @@ impl ExecutionPolicySource for FixedPolicySource {
             snapshot,
             admitted_at: self.0,
             model_route_count: NonZeroU32::MIN,
+            sealed_snapshot: None,
         };
         Box::pin(async move { Ok(policy) })
     }
@@ -307,13 +325,13 @@ async fn install_supervised_snapshot(
     content: Arc<dyn ContentStore>,
     fixture: Fixture,
 ) -> PinnedModelRoute {
-    let encoded: Vec<u8> = sqlx::query_scalar(
-        "SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1",
-    )
-    .bind(fixture.runtime_snapshot_id.into_uuid())
-    .fetch_one(pool)
-    .await
-    .expect("read seeded snapshot");
+    let encoded: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_runtime_snapshot_id(
+            pool,
+            fixture.runtime_snapshot_id.into_uuid(),
+        )
+        .await
+        .expect("read seeded snapshot");
     let snapshot = if encoded == b"snapshot" {
         let mut controlled = musteragent_conformance::fixtures::context_snapshot::snapshot_content(
             fixture.run_id,
@@ -337,9 +355,7 @@ async fn install_supervised_snapshot(
         )
         .expect("seal supervised snapshot");
         sqlx::query(
-            "UPDATE capability.runtime_snapshots
-             SET schema_version=$2, encoded_snapshot=$3, content_hash=$4
-             WHERE runtime_snapshot_id=$1",
+            "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $4, $3, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id=$1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version = $2, content_hash = $4, body_sha256 = $4, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id=$1",
         )
         .bind(fixture.runtime_snapshot_id.into_uuid())
         .bind(sealed.content.schema_version.as_str())
@@ -392,40 +408,49 @@ impl ToolExecutor for NoTools {
 
 struct SinglePhysicalInvocation {
     calls: AtomicUsize,
+    invocation_ids: Mutex<Vec<musteragent_identity::InvocationId>>,
 }
 
 impl SinglePhysicalInvocation {
     fn new() -> Self {
         Self {
             calls: AtomicUsize::new(0),
+            invocation_ids: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl ModelProvider for SinglePhysicalInvocation {
-    fn stream(&self, _request: CanonicalModelRequest) -> ModelEventStream<'_> {
-        assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
-        Box::pin(tokio_stream::iter(
-            vec![
-                ModelStreamEvent::ResponseStarted {
-                    response_ref: ProviderRequestRef::from_opaque(
-                        OpaqueExternalRef::new("persistent-append-response").expect("response"),
-                    ),
-                    response_model_key: ModelKey::new("persistent-append-model").expect("model"),
-                },
-                ModelStreamEvent::Usage(ModelUsage {
-                    input_tokens_uncached: 11,
-                    output_tokens: 2,
-                    total_tokens: Some(13),
-                    ..ModelUsage::default()
-                }),
-                ModelStreamEvent::ResponseCompleted {
-                    stop_reason: StopReason::Stop,
-                },
-            ]
-            .into_iter()
-            .map(Ok),
-        ))
+    fn stream(&self, request: CanonicalModelRequest) -> ModelEventStream<'_> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.invocation_ids
+            .lock()
+            .expect("invocation ids")
+            .push(request.invocation.invocation_id);
+        let response_ref = format!("persistent-append-response-{call}");
+        let mut events = vec![ModelStreamEvent::ResponseStarted {
+            response_ref: ProviderRequestRef::from_opaque(
+                OpaqueExternalRef::new(&response_ref).expect("response"),
+            ),
+            response_model_key: ModelKey::new("persistent-append-model").expect("model"),
+        }];
+        if call > 0 {
+            events.push(ModelStreamEvent::TextDelta {
+                output_index: 0,
+                delta: musteragent_runtime_model::ModelText::new("Recovered cleanly.")
+                    .expect("text"),
+            });
+        }
+        events.push(ModelStreamEvent::Usage(ModelUsage {
+            input_tokens_uncached: 11,
+            output_tokens: 2,
+            total_tokens: Some(13),
+            ..ModelUsage::default()
+        }));
+        events.push(ModelStreamEvent::ResponseCompleted {
+            stop_reason: StopReason::Stop,
+        });
+        Box::pin(tokio_stream::iter(events.into_iter().map(Ok)))
     }
 }
 
@@ -587,43 +612,54 @@ async fn persistent_append_failure_never_redispatches_the_nonresumable_invocatio
 
     let replacement_attempt = transfer_fence(&pool, &stale_attempt).await;
     let (replacement, _) = runtime(&pool, fixture, provider.clone(), blobs, false).await;
-    assert_eq!(
-        replacement
-            .execute(
-                replacement_attempt.clone(),
-                attempt_telemetry(fixture, &replacement_attempt),
-                InvocationSupervisor::new(),
-            )
-            .await,
-        AgentLoopExit::Failed {
-            stage: AgentLoopFailureStage::RecoverCheckpoint,
-            code: ErrorCode::DependencyUnavailable,
-            retryable: true,
-            failure_commit_error: None,
-            receipt: None,
-        }
+    let exit = replacement
+        .execute(
+            replacement_attempt.clone(),
+            attempt_telemetry(fixture, &replacement_attempt),
+            InvocationSupervisor::new(),
+        )
+        .await;
+    assert!(
+        matches!(exit, AgentLoopExit::Completed { .. }),
+        "recovery Attempt must close the orphan and complete the Run itself: {exit:?}"
     );
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-    let recovered: (i16, i16, i16, i16, i64, i64, i64, bool) = sqlx::query_as(
-        "SELECT invocation.status, attempt.status, run.status,
-                (SELECT status FROM runtime.attempts
-                   WHERE run_id = $1 ORDER BY attempt_number DESC LIMIT 1),
-                (SELECT count(*) FROM runtime.model_usage_facts WHERE run_id = $1),
-                (SELECT count(*) FROM event_store.outbox
-                   WHERE topic = 'musteragent.model-usage.v1'),
-                (SELECT count(*) FROM conversation.messages WHERE run_id = $1),
-                run.not_before_ms IS NOT NULL
+    let seen = provider
+        .invocation_ids
+        .lock()
+        .expect("invocation ids")
+        .clone();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(
+        seen[0], seen[1],
+        "the original NonResumable invocation must never be re-dispatched"
+    );
+    let invocations: Vec<(i16, i16)> = sqlx::query_as(
+        "SELECT invocation.status, attempt.status
          FROM runtime.model_invocations AS invocation
          JOIN runtime.attempts AS attempt
            ON attempt.attempt_id = invocation.attempt_id
-         JOIN runtime.runs AS run ON run.run_id = invocation.run_id
-         WHERE invocation.run_id = $1",
+         WHERE invocation.run_id = $1
+         ORDER BY invocation.started_at_ms, invocation.invocation_id",
+    )
+    .bind(fixture.run_id.into_uuid())
+    .fetch_all(&pool)
+    .await
+    .expect("read recovered invocations");
+    assert_eq!(invocations, vec![(4, 6), (2, 3)]);
+    let summary: (i16, i64, i64, i64) = sqlx::query_as(
+        "SELECT run.status,
+                (SELECT count(*) FROM runtime.attempts WHERE run_id = $1),
+                (SELECT count(*) FROM runtime.model_usage_facts WHERE run_id = $1),
+                (SELECT count(*) FROM event_store.outbox
+                   WHERE topic = 'musteragent.model-usage.v1')
+         FROM runtime.runs AS run
+         WHERE run.run_id = $1",
     )
     .bind(fixture.run_id.into_uuid())
     .fetch_one(&pool)
     .await
-    .expect("read recovery close");
-    assert_eq!(recovered, (3, 6, 3, 4, 1, 1, 0, true));
+    .expect("read recovery summary");
+    assert_eq!(summary, (5, 2, 2, 2));
     pool.close().await;
 }
 

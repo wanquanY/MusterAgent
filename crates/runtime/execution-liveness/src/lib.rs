@@ -36,6 +36,6 @@ pub use observations::{
 };
 pub use operation::{ExecutionOperation, ExecutionStopSignal};
 pub use record::{ExecutionRecord, RecordMutation, RecordTransition};
-pub use recovery::{RecoveryActivityProof, RecoveryTicket};
+pub use recovery::RecoveryTicket;
 pub use reducer::{Command, ControlStop, Event, LivenessError, Transition};
 pub use state::{Action, Closure, ExecutionLiveness, Phase, StopReason};

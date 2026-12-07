@@ -401,7 +401,14 @@ pub(super) fn encode(v: &ContextMaterial) -> Result<wire::AgentContextMaterial> 
             value: id.to_string(),
         }),
         context_capacity_exceeded: v.context_capacity_exceeded,
+        context_capacity_cause: v.context_capacity_cause.map(|cause| match cause {
+            musteragent_context::ContextCapacityCause::ContextWindowExceeded => 1,
+            musteragent_context::ContextCapacityCause::RequestBodyTooLarge => 2,
+        }),
         rejected_request_bytes: v.rejected_request_bytes,
+        rejected_encoded_body_bytes: v.rejected_encoded_body_bytes,
+        run_request_too_large_rejected_bytes: v.run_request_too_large_rejected_bytes,
+        inline_content_unavailable: v.inline_content_unavailable,
         consumed_stimulus_cuts: v
             .consumed_stimulus_cuts
             .iter()

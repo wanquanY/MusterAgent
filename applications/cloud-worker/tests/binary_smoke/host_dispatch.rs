@@ -657,9 +657,7 @@ async fn install_partitions_on_fixture(
     .expect("release-bound snapshot built from HostCatalogSnapshotBuilder seals");
 
     sqlx::query(
-        "UPDATE capability.runtime_snapshots
-         SET schema_version = $2, encoded_snapshot = $3, content_hash = $4
-         WHERE runtime_snapshot_id = $1",
+        "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms) SELECT tenant_id, $4, $3, created_at_ms FROM capability.runtime_snapshots WHERE runtime_snapshot_id = $1 ON CONFLICT DO NOTHING) UPDATE capability.runtime_snapshots SET schema_version = $2, content_hash = $4, body_sha256 = $4, encoded_snapshot_envelope = ''::bytea WHERE runtime_snapshot_id = $1",
     )
     .bind(fixture.runtime_snapshot_id.into_uuid())
     .bind(sealed.content.schema_version.as_str())
@@ -769,6 +767,7 @@ async fn host_dispatcher_executes_discovered_dynamic_tool_in_root_and_derived_ru
             metering: Arc::new(NoopMetering),
             releases: vec![],
             browser_unavailable_notice: Default::default(),
+            image_renditions: None,
         })?;
         let rust_id: CapabilityProviderId = BUILTIN_RUST_PROVIDER_ID.parse()?;
         let host_disp: Arc<dyn CapabilityDispatcher> = Arc::new(InventoryHostDispatcher {
@@ -808,6 +807,7 @@ async fn host_dispatcher_executes_discovered_dynamic_tool_in_root_and_derived_ru
                 liveness_clock: Arc::new(
                     musteragent_execution_liveness_io::SystemLivenessHomeClock::default(),
                 ),
+                image_renditions: None,
             },
             musteragent_cloud_worker::WorkerPolicy {
                 worker_id: musteragent_run::WorkerId::new("k1-comp")?,
@@ -870,12 +870,12 @@ async fn host_dispatcher_executes_discovered_dynamic_tool_in_root_and_derived_ru
     .await?;
     assert_eq!(derived_authorities, 1);
 
-    let child_snap_bytes: Vec<u8> = sqlx::query_scalar(
-        "SELECT s.encoded_snapshot FROM runtime.runs r JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE r.run_id=$1",
-    )
-    .bind(child_uuid)
-    .fetch_one(&smoke.pool)
-    .await?;
+    let child_snap_bytes: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &smoke.pool,
+            child_uuid,
+        )
+        .await?;
     let child_snap = musteragent_wire::ProtobufSnapshotCodec.decode_content(&child_snap_bytes)?;
     assert_eq!(
         child_snap.product_release,
@@ -1128,12 +1128,12 @@ async fn helper_built_snapshot_admits_searches_activates_and_executes_deferred_t
     );
     assert!(succeeded.contains(&"inventory.quote.lookup@1".to_owned()));
 
-    let encoded: Vec<u8> = sqlx::query_scalar(
-        "SELECT s.encoded_snapshot FROM runtime.runs r JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE r.run_id=$1",
-    )
-    .bind(run.run_id.into_uuid())
-    .fetch_one(&smoke.pool)
-    .await?;
+    let encoded: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &smoke.pool,
+            run.run_id.into_uuid(),
+        )
+        .await?;
     let persisted = musteragent_wire::ProtobufSnapshotCodec.decode_content(&encoded)?;
     let persisted_quote_tool = persisted
         .tools

@@ -1,7 +1,7 @@
 //! Identical durable failure-boundary assertions run against both SQL adapters.
 use musteragent_loop::{
     AgentLoopJournal, DurableLoopCheckpoint, LoopPhase, ModelFailure, ModelFailureCommit,
-    ModelFailureResolution, ModelInvocationObservation, ModelIteration, ModelRecoveryConstraints,
+    ModelFailureResolution, ModelInvocationObservation, ModelIteration,
 };
 use musteragent_runtime_contract::ErrorCode;
 use musteragent_runtime_model::ProviderRecoveryCapability;
@@ -14,16 +14,14 @@ pub enum FailedStart {
     Preflight,
     PortAfterBegin,
     PortAfterDispatch,
-    ProcessRestart,
 }
 
-pub const FAILED_STARTS: [FailedStart; 6] = [
+pub const FAILED_STARTS: [FailedStart; 5] = [
     FailedStart::Provider,
     FailedStart::EmptyResponse,
     FailedStart::Preflight,
     FailedStart::PortAfterBegin,
     FailedStart::PortAfterDispatch,
-    FailedStart::ProcessRestart,
 ];
 
 pub async fn exercise_failed_start(
@@ -69,10 +67,7 @@ pub async fn exercise_failed_start_with_policy(
         .expect("begin model start");
     if matches!(
         mode,
-        FailedStart::Provider
-            | FailedStart::EmptyResponse
-            | FailedStart::PortAfterDispatch
-            | FailedStart::ProcessRestart
+        FailedStart::Provider | FailedStart::EmptyResponse | FailedStart::PortAfterDispatch
     ) {
         journal
             .mark_model_dispatched(attempt, iteration.invocation_id)
@@ -157,7 +152,7 @@ pub async fn exercise_failed_start_with_policy(
             retryable: true,
         },
     );
-    if !empty && !matches!(mode, FailedStart::ProcessRestart) {
+    if !empty {
         musteragent_conformance::fixtures::model_journal::confirm_model_stop(
             pool,
             attempt,
@@ -178,60 +173,6 @@ pub async fn exercise_failed_start_with_policy(
                 )
                 .await
                 .expect("generic failure owns its in-flight model atomically")
-        }
-        FailedStart::ProcessRestart => {
-            // A process restart acquires a new fence before recovering the original
-            // physical scope. Reopening a handle under the old live fence is not takeover.
-            sqlx::query("UPDATE runtime.leases SET expires_at_ms=0 WHERE run_id=$1")
-                .bind(attempt.run_id.into_uuid())
-                .execute(pool)
-                .await
-                .expect("expire lost process lease");
-            sqlx::query("UPDATE runtime.attempts SET lease_expires_at_ms=0 WHERE attempt_id=$1")
-                .bind(attempt.attempt_id.into_uuid())
-                .execute(pool)
-                .await
-                .expect("expire lost process attempt");
-            let dispatch = musteragent_postgres::PostgresDispatchStore::new(
-                pool.clone(),
-                std::sync::Arc::new(musteragent_wire::ProtobufSchedulerEventEncoder),
-            );
-            let musteragent_scheduler::ClaimOutcome::Claimed(receipt) =
-                musteragent_scheduler::DispatchStore::claim_one(
-                    &dispatch,
-                    &musteragent_run::WorkerId::new("restart-budget-fixture").expect("worker"),
-                    std::time::Duration::from_secs(120),
-                )
-                .await
-                .expect("recover lost process")
-            else {
-                panic!("lost process must be reclaimable");
-            };
-            let successor = musteragent_run::AttemptContext {
-                attempt_id: receipt.fence.attempt_id,
-                run_id: receipt.fence.run_id,
-                attempt_number: receipt.fence.attempt_number,
-                worker_id: receipt.fence.worker_id,
-                lease_id: receipt.fence.lease_id,
-                fencing_token: receipt.fence.fencing_token,
-                lease_expires_at: receipt.lease_expires_at,
-            };
-            let attempt = &successor;
-            let loaded = journal
-                .load_checkpoint(attempt)
-                .await
-                .expect("reload committed checkpoint");
-            journal
-                .recover_checkpoint(
-                    attempt,
-                    loaded,
-                    ModelRecoveryConstraints {
-                        recovery_policy: policy,
-                    },
-                )
-                .await
-                .expect("recover interrupted provider start")
-                .checkpoint
         }
         FailedStart::Provider | FailedStart::Preflight | FailedStart::EmptyResponse => {
             let provider_failure = ModelFailure {
@@ -254,6 +195,7 @@ pub async fn exercise_failed_start_with_policy(
                 },
                 provider_failure,
                 retry_after_ms: None,
+                rejected_encoded_body_bytes: None,
                 resolution: ModelFailureResolution::RetryNewAttempt,
             };
             if exhausted {

@@ -102,6 +102,8 @@ impl ProviderNormalizer {
         }
         if let Some(usage) = object.get("usageMetadata") {
             self.google.current_usage = Some(google_usage(usage)?);
+            self.google.current_cache =
+                cache_observation::decode_google_generate(usage, self.usage_decoder);
         }
         // Cache attribution may arrive only in the final frame. An intermediate
         // snapshot can overstate uncached input, so publish settled usage per hop.
@@ -110,6 +112,12 @@ impl ProviderNormalizer {
         {
             self.google.completed_usage = google_usage_sum(self.google.completed_usage, usage)?;
             events.push(ModelStreamEvent::Usage(self.google.completed_usage));
+            if let Some(obs) = self.google.current_cache.take() {
+                let summed =
+                    cache_observation::sum_cache_observations(self.google.completed_cache, obs);
+                self.google.completed_cache = Some(summed);
+                self.cache_observation = Some(summed);
+            }
         }
         if invalid_generation {
             self.terminal = true;
@@ -120,6 +128,7 @@ impl ProviderNormalizer {
                 retryable: true,
                 retry_after_ms: None,
                 diagnostic_ref: self.response_ref.clone(),
+                encoded_body_bytes: None,
             }));
             return Ok(events);
         }
@@ -227,6 +236,8 @@ impl ProviderNormalizer {
             });
         if let Some(usage) = observed_usage {
             self.interaction_usage = Some(interaction_usage(usage)?);
+            self.interaction_cache_observation =
+                cache_observation::decode_google_interactions(usage, self.usage_decoder);
         }
         let mut events = Vec::new();
         match event_type {
@@ -414,6 +425,14 @@ impl ProviderNormalizer {
                                 google_usage_sum(self.google.completed_usage, usage)?;
                             events.push(ModelStreamEvent::Usage(self.google.completed_usage));
                         }
+                        if let Some(obs) = self.interaction_cache_observation.take() {
+                            let summed = cache_observation::sum_cache_observations(
+                                self.google.completed_cache,
+                                obs,
+                            );
+                            self.google.completed_cache = Some(summed);
+                            self.cache_observation = Some(summed);
+                        }
                     }
                     "completed" => {
                         self.pending_stop = Some(if self.tools.is_empty() {
@@ -492,6 +511,8 @@ pub(super) struct GoogleState {
     hops: u32,
     pub(super) completed_usage: ModelUsage,
     current_usage: Option<ModelUsage>,
+    pub(super) completed_cache: Option<CacheObservation>,
+    current_cache: Option<CacheObservation>,
 }
 
 impl ProviderNormalizer {
@@ -520,6 +541,7 @@ impl ProviderNormalizer {
                 self.response_ref = None;
                 self.pending_stop = None;
                 self.interaction_usage = None;
+                self.interaction_cache_observation = None;
             }
         }
         self.capture_response_ref(value)

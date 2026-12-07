@@ -44,6 +44,7 @@ impl ContextPlanner for ContextSource {
             input.consecutive_empty_responses,
         );
         iteration.request.invocation.timing = input.invocation_timing;
+        iteration.tools_closed = input.mode == ContextPlanMode::FinalReply;
         iteration.request.input.extend(
             lock(&self.journal.tool_results)
                 .iter()
@@ -513,6 +514,7 @@ pub(super) async fn model_startup_and_transport_failure_need_independent_stop_pr
                     retryable: true,
                     retry_after_ms: None,
                     diagnostic_ref: None,
+                    encoded_body_bytes: None,
                 }),
             ]),
             ExecutionStopReason::ExecutionFailed,

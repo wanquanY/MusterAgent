@@ -215,6 +215,7 @@ pub(crate) fn canonical_request(
         stream_budget: request.stream_budget,
         max_output_tokens: request.max_output_tokens,
         temperature: None,
+        effective_max_body_bytes: None,
     };
     if let Some(continuation) = &request.continuation {
         canonical.invocation.parent_invocation_id = Some(continuation.parent_invocation_id);
@@ -649,6 +650,7 @@ pub(crate) mod tests {
                     retryable: true,
                     retry_after_ms: None,
                     diagnostic_ref: None,
+                    encoded_body_bytes: None,
                 })],
                 ProviderMode::InterruptedStream => vec![
                     Ok(started),
@@ -1135,6 +1137,7 @@ mod failure_classification_tests {
             retryable: true,
             retry_after_ms: None,
             diagnostic_ref: None,
+            encoded_body_bytes: None,
         };
         assert!(provider_failure(&error, false).retryable);
         assert!(provider_failure(&error, true).is_indeterminate());
@@ -1162,6 +1165,7 @@ mod failure_classification_tests {
                 retryable: true,
                 retry_after_ms: None,
                 diagnostic_ref: None,
+                encoded_body_bytes: None,
             };
             let mapped = provider_failure(&error, false);
             assert_eq!(mapped.code, expected);

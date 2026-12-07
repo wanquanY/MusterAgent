@@ -152,6 +152,7 @@ message AgentJournalFailedModel {
   AgentJournalModelFailure provider_failure = 3;
   optional uint64 retry_after_ms = 4;
   PersistentRecoveryPolicyV1 persistent_recovery_v1 = 5;
+  optional uint64 rejected_encoded_body_bytes = 6;
   oneof resolution {
     uint32 retry_fallback_route_ordinal = 10;
     AgentJournalUnit retry_new_attempt = 11;

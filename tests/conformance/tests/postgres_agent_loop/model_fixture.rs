@@ -15,6 +15,7 @@ pub(super) fn model_iteration(
         assistant_output_id: OutputId::generate(),
         reasoning_output_id: OutputId::generate(),
         request_ref,
+        tools_closed: false,
         request: CanonicalModelRequest {
             invocation: InvocationContext {
                 invocation_id,
@@ -87,6 +88,7 @@ pub(super) fn model_iteration(
                     .model_stream,
             max_output_tokens: NonZeroU64::new(256).expect("output"),
             temperature: Some(0.2),
+            effective_max_body_bytes: None,
         },
     }
 }

@@ -8,7 +8,7 @@ use musteragent_content_ref::{ContentRef, MediaType};
 use musteragent_identity::{ContentId, DottedKey, TenantId, UtcTimestamp};
 use musteragent_object_store::ObjectStoreBlobStore;
 use musteragent_postgres::{
-    ContentGcPolicy, INLINE_CONTENT_MAX_BYTES, PostgresContentStore, PostgresTieredBlobStore,
+    ContentGcPolicy, INLINE_CONTENT_MAX_BYTES, ObservedObjectTier, PostgresContentStore,
 };
 use musteragent_runtime_content::{
     ApplicationFuture, BlobIdentity, BlobStore, BlobStoreError, ContentSink, ContentStore,
@@ -31,8 +31,7 @@ impl Fixture {
         let pool = postgres.pool().await.unwrap();
         musteragent_conformance::migrate(&pool).await.unwrap();
         let remote = Arc::new(ObjectStoreBlobStore::in_memory());
-        let blobs: Arc<dyn BlobStore> =
-            Arc::new(PostgresTieredBlobStore::new(pool.clone(), remote.clone()));
+        let blobs: Arc<dyn BlobStore> = Arc::new(ObservedObjectTier::new(remote.clone()));
         let key = DottedKey::new("test.shared").unwrap();
         let keys = Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [31; 32])]).unwrap());
         Self {

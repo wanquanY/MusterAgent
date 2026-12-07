@@ -82,6 +82,8 @@ impl PostgresContextPlanStore {
         compaction: Option<ContextCompactionResolutionCommit>,
     ) -> Result<ContextPlanResolution, PostgresContextPlanError> {
         plan.snapshot.validate()?;
+        plan.validate_request()
+            .map_err(|_| PostgresContextPlanError::IdentityMismatch)?;
         if plan.snapshot.run_id != plan.attempt.run_id
             || plan.generation
                 != plan
@@ -726,20 +728,21 @@ async fn insert_context_plan(
              snapshot_id, tenant_id, conversation_id, run_id, attempt_id,
              iteration, parent_snapshot_id, source_sequence_from,
              source_sequence_to, retained_record_ids, summary_content_id,
-             summary_content_hash, summary_content_bytes, request_content_id,
+             summary_content_hash, summary_content_bytes, request_codec,
              request_content_hash, request_content_bytes, input_tokens_before,
              input_tokens_after, model_route_ref, checksum, invocation_id,
              assistant_message_id, assistant_output_id, reasoning_output_id,
              ledger_record_id, committed_sequence, created_at_ms,
              delivery_repair_binding, delivery_repair_source_invocation_id,
              lineage_generation,predecessor_snapshot_id,predecessor_generation,predecessor_checksum,
-             control_record_id,control_sequence,control_kind
+             control_record_id,control_sequence,control_kind,request_logical_sha256,
+             effective_max_body_bytes,request_base_bytes
          )
          SELECT $1, run.tenant_id, run.conversation_id, $2, $3,
                 $4, $5, $6::bigint, $7::bigint, $8, $9, $10,
                 $11::bigint, $12, $13, $14::bigint, $15, $16,
                 $17, $18, $19, $20, $21, $22, $23, $24::bigint, $25, $26, $27,
-                $28,$29,$30,$31,$32,$33::bigint,$34
+                $28,$29,$30,$31,$32,$33::bigint,$34,$35,$36::bigint,$37::bigint
          FROM runtime.runs AS run
          WHERE run.run_id = $2",
     )
@@ -764,9 +767,10 @@ async fn insert_context_plan(
             .to_vec(),
     )
     .bind(plan.snapshot.structured_summary_ref.byte_length.to_string())
-    .bind(plan.snapshot.model_request_ref.content_id.into_uuid())
-    .bind(plan.snapshot.model_request_ref.sha256.into_bytes().to_vec())
-    .bind(plan.snapshot.model_request_ref.byte_length.to_string())
+    // The request itself is not stored: only its record.
+    .bind(i16::from(plan.request.record.codec_version))
+    .bind(plan.request.record.sha256.into_bytes().to_vec())
+    .bind(plan.request.record.byte_length.to_string())
     .bind(i64::try_from(plan.snapshot.input_tokens_before)?)
     .bind(i64::try_from(plan.snapshot.input_tokens_after)?)
     .bind(plan.snapshot.model_route_ref.as_str())
@@ -788,6 +792,9 @@ async fn insert_context_plan(
     .bind(plan.snapshot.plan_lineage.and_then(|v|v.control).map(|v|v.record_id.into_uuid()))
     .bind(plan.snapshot.plan_lineage.and_then(|v|v.control).map(|v|v.sequence.get().to_string()))
     .bind(plan.snapshot.plan_lineage.and_then(|v|v.control).map(|v|match v.kind {musteragent_run::RunControlKind::Steering=>1i16,musteragent_run::RunControlKind::FollowUp=>2i16}))
+    .bind(plan.request.record.logical_sha256.into_bytes().to_vec())
+    .bind(plan.effective_max_body_bytes.map(i64::try_from).transpose()?)
+    .bind(plan.request_base_bytes.map(i64::try_from).transpose()?)
     .execute(&mut *transaction)
     .await?;
     if inserted.rows_affected() == 1 {

@@ -1,18 +1,28 @@
 //! Bounded, disposable immutable bytes for the authoritative ContentStore.
 //!
 //! This is deliberately not a ContentStore decorator: a cache lookup cannot
-//! replace the current tenant, tombstone, retention or locator checks. A store
-//! captures a read generation BEFORE opening its metadata view, authorizes the
-//! complete ContentRef in that view, then calls `get_after_authorization`.
-//! Deletion/erasure invalidates the cache at the storage commit boundary. The
-//! generation also prevents a delayed blob read from repopulating an erased
-//! entry. Distributed stores must additionally recheck authoritative metadata
-//! and propagate erasure to every process; this local generation is not a
-//! distributed authorization epoch.
+//! replace the current tenant, tombstone, retention or locator checks. Every
+//! entry is named for all time by its key: raw bytes by the exact ContentRef
+//! together with the row versions the store authorized it at
+//! ([`ContentVersion`]), derived material by a digest of all of its
+//! dependencies. An entry is therefore never stale, and a store needs no
+//! revocation protocol to stay correct: it authorizes the complete reference
+//! in a current metadata read, then looks up the entry for exactly the versions
+//! that read returned. Storage, budget and least-recently-used eviction are an
+//! [`ImmutableCache`].
+//!
+//! Erasure only has to free memory. [`VerifiedContentCache::invalidate_tenant`]
+//! drops one tenant's entries and fences that tenant's reads that began
+//! before it, so a delayed read cannot put erased bytes back. Fences are kept
+//! per tenant stripe, so one tenant's erasure neither discards nor fences
+//! another tenant beyond a stripe collision, and public release material
+//! (which belongs to no tenant) is never touched by a tenant's erasure.
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Debug, Formatter};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use musteragent_content_ref::{ContentRef, Sha256};
@@ -20,6 +30,7 @@ mod material;
 mod public_release;
 pub use material::RetainedContentMaterial;
 use musteragent_identity::TenantId;
+use musteragent_runtime_contract::{ImmutableCache, ImmutableCacheBudget, ImmutableKey};
 use thiserror::Error;
 
 use crate::{ContentStoreError, verify_content};
@@ -30,6 +41,27 @@ use crate::{ContentStoreError, verify_content};
 const ENTRY_OVERHEAD_BYTES: usize = 512;
 const DEFAULT_MAX_ENTRIES: usize = 16_384;
 pub const DEFAULT_CONTENT_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Tenant fences are striped: a fixed array instead of a registry that would
+/// grow with every tenant ever seen. A collision only fences conservatively.
+const FENCE_STRIPES: usize = 64;
+
+/// The durable row versions at which a store's metadata read authorized a
+/// ContentRef, for example PostgreSQL's `xmin` of the reference row and of the
+/// row holding its bytes.
+///
+/// Opaque to the cache: equal values name the same stored rows. Cached bytes
+/// are served only to a read that authorized the same versions, so a reference
+/// row that was erased and written again never reuses bytes cached for the
+/// previous one.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ContentVersion(Arc<str>);
+
+impl ContentVersion {
+    #[must_use]
+    pub fn new(versions: impl Into<Arc<str>>) -> Self {
+        Self(versions.into())
+    }
+}
 
 /// A local publication fence, never an authorization capability.
 ///
@@ -38,19 +70,24 @@ pub const DEFAULT_CONTENT_CACHE_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Clone)]
 pub struct ContentCacheRead {
     tenant_id: TenantId,
-    generation: Arc<()>,
+    generation: ContentCacheGeneration,
 }
 
 /// Capture before resolving a Run's tenant and reading its metadata. Binding
 /// the subsequently authorized tenant preserves this original generation.
 #[derive(Clone)]
-pub struct ContentCacheGeneration(Arc<()>);
+pub struct ContentCacheGeneration {
+    instance: Arc<()>,
+    /// The fence sequence when the generation was captured. A later
+    /// invalidation of the read's tenant stripe, or a clear, fences it.
+    at: u64,
+}
 
 impl ContentCacheGeneration {
     pub fn for_tenant(&self, tenant_id: TenantId) -> ContentCacheRead {
         ContentCacheRead {
             tenant_id,
-            generation: self.0.clone(),
+            generation: self.clone(),
         }
     }
 }
@@ -89,9 +126,16 @@ struct CacheKey {
     identity: CacheIdentity,
 }
 
+/// Bytes are named by the exact reference and its authorized row versions,
+/// material by every dependency's digest: neither value can ever change.
+impl ImmutableKey for CacheKey {}
+
 #[derive(Clone, Eq, PartialEq, Hash)]
 enum CacheIdentity {
-    Bytes(ContentRef),
+    Bytes {
+        reference: ContentRef,
+        version: ContentVersion,
+    },
     Material {
         purpose: &'static str,
         digest: Sha256,
@@ -105,27 +149,42 @@ enum CacheValue {
     Material(Arc<dyn Any + Send + Sync>),
 }
 
-struct Entry {
-    value: CacheValue,
-    tick: u64,
-    weight: usize,
+struct Fences {
+    /// Incremented by every invalidation; generations capture it.
+    sequence: u64,
+    /// Sequence of the last [`VerifiedContentCache::clear`].
+    cleared_at: u64,
+    /// Sequence of the last invalidation of a tenant in each stripe.
+    tenant_invalidated_at: [u64; FENCE_STRIPES],
 }
 
-struct State {
-    generation: Arc<()>,
-    entries: HashMap<CacheKey, Entry>,
-    recency: BTreeMap<u64, CacheKey>,
-    clock: u64,
-    stats: ContentCacheStats,
-    /// See [`VerifiedContentCache::suspended`].
-    retaining: bool,
+impl Fences {
+    fn admit_tenant(&self, read: &ContentCacheRead) -> bool {
+        self.cleared_at <= read.generation.at
+            && self.tenant_invalidated_at[stripe(read.tenant_id)] <= read.generation.at
+    }
+}
+
+fn stripe(tenant_id: TenantId) -> usize {
+    let mut hasher = DefaultHasher::new();
+    tenant_id.hash(&mut hasher);
+    usize::try_from(hasher.finish() % FENCE_STRIPES as u64).unwrap_or_default()
 }
 
 /// Shared by clones of one storage adapter. Dropping this cache loses no facts.
 pub struct VerifiedContentCache {
     max_bytes: usize,
     max_entries: usize,
-    state: Mutex<State>,
+    instance: Arc<()>,
+    /// `None` when either limit is zero: reads succeed and nothing is kept.
+    entries: Option<ImmutableCache<CacheKey, CacheValue>>,
+    /// Held across a fence check and the lookup or publication it admits, and
+    /// across an invalidation's fence update and removal: a publication
+    /// either precedes an invalidation (which then removes it) or is fenced.
+    fences: Mutex<Fences>,
+    material_hits: AtomicU64,
+    material_misses: AtomicU64,
+    invalidations: AtomicU64,
     // Fixed-memory admission stripes. Colliding identities only serialize;
     // they never share material or authority. No attacker-controlled key map.
     decode_locks: [tokio::sync::Mutex<()>; 64],
@@ -151,66 +210,24 @@ impl VerifiedContentCache {
     /// Zero in either limit disables retention without rejecting a valid read.
     #[must_use]
     pub fn new(max_bytes: usize, max_entries: usize) -> Self {
-        Self::with_retention(max_bytes, max_entries, true)
-    }
-
-    /// The default cache, retaining nothing until [`Self::resume_retention`].
-    ///
-    /// A store shared by several processes may retain only while it receives
-    /// the other processes' invalidations, and that feed connects after the
-    /// process is composed. Consumers take their handle once, at composition.
-    /// A store that handed out the cache only once the feed existed gave those
-    /// consumers nothing, for the life of the process. The gate therefore lives
-    /// here: every handle is the same cache, and it reads as empty and keeps
-    /// nothing exactly while retention is suspended.
-    #[must_use]
-    pub fn suspended() -> Self {
-        Self::with_retention(DEFAULT_CONTENT_CACHE_BYTES, DEFAULT_MAX_ENTRIES, false)
-    }
-
-    fn with_retention(max_bytes: usize, max_entries: usize, retaining: bool) -> Self {
+        let entries = NonZeroUsize::new(max_entries)
+            .zip(NonZeroUsize::new(max_bytes))
+            .map(|(entries, bytes)| ImmutableCache::new(ImmutableCacheBudget::new(entries, bytes)));
         Self {
             max_bytes,
             max_entries,
-            decode_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
-            state: Mutex::new(State {
-                generation: Arc::new(()),
-                entries: HashMap::new(),
-                recency: BTreeMap::new(),
-                clock: 0,
-                stats: ContentCacheStats::default(),
-                retaining,
+            instance: Arc::new(()),
+            entries,
+            fences: Mutex::new(Fences {
+                sequence: 0,
+                cleared_at: 0,
+                tenant_invalidated_at: [0; FENCE_STRIPES],
             }),
+            material_hits: AtomicU64::new(0),
+            material_misses: AtomicU64::new(0),
+            invalidations: AtomicU64::new(0),
+            decode_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         }
-    }
-
-    /// Starts retaining, from an empty cache and a new publication fence.
-    pub fn resume_retention(&self) -> Result<(), ContentCacheError> {
-        self.set_retention(true)
-    }
-
-    /// Discards everything and keeps nothing until retention resumes. Reads
-    /// still succeed: lookups miss and publications return their value.
-    pub fn suspend_retention(&self) -> Result<(), ContentCacheError> {
-        self.set_retention(false)
-    }
-
-    /// Whether a publication made now could be retained.
-    #[must_use]
-    pub fn is_retaining(&self) -> bool {
-        self.lock().is_ok_and(|state| state.retaining)
-    }
-
-    fn set_retention(&self, retaining: bool) -> Result<(), ContentCacheError> {
-        let mut state = self.lock()?;
-        state.discard_all();
-        state.retaining = retaining;
-        Ok(())
-    }
-
-    /// Whether a value of `weight` may be kept by a cache in `state`.
-    fn admits(&self, state: &State, weight: usize) -> bool {
-        state.retaining && self.max_entries != 0 && weight <= self.max_bytes
     }
 
     pub fn begin_read(&self, tenant_id: TenantId) -> Result<ContentCacheRead, ContentCacheError> {
@@ -218,38 +235,40 @@ impl VerifiedContentCache {
     }
 
     pub fn begin_generation(&self) -> Result<ContentCacheGeneration, ContentCacheError> {
-        Ok(ContentCacheGeneration(Arc::clone(&self.lock()?.generation)))
+        Ok(ContentCacheGeneration {
+            instance: Arc::clone(&self.instance),
+            at: self.fences()?.sequence,
+        })
     }
 
-    /// The caller must have just authorized the exact reference, including its
-    /// tenant, current deletion/retention state and storage identity.
+    /// The caller must have just authorized the exact reference at `version`,
+    /// including its tenant, current deletion/retention state and storage
+    /// identity, in the metadata read that returned `version`.
     pub fn get_after_authorization(
         &self,
         read: &ContentCacheRead,
         reference: &ContentRef,
+        version: &ContentVersion,
     ) -> Result<Option<Arc<[u8]>>, ContentCacheError> {
-        let mut state = self.lock()?;
-        state.check_read(read)?;
-        let key = CacheKey {
-            tenant_id: Some(read.tenant_id),
-            identity: CacheIdentity::Bytes(reference.clone()),
-        };
-        let Some(value) = state.get(&key) else {
+        let _fences = self.admitted(read)?;
+        let Some(entries) = &self.entries else {
             return Ok(None);
         };
-        let CacheValue::Bytes(bytes) = value else {
-            return Err(ContentStoreError::Invariant.into());
-        };
-        Ok(Some(bytes))
+        match entries.get(&bytes_key(read, reference, version)).as_deref() {
+            None => Ok(None),
+            Some(CacheValue::Bytes(bytes)) => Ok(Some(Arc::clone(bytes))),
+            Some(CacheValue::Material(_)) => Err(ContentStoreError::Invariant.into()),
+        }
     }
 
-    /// Verifies immutable bytes outside the lock and publishes only if no
-    /// invalidation has intervened since the metadata read began. Over-budget
-    /// objects are returned intact but not retained.
+    /// Verifies immutable bytes outside the lock and keeps them under the
+    /// authorized versions unless the read's tenant was invalidated since the
+    /// read began. Over-budget objects are returned intact but not retained.
     pub fn publish_after_authorization(
         &self,
         read: &ContentCacheRead,
         reference: &ContentRef,
+        version: &ContentVersion,
         bytes: Vec<u8>,
     ) -> Result<Arc<[u8]>, ContentCacheError> {
         verify_content(reference, &bytes)?;
@@ -259,164 +278,100 @@ impl VerifiedContentCache {
             .and_then(|value| value.checked_add(reference.media_type.as_str().len() * 2))
             .ok_or(ContentStoreError::TooLarge)?;
         let bytes: Arc<[u8]> = bytes.into();
-        let mut state = self.lock()?;
-        state.check_read(read)?;
-        if !self.admits(&state, weight) {
+        let _fences = self.admitted(read)?;
+        let Some(entries) = &self.entries else {
             return Ok(bytes);
-        }
-        let key = CacheKey {
-            tenant_id: Some(read.tenant_id),
-            identity: CacheIdentity::Bytes(reference.clone()),
         };
-        let value = state.publish(
-            key,
+        let kept = entries.insert(
+            bytes_key(read, reference, version),
             CacheValue::Bytes(bytes),
             weight,
-            self.max_entries,
-            self.max_bytes,
-        )?;
-        let CacheValue::Bytes(bytes) = value else {
-            return Err(ContentStoreError::Invariant.into());
-        };
-        Ok(bytes)
+        );
+        match kept.as_ref() {
+            CacheValue::Bytes(bytes) => Ok(Arc::clone(bytes)),
+            CacheValue::Material(_) => Err(ContentStoreError::Invariant.into()),
+        }
     }
 
-    /// Fences all outstanding publications and discards this tenant's bytes.
-    /// The global publication fence intentionally invalidates other in-flight
-    /// reads conservatively; unrelated already-cached entries stay available
-    /// after a new authorization read. This avoids an unbounded tenant epoch
-    /// registry in a disposable process cache.
+    /// Discards this tenant's bytes and material and fences the tenant's reads
+    /// that began before it. Other tenants and public release material are
+    /// untouched; a stripe collision only fences a concurrent read.
     pub fn invalidate_tenant(&self, tenant_id: TenantId) -> Result<(), ContentCacheError> {
-        let mut state = self.lock()?;
-        state.generation = Arc::new(());
-        let removed: Vec<_> = state
-            .entries
-            .keys()
-            .filter(|key| key.tenant_id == Some(tenant_id))
-            .cloned()
-            .collect();
-        for key in removed {
-            if let Some(entry) = state.entries.remove(&key) {
-                state.recency.remove(&entry.tick);
-                state.stats.retained_bytes -= entry.weight;
-            }
+        let mut fences = self.fences()?;
+        fences.sequence += 1;
+        fences.tenant_invalidated_at[stripe(tenant_id)] = fences.sequence;
+        if let Some(entries) = &self.entries {
+            entries.retain(|key| key.tenant_id != Some(tenant_id));
         }
-        state.stats.entries = state.entries.len();
-        state.stats.invalidations = state.stats.invalidations.saturating_add(1);
+        drop(fences);
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
+    /// Discards everything, public release material included, and fences
+    /// every tenant read that began before it.
     pub fn clear(&self) -> Result<(), ContentCacheError> {
-        self.lock()?.discard_all();
+        let mut fences = self.fences()?;
+        fences.sequence += 1;
+        fences.cleared_at = fences.sequence;
+        if let Some(entries) = &self.entries {
+            entries.retain(|_| false);
+        }
+        drop(fences);
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn stats(&self) -> Result<ContentCacheStats, ContentCacheError> {
-        Ok(self.lock()?.stats)
+        let retained = self
+            .entries
+            .as_ref()
+            .map(ImmutableCache::stats)
+            .unwrap_or_default();
+        Ok(ContentCacheStats {
+            entries: retained.entries,
+            retained_bytes: retained.bytes,
+            hits: retained.hits,
+            misses: retained.misses,
+            material_hits: self.material_hits.load(Ordering::Relaxed),
+            material_misses: self.material_misses.load(Ordering::Relaxed),
+            evictions: retained.evictions,
+            invalidations: self.invalidations.load(Ordering::Relaxed),
+        })
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, State>, ContentCacheError> {
-        self.state
+    fn fences(&self) -> Result<MutexGuard<'_, Fences>, ContentCacheError> {
+        self.fences
             .lock()
             .map_err(|_| ContentCacheError::Unavailable)
     }
-}
 
-impl State {
-    /// Empties the cache and fences every outstanding publication.
-    fn discard_all(&mut self) {
-        self.generation = Arc::new(());
-        self.entries.clear();
-        self.recency.clear();
-        self.stats.entries = 0;
-        self.stats.retained_bytes = 0;
-        self.stats.invalidations = self.stats.invalidations.saturating_add(1);
-    }
-
-    fn get(&mut self, key: &CacheKey) -> Option<CacheValue> {
-        let Some(entry) = self.entries.get(key) else {
-            self.stats.misses = self.stats.misses.saturating_add(1);
-            if matches!(key.identity, CacheIdentity::Material { .. }) {
-                self.stats.material_misses = self.stats.material_misses.saturating_add(1);
-            }
-            return None;
-        };
-        let value = entry.value.clone();
-        let old_tick = entry.tick;
-        self.recency.remove(&old_tick);
-        let tick = self.next_tick();
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.tick = tick;
-        }
-        self.recency.insert(tick, key.clone());
-        self.stats.hits = self.stats.hits.saturating_add(1);
-        if matches!(key.identity, CacheIdentity::Material { .. }) {
-            self.stats.material_hits = self.stats.material_hits.saturating_add(1);
-        }
-        Some(value)
-    }
-
-    fn publish(
-        &mut self,
-        key: CacheKey,
-        value: CacheValue,
-        weight: usize,
-        max_entries: usize,
-        max_bytes: usize,
-    ) -> Result<CacheValue, ContentCacheError> {
-        if let Some(entry) = self.entries.get(&key) {
-            return Ok(entry.value.clone());
-        }
-        while self.entries.len() >= max_entries || self.stats.retained_bytes > max_bytes - weight {
-            let Some((tick, evicted_key)) = self.recency.pop_first() else {
-                return Err(ContentStoreError::Invariant.into());
-            };
-            let Some(evicted) = self.entries.remove(&evicted_key) else {
-                return Err(ContentStoreError::Invariant.into());
-            };
-            if evicted.tick != tick {
-                return Err(ContentStoreError::Invariant.into());
-            }
-            self.stats.retained_bytes -= evicted.weight;
-            self.stats.evictions = self.stats.evictions.saturating_add(1);
-        }
-        let tick = self.next_tick();
-        self.recency.insert(tick, key.clone());
-        self.entries.insert(
-            key,
-            Entry {
-                value: value.clone(),
-                tick,
-                weight,
-            },
-        );
-        self.stats.entries = self.entries.len();
-        self.stats.retained_bytes += weight;
-        Ok(value)
-    }
-
-    fn check_read(&self, read: &ContentCacheRead) -> Result<(), ContentCacheError> {
-        if Arc::ptr_eq(&self.generation, &read.generation) {
-            Ok(())
+    /// The fence lock, which the caller holds while it uses the entries, if
+    /// no invalidation fenced `read` since it began.
+    fn admitted(
+        &self,
+        read: &ContentCacheRead,
+    ) -> Result<MutexGuard<'_, Fences>, ContentCacheError> {
+        let fences = self.fences()?;
+        if Arc::ptr_eq(&self.instance, &read.generation.instance) && fences.admit_tenant(read) {
+            Ok(fences)
         } else {
             Err(ContentCacheError::Invalidated)
         }
     }
+}
 
-    fn next_tick(&mut self) -> u64 {
-        if self.clock == u64::MAX {
-            let ordered = std::mem::take(&mut self.recency);
-            self.clock = 0;
-            for (_, key) in ordered {
-                self.clock += 1;
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.tick = self.clock;
-                }
-                self.recency.insert(self.clock, key);
-            }
-        }
-        self.clock += 1;
-        self.clock
+fn bytes_key(
+    read: &ContentCacheRead,
+    reference: &ContentRef,
+    version: &ContentVersion,
+) -> CacheKey {
+    CacheKey {
+        tenant_id: Some(read.tenant_id),
+        identity: CacheIdentity::Bytes {
+            reference: reference.clone(),
+            version: version.clone(),
+        },
     }
 }
 

@@ -122,6 +122,7 @@ impl PostgresAgentLoopJournal {
                 .ok_or(PostgresAgentLoopJournalError::CorruptState)?,
             request_ref,
             request,
+            tools_closed: false,
         };
         let mut binding = record.binding();
         binding.owner_attempt_id = attempt.attempt_id;

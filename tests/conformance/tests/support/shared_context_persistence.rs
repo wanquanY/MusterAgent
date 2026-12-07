@@ -47,6 +47,7 @@ pub(super) async fn run_context_plan_attempt_takeover_fixture() {
         Arc::new(PostgresContextPlanStore::new(pool.clone(), ledger_codec)),
         Arc::new(CanonicalJsonContextCodec),
         Arc::new(FixtureContextCompactor),
+        Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
     );
     let first = planner
         .prepare_model_iteration(ContextPlanInput {
@@ -108,7 +109,7 @@ pub(super) async fn run_context_plan_attempt_takeover_fixture() {
 
     let row = sqlx::query(
         "SELECT count(*) OVER () AS plan_count, attempt_id, invocation_id,
-                request_content_id, checksum
+                request_content_id, request_content_hash, checksum
          FROM runtime.context_plans
          WHERE run_id = $1 AND iteration = 1",
     )
@@ -126,9 +127,12 @@ pub(super) async fn run_context_plan_attempt_takeover_fixture() {
         row.get::<uuid::Uuid, _>("invocation_id"),
         recovered.invocation_id.into_uuid(),
     );
+    // The plan records the original request by digest; its bytes are never
+    // stored.
+    assert_eq!(row.get::<Option<uuid::Uuid>, _>("request_content_id"), None);
     assert_eq!(
-        row.get::<uuid::Uuid, _>("request_content_id"),
-        first.request_ref.content_id.into_uuid(),
+        row.get::<Vec<u8>, _>("request_content_hash"),
+        first.request_ref.sha256.into_bytes(),
         "logical plan evidence remains immutable",
     );
     assert_eq!(row.get::<Vec<u8>, _>("checksum").len(), Sha256::LENGTH);

@@ -5,12 +5,17 @@ use musteragent_execution_context::DialogueContextCut;
 use musteragent_persistence_codec::dialogue_context_codec;
 use prost::Message;
 
+pub(super) struct DialogueHistoryMaterialBatch {
+    pub(super) entries: Vec<ContextEntry>,
+    pub(super) attachment_display_names: BTreeMap<ContentId, String>,
+}
+
 impl PostgresContextMaterialSource {
     pub(super) async fn materialize_dialogue_history(
         &self,
         input: &ContextPlanInput,
         window: Option<&DialogueContextWindow>,
-    ) -> Result<Vec<ContextEntry>, PostgresContextMaterialError> {
+    ) -> Result<DialogueHistoryMaterialBatch, PostgresContextMaterialError> {
         self.materialize_dialogue_history_after(input, window, None)
             .await
     }
@@ -20,9 +25,12 @@ impl PostgresContextMaterialSource {
         input: &ContextPlanInput,
         window: Option<&DialogueContextWindow>,
         after_seq: Option<u64>,
-    ) -> Result<Vec<ContextEntry>, PostgresContextMaterialError> {
+    ) -> Result<DialogueHistoryMaterialBatch, PostgresContextMaterialError> {
         let Some(window) = window else {
-            return Ok(vec![]);
+            return Ok(DialogueHistoryMaterialBatch {
+                entries: vec![],
+                attachment_display_names: BTreeMap::new(),
+            });
         };
         self.require_dialogue_window_current(input, window).await?;
         let cut = &window.frozen_cut;
@@ -38,6 +46,7 @@ impl PostgresContextMaterialSource {
             ));
         }
         let mut entries = Vec::new();
+        let mut attachment_display_names = BTreeMap::new();
         let checkpoint_through = after_seq.unwrap_or_else(|| {
             window
                 .checkpoint
@@ -154,6 +163,20 @@ impl PostgresContextMaterialSource {
         }
         let bodies = ContentBatch::load(self.content.as_ref(), cut.tenant_id, &body_refs).await?;
         for (binding, page) in decoded {
+            for entry in &page.entries {
+                if let musteragent_execution_context::AgentDialogueContent::UserMessage {
+                    input_attachments,
+                    ..
+                } = &entry.content
+                {
+                    for attachment in input_attachments {
+                        attachment_display_names.insert(
+                            attachment.content_ref.content_id,
+                            attachment.display_name.as_str().to_owned(),
+                        );
+                    }
+                }
+            }
             let history = self
                 .dialogue_history(input.attempt.run_id, &page, &bodies)
                 .await?;
@@ -168,7 +191,10 @@ impl PostgresContextMaterialSource {
                 history,
             )?);
         }
-        Ok(entries)
+        Ok(DialogueHistoryMaterialBatch {
+            entries,
+            attachment_display_names,
+        })
     }
 }
 

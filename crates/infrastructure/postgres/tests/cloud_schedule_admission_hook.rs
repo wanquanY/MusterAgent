@@ -25,9 +25,9 @@ use musteragent_model::{
 use musteragent_persistence_codec::ProtobufSnapshotCodec;
 use musteragent_policy::{Decision, PermissionMode};
 use musteragent_postgres::{
-    PostgresAgentDefinitionStore, PostgresCloudDelegation, PostgresCloudScheduleTools,
-    PostgresContentStore, PostgresDispatchStore, PostgresOwnedAgentStore,
-    PostgresScheduleDispatcher, PostgresScheduleService, PostgresTieredBlobStore,
+    ObservedObjectTier, PostgresAgentDefinitionStore, PostgresCloudDelegation,
+    PostgresCloudScheduleTools, PostgresContentStore, PostgresDispatchStore,
+    PostgresOwnedAgentStore, PostgresScheduleDispatcher, PostgresScheduleService,
     PostgresToolInvocationStore, PreTriggerDecision, RefreshedAutomationPartition,
     ScheduleAdmissionHook, ScheduleAdmissionHookError, ScheduleTriggerContext, migrate,
 };
@@ -127,10 +127,7 @@ impl CloudScheduleFixture {
         let key = DottedKey::new("test.k9.schedules").expect("keyring domain");
         let keys =
             Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [41_u8; 32])]).expect("keyring"));
-        let blobs = Arc::new(PostgresTieredBlobStore::new(
-            pool.clone(),
-            Arc::new(MemoryBlobs::default()),
-        ));
+        let blobs = Arc::new(ObservedObjectTier::new(Arc::new(MemoryBlobs::default())));
         let content = Arc::new(PostgresContentStore::new(pool.clone(), blobs, keys.clone()));
         let codec: Arc<dyn LedgerPayloadEncoder> = Arc::new(TestLedgerCodec);
 
@@ -494,7 +491,7 @@ impl CloudScheduleFixture {
         .await
         .expect("insert activity");
         sqlx::query(
-            "INSERT INTO capability.runtime_snapshots(runtime_snapshot_id,tenant_id,conversation_id,run_id,schema_version,encoded_snapshot,content_hash,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+            "WITH body AS (INSERT INTO capability.runtime_snapshot_bodies(tenant_id,body_sha256,encoded_snapshot_body,created_at_ms) VALUES($2,$7,$6,$8) ON CONFLICT DO NOTHING) INSERT INTO capability.runtime_snapshots(runtime_snapshot_id,tenant_id,conversation_id,run_id,schema_version,body_sha256,encoded_snapshot_envelope,content_hash,created_at_ms) VALUES($1,$2,$3,$4,$5,$7,''::bytea,$7,$8)",
         )
         .bind(snapshot_id.into_uuid())
         .bind(owner.tenant_id.into_uuid())
@@ -642,21 +639,25 @@ impl CloudScheduleFixture {
     }
 
     async fn load_run_snapshot(&self, run_id: RunId) -> (RuntimeSnapshotContent, Sha256) {
-        let row = sqlx::query(
-            "SELECT s.encoded_snapshot, s.content_hash FROM runtime.runs r JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE r.run_id=$1",
-        )
-        .bind(run_id.into_uuid())
-        .fetch_one(&self.pool)
-        .await
-        .expect("load admitted run snapshot");
-        let bytes: Vec<u8> = row.get("encoded_snapshot");
-        let hash_bytes: Vec<u8> = row.get("content_hash");
-        let mut arr = [0_u8; 32];
-        arr.copy_from_slice(&hash_bytes);
+        let mut connection = self.pool.acquire().await.expect("acquire connection");
+        let tenant_id: uuid::Uuid =
+            sqlx::query_scalar("SELECT tenant_id FROM runtime.runs WHERE run_id=$1")
+                .bind(run_id.into_uuid())
+                .fetch_one(&mut *connection)
+                .await
+                .expect("load admitted run tenant");
+        let tenant_id = TenantId::from_uuid(tenant_id).expect("tenant id");
+        let reference =
+            musteragent_postgres::sealed_snapshot_ref_of_run(&mut connection, tenant_id, run_id)
+                .await
+                .expect("load admitted run snapshot reference");
+        let bytes = musteragent_postgres::load_snapshot_bytes(&mut connection, reference)
+            .await
+            .expect("load admitted run snapshot bytes");
         let decoded = ProtobufSnapshotCodec
             .decode_content(&bytes)
             .expect("decode snapshot");
-        (decoded, Sha256::from_bytes(arr).expect("sha256"))
+        (decoded, reference.content_hash)
     }
 }
 

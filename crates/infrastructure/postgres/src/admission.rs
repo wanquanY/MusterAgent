@@ -749,6 +749,7 @@ pub(super) async fn validate_duplicate_persisted_snapshot(
 ) -> Result<(), PostgresAdmissionError> {
     let snapshot = admission.snapshot;
     let proof = snapshot.execution_grant_proof();
+    let parts = snapshot_parts(snapshot)?;
     let matches: bool = sqlx::query_scalar(
         "SELECT EXISTS(
              SELECT 1
@@ -761,7 +762,7 @@ pub(super) async fn validate_duplicate_persisted_snapshot(
                AND snapshot.conversation_id = $3
                AND snapshot.run_id = $4
                AND snapshot.schema_version = $5
-               AND snapshot.encoded_snapshot = $6
+               AND snapshot.body_sha256 = $6
                AND snapshot.content_hash = $7
                AND snapshot.created_at_ms = $8
                AND consumption.grant_ref = $9
@@ -776,7 +777,7 @@ pub(super) async fn validate_duplicate_persisted_snapshot(
     .bind(admission.append.conversation_id.into_uuid())
     .bind(admission.run.context.run_id.into_uuid())
     .bind(snapshot.schema_version().as_str())
-    .bind(snapshot.encoded_snapshot())
+    .bind(parts.body_sha256.into_bytes().to_vec())
     .bind(snapshot.content_hash().into_bytes().as_slice())
     .bind(snapshot.created_at().unix_millis())
     .bind(snapshot.execution_grant().grant_ref.as_str())
@@ -1799,30 +1800,49 @@ pub(super) async fn insert_runtime_snapshot_ref(
 ) -> Result<(), PostgresAdmissionError> {
     let snapshot = admission.snapshot;
     let proof = snapshot.execution_grant_proof();
-    sqlx::query(
-        "INSERT INTO capability.runtime_snapshots (
-             runtime_snapshot_id, tenant_id, conversation_id, run_id,
-             schema_version, encoded_snapshot, content_hash, created_at_ms,
-             execution_grant_proof_schema, execution_grant_proof,
-             execution_grant_proof_hash, execution_grant_claims_hash, requires_model_routing_reader
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+    let parts = snapshot_parts(snapshot)?;
+    crate::runtime_snapshot_store::insert_runtime_snapshot(
+        transaction,
+        crate::runtime_snapshot_store::SnapshotEnvelopeRow {
+            runtime_snapshot_id: snapshot.runtime_snapshot_id(),
+            tenant_id: admission.append.tenant_id,
+            conversation_id: admission.append.conversation_id.into_uuid(),
+            run_id: admission.run.context.run_id,
+            schema_version: snapshot.schema_version().as_str(),
+            created_at_ms: snapshot.created_at().unix_millis(),
+            parts: &parts,
+            execution_grant_proof_schema: proof.map(|value| value.schema_version().as_str()),
+            execution_grant_proof: proof.map(|value| value.encoded_envelope()),
+            execution_grant_proof_hash: proof
+                .map(|value| value.content_hash().into_bytes().to_vec()),
+            execution_grant_claims_hash: proof
+                .map(|value| value.claims_hash().into_bytes().to_vec()),
+            requires_model_routing_reader,
+        },
     )
-    .bind(snapshot.runtime_snapshot_id().into_uuid())
-    .bind(admission.append.tenant_id.into_uuid())
-    .bind(admission.append.conversation_id.into_uuid())
-    .bind(admission.run.context.run_id.into_uuid())
-    .bind(snapshot.schema_version().as_str())
-    .bind(snapshot.encoded_snapshot())
-    .bind(snapshot.content_hash().into_bytes().to_vec())
-    .bind(snapshot.created_at().unix_millis())
-    .bind(proof.map(|value| value.schema_version().as_str()))
-    .bind(proof.map(|value| value.encoded_envelope()))
-    .bind(proof.map(|value| value.content_hash().into_bytes().to_vec()))
-    .bind(proof.map(|value| value.claims_hash().into_bytes().to_vec()))
-    .bind(requires_model_routing_reader)
-    .execute(&mut *transaction)
     .await?;
     Ok(())
+}
+
+/// The shared body and per-Run envelope of an admitted Snapshot. Only an
+/// interactive Runtime Snapshot has per-Run fields; a maintenance Snapshot is
+/// stored whole.
+pub(crate) fn snapshot_parts(
+    snapshot: RunSnapshotRef<'_>,
+) -> Result<musteragent_runtime_snapshot::EncodedSnapshotParts, PostgresAdmissionError> {
+    let parts = match snapshot {
+        RunSnapshotRef::Interactive(_) => {
+            musteragent_persistence_codec::split_runtime_snapshot(snapshot.encoded_snapshot())
+        }
+        RunSnapshotRef::Maintenance(_) => {
+            musteragent_persistence_codec::whole_snapshot_parts(snapshot.encoded_snapshot())
+        }
+    }
+    .map_err(|_| PostgresAdmissionError::SnapshotGrantProjectionMismatch)?;
+    if parts.content_hash != snapshot.content_hash() {
+        return Err(PostgresAdmissionError::SnapshotGrantProjectionMismatch);
+    }
+    Ok(parts)
 }
 
 pub(crate) async fn insert_run(

@@ -134,6 +134,7 @@ async fn durable_stop_arbitrates_admission_failure_and_retry_in_the_commit_lane(
                         observation,
                         provider_failure: failure,
                         retry_after_ms: None,
+                        rejected_encoded_body_bytes: None,
                         recovery_policy: policy,
                         resolution: if retry {
                             ModelFailureResolution::RetryNewAttempt

@@ -66,6 +66,7 @@ async fn temporary_heartbeat_failure_keeps_the_original_running_attempt_until_co
         },
         claimed,
         CancellationToken::new(),
+        None,
     )
     .await;
     assert!(matches!(
@@ -105,6 +106,7 @@ async fn persistent_heartbeat_outage_does_not_keep_execution_past_its_original_l
         },
         receipt(),
         CancellationToken::new(),
+        None,
     )
     .await;
     assert!(matches!(

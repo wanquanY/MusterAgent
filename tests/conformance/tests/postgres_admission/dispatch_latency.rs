@@ -1,7 +1,12 @@
 use super::*;
-use musteragent_postgres::{PostgresDispatchStore, PostgresWakeChannel, PostgresWakeSignal};
+use musteragent_postgres::{
+    PostgresDispatchSignal, PostgresDispatchStore, PostgresWorkerMembership,
+};
 use musteragent_run::WorkerId;
-use musteragent_scheduler::{DurableScheduler, ScheduleSignal, SchedulerPolicy};
+use musteragent_scheduler::{
+    AttemptRegistry, DesignatedClaims, DesignationPolicy, DispatchWake, DurableScheduler,
+    ScheduleSignal, SchedulerPolicy, execution_capacity,
+};
 use musteragent_wire::ProtobufSchedulerEventEncoder;
 use tokio_util::sync::CancellationToken;
 
@@ -9,24 +14,29 @@ use tokio_util::sync::CancellationToken;
 async fn warmed_cloud_admission_wakes_real_scheduler() {
     let (_guard, _postgres, pool) = runtime_pool().await;
     let store = admission_store(&pool);
-    let signal = Arc::new(PostgresWakeSignal::new());
+    let probe = Arc::new(PostgresDispatchSignal::new());
+    let signal = Arc::new(PostgresDispatchSignal::new());
     let cancellation = CancellationToken::new();
     let watch = {
-        let (signal, pool, token) = (signal.clone(), pool.clone(), cancellation.clone());
-        tokio::spawn(async move {
-            signal
-                .run(&pool, PostgresWakeChannel::Dispatch, token)
-                .await
-        })
+        let (probe, pool, token) = (probe.clone(), pool.clone(), cancellation.clone());
+        tokio::spawn(async move { probe.run(&pool, token).await })
     };
-    tokio::time::timeout(Duration::from_secs(3), signal.wait())
-        .await
-        .expect("warmed cloud admission wakes real scheduler fixture");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), probe.wait())
+            .await
+            .expect("warmed cloud admission wakes real scheduler fixture"),
+        DispatchWake::Rescan
+    );
+    let listener = {
+        let (signal, pool, token) = (signal.clone(), pool.clone(), cancellation.clone());
+        tokio::spawn(async move { signal.run(&pool, token).await })
+    };
     let dispatch = Arc::new(PostgresDispatchStore::new(
         pool.clone(),
         Arc::new(ProtobufSchedulerEventEncoder),
     ));
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (capacity, mut rx) =
+        execution_capacity(std::num::NonZeroUsize::new(1).expect("slot")).expect("capacity");
     let scheduler = DurableScheduler::new(
         SchedulerPolicy {
             claim_batch_size: 1,
@@ -35,11 +45,19 @@ async fn warmed_cloud_admission_wakes_real_scheduler() {
         },
         WorkerId::new("cloud-latency-acceptance")
             .expect("warmed cloud admission wakes real scheduler fixture"),
-        dispatch,
+        dispatch.clone(),
         signal,
-        tx,
+        capacity,
     )
-    .expect("warmed cloud admission wakes real scheduler fixture");
+    .expect("warmed cloud admission wakes real scheduler fixture")
+    .with_designated_claims(DesignatedClaims {
+        member_id: WorkerId::new("cloud-latency-acceptance:member")
+            .expect("warmed cloud admission wakes real scheduler fixture"),
+        claims: dispatch,
+        membership: Arc::new(PostgresWorkerMembership::new(pool.clone())),
+        policy: DesignationPolicy::DEFAULT,
+        attempts: AttemptRegistry::new(),
+    });
     let task = tokio::spawn(scheduler.run(cancellation.clone()));
     let mut admission = Vec::new();
     let mut upper_bound = Vec::new();
@@ -58,7 +76,8 @@ async fn warmed_cloud_admission_wakes_real_scheduler() {
         let receipt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("warmed cloud admission wakes real scheduler fixture")
-            .expect("warmed cloud admission wakes real scheduler fixture");
+            .expect("warmed cloud admission wakes real scheduler fixture")
+            .receipt;
         let received = Instant::now();
         assert_eq!(receipt.fence.run_id, expected);
         if ordinal >= 8 {
@@ -71,15 +90,17 @@ async fn warmed_cloud_admission_wakes_real_scheduler() {
     task.await
         .expect("warmed cloud admission wakes real scheduler fixture")
         .expect("warmed cloud admission wakes real scheduler fixture");
-    watch
-        .await
-        .expect("warmed cloud admission wakes real scheduler fixture")
-        .expect("warmed cloud admission wakes real scheduler fixture");
+    for listener in [watch, listener] {
+        listener
+            .await
+            .expect("warmed cloud admission wakes real scheduler fixture")
+            .expect("warmed cloud admission wakes real scheduler fixture");
+    }
     println!(
         "LTC_DISPATCH_BENCH {}",
         serde_json::json!({"runtime":"cloud/postgres", "samples":200,
         "profile":if cfg!(debug_assertions) {"debug"} else {"optimized"},
-        "fixture":"real PostgresAdmissionStore + separate LISTEN connection + running DurableScheduler; serial new conversations; no manual notify",
+        "fixture":"real PostgresAdmissionStore + separate LISTEN connection + running DurableScheduler claiming by id; serial new conversations; no manual notify",
         "admission_ms":percentiles(admission),"commit_to_claim_upper_bound_ms":percentiles(upper_bound),
         "admission_return_to_claim_received_ms":percentiles(after_ack)})
     );

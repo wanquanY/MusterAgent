@@ -1,12 +1,11 @@
 //! Authority for revisions of the original immutable ContextPlan. A logical
 //! slot is an indexed group in context_plans, never a second head/state table.
 use super::*;
-use musteragent_content_ref::{ContentRef, MediaType};
 use musteragent_context::{
     ContextPlanControlCut, ContextPlanHead, ContextPlanHeadRef, ContextPlanLineage,
     ContextPlanSelection, ModelIteration, select_context_plan_generation,
 };
-use musteragent_identity::{ContentId, ConversationSeq};
+use musteragent_identity::ConversationSeq;
 use musteragent_run::RunControlKind;
 use std::num::NonZeroU32;
 
@@ -209,12 +208,22 @@ pub(super) async fn validate_commit(
     Ok(())
 }
 
+/// What a committed plan recorded about its request. The bytes themselves
+/// were never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoredPlanRequest {
+    pub(crate) sha256: Sha256,
+    pub(crate) byte_length: u64,
+    /// Absent for plans committed before migration 0013.
+    pub(crate) logical_sha256: Option<Sha256>,
+}
+
 pub(crate) async fn validate_model_begin(
     conn: &mut sqlx::PgConnection,
     tenant: TenantId,
     iteration: &ModelIteration,
     cutoff: ConversationSeq,
-) -> Result<Option<ContentRef>, PostgresContextPlanError> {
+) -> Result<Option<StoredPlanRequest>, PostgresContextPlanError> {
     let run = iteration.request.invocation.run_context.run_id;
     let Some(head) = load_head(conn, tenant, run, iteration.iteration).await? else {
         return Ok(None);
@@ -236,19 +245,27 @@ pub(crate) async fn validate_model_begin(
             return Err(PostgresContextPlanError::SourceChanged);
         }
     }
-    let row = sqlx::query("SELECT p.request_content_id,p.request_content_hash,p.request_content_bytes::text AS request_content_bytes,c.media_type FROM runtime.context_plans p JOIN artifact.content_refs c ON c.content_id=p.request_content_id AND c.tenant_id=p.tenant_id WHERE p.tenant_id=$1 AND p.run_id=$2 AND p.snapshot_id=$3")
-        .bind(tenant.into_uuid()).bind(run.into_uuid()).bind(head.identity.snapshot_id.into_uuid())
-        .fetch_one(&mut *conn).await?;
-    Ok(Some(ContentRef {
-        content_id: ContentId::from_uuid(row.try_get("request_content_id")?)
-            .map_err(|_| PostgresContextPlanError::CorruptState)?,
-        media_type: MediaType::new(row.try_get::<String, _>("media_type")?)
-            .map_err(|_| PostgresContextPlanError::CorruptState)?,
+    let row = sqlx::query(
+        "SELECT request_content_hash, request_content_bytes::text AS request_content_bytes,
+                request_logical_sha256
+         FROM runtime.context_plans
+         WHERE tenant_id=$1 AND run_id=$2 AND snapshot_id=$3",
+    )
+    .bind(tenant.into_uuid())
+    .bind(run.into_uuid())
+    .bind(head.identity.snapshot_id.into_uuid())
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Some(StoredPlanRequest {
+        sha256: digest(row.try_get("request_content_hash")?)?,
         byte_length: row
             .try_get::<String, _>("request_content_bytes")?
             .parse()
             .map_err(|_| PostgresContextPlanError::CorruptState)?,
-        sha256: digest(row.try_get("request_content_hash")?)?,
+        logical_sha256: row
+            .try_get::<Option<Vec<u8>>, _>("request_logical_sha256")?
+            .map(digest)
+            .transpose()?,
     }))
 }
 fn positive(v: i32) -> Result<NonZeroU32, PostgresContextPlanError> {

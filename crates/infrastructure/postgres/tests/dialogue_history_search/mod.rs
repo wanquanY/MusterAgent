@@ -1,6 +1,6 @@
 use super::*;
 pub(super) use crate::fixture::MemoryBlobs;
-use musteragent_postgres::{PostgresContentStore, PostgresTieredBlobStore};
+use musteragent_postgres::{ObservedObjectTier, PostgresContentStore};
 use musteragent_runtime_content::upload::{content_upload_key, idempotent_content_id};
 use musteragent_runtime_content::{ContentStore, PutContent};
 use musteragent_runtime_contract::{AttachmentRef, DisplayText};
@@ -14,10 +14,7 @@ async fn fixture() -> (IsolatedPostgres, PgPool, Arc<PostgresContentStore>) {
     migrate(&pool).await.unwrap();
     let key = DottedKey::new("test.history.search").unwrap();
     let keys = Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [47; 32])]).unwrap());
-    let blobs = Arc::new(PostgresTieredBlobStore::new(
-        pool.clone(),
-        Arc::new(MemoryBlobs::default()),
-    ));
+    let blobs = Arc::new(ObservedObjectTier::new(Arc::new(MemoryBlobs::default())));
     let content = Arc::new(PostgresContentStore::new(pool.clone(), blobs, keys));
     (guard, pool, content)
 }

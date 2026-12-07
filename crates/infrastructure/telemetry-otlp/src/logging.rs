@@ -132,7 +132,7 @@ impl Visit for SafeValueVisitor {
     fn record_bool(&mut self, field: &Field, value: bool) {
         if matches!(
             field.name(),
-            "otlp.enabled" | "otlp.required" | "provider.retryable"
+            "otlp.enabled" | "otlp.required" | "provider.retryable" | "inferred"
         ) {
             self.insert(field, Value::Bool(value));
         }
@@ -175,7 +175,39 @@ fn integer_field(field: &str, value: i64) -> bool {
         | "dispatch.prepare.duration_us"
         | "snapshot.prepare.duration_us"
         | "context.plan.duration_us"
-        | "worker.start.elapsed_us" => value >= 0,
+        | "content.store.bytes"
+        | "content.store.duration_us"
+        | "worker.start.elapsed_us"
+        // Send hot path: stage durations, pool acquisition and claim lock
+        // waits, provider connection timing, content cache counters.
+        | "send.duration_us"
+        | "ready.build.duration_us"
+        | "authority.resolve.duration_us"
+        | "tool.duration_us"
+        | "db.acquire_us"
+        | "dispatch.claim.lock_wait_us"
+        | "provider.connect_us"
+        | "provider.tls_us"
+        | "content.cache.hits"
+        | "content.cache.misses"
+        | "content.cache.evictions"
+        // Per-call cache and reasoning-drop observation (`musteragent.context.segments`).
+        | "input_total"
+        | "cache_read"
+        | "cache_write"
+        | "history_items"
+        | "reasoning_drop.thinking_dropped.prefix_binding_mismatch"
+        | "reasoning_drop.thinking_dropped.model_binding_mismatch"
+        | "reasoning_drop.thinking_dropped.organization_binding_mismatch"
+        | "reasoning_drop.thinking_dropped.other"
+        | "reasoning_drop.thinking_mismatch_allowed.prefix_binding_mismatch"
+        | "reasoning_drop.thinking_mismatch_allowed.model_binding_mismatch"
+        | "reasoning_drop.thinking_mismatch_allowed.organization_binding_mismatch"
+        | "reasoning_drop.thinking_mismatch_allowed.other"
+        | "reasoning_drop.other.prefix_binding_mismatch"
+        | "reasoning_drop.other.model_binding_mismatch"
+        | "reasoning_drop.other.organization_binding_mismatch"
+        | "reasoning_drop.other.other" => value >= 0,
         "http_status" | "provider.http_status" => (100..=599).contains(&value),
         _ => false,
     }
@@ -193,6 +225,10 @@ fn typed_string_field(field: &str, value: &str) -> bool {
                 | "cancellation"
         ),
         "context.plan.outcome" => matches!(value, "ok" | "error" | "cancelled"),
+        // `ObjectTierOperation::as_str` in the PostgreSQL adapter.
+        "content.store.op" => matches!(value, "put" | "put_stream" | "read" | "copy" | "delete"),
+        // `PostgresPoolClass::as_str` in the PostgreSQL adapter.
+        "db.pool" => matches!(value, "request" | "maintenance"),
         "worker.start.stage" => matches!(
             value,
             "lease_confirmed"
@@ -202,6 +238,20 @@ fn typed_string_field(field: &str, value: &str) -> bool {
                 | "drains"
                 | "plan"
                 | "begin_model"
+        ),
+        // Send hot path stage vocabulary.
+        "send.stage" => matches!(value, "verify" | "assemble" | "statement" | "http_started"),
+        "send.ready" => matches!(value, "memory" | "db" | "cold"),
+        "ready.build.stage" => {
+            matches!(value, "resolve" | "body" | "fold" | "compaction" | "prefix")
+        }
+        "egress.gate" => matches!(value, "admitted" | "rebind" | "stopped" | "billing_denied"),
+        "authority.resolve.stage" => {
+            matches!(value, "facts" | "rpc" | "verify" | "store" | "total")
+        }
+        "tool.stage" => matches!(
+            value,
+            "gate" | "start" | "physical" | "finish" | "publication"
         ),
         "snapshot.prepare.outcome" => matches!(value, "ok" | "error"),
         "snapshot.prepare.stage" => matches!(
@@ -233,6 +283,7 @@ fn typed_string_field(field: &str, value: &str) -> bool {
                 | "admission_failed"
                 | "dependency_unavailable"
                 | "invalid_contract"
+                | "product_release_retired"
         ),
         "provider.protocol_error" => {
             musteragent_telemetry::ProviderProtocolError::from_safe_key(value).is_some()
@@ -269,6 +320,7 @@ fn typed_string_field(field: &str, value: &str) -> bool {
                 | "response_normalization"
                 | "canonical_stream_validation"
                 | "response_finish"
+                | "stream_context_overflow"
         ),
         "vision.stream.failure" => matches!(
             value,
@@ -369,7 +421,24 @@ fn typed_string_field(field: &str, value: &str) -> bool {
         ),
         "media.stage" => matches!(
             value,
-            "queued" | "running" | "provider_completed" | "committed"
+            "queued"
+                | "running"
+                | "provider_completed"
+                | "committed"
+                | "content_verified"
+                | "delivery_reconnecting"
+        ),
+        // Prior-discovery reconstruction.
+        "error.stage" => matches!(
+            value,
+            "prior_discovery_source_reachability"
+                | "prior_discovery_source_order"
+                | "prior_discovery_accumulation"
+                | "prior_discovery_persisted_hash_decode"
+                | "prior_discovery_snapshot_rebuild"
+                | "prior_discovery_content_store"
+                | "prior_discovery_evidence_read"
+                | "prior_discovery_evidence_decode"
         ),
         "material.stage" => matches!(
             value,
@@ -456,6 +525,47 @@ fn typed_string_field(field: &str, value: &str) -> bool {
             value.parse::<std::net::SocketAddr>().is_ok()
         }
         "telemetry.schema" => value == TELEMETRY_SCHEMA_VERSION,
+        // Per-call cache and reasoning-drop observation (`musteragent.context.segments`).
+        "api_format" => matches!(
+            value,
+            "typesafe.system-one"
+                | "openrouter.decisions"
+                | "openai.responses"
+                | "openai.chat-completions"
+                | "anthropic.messages"
+                | "google.generate-content"
+                | "google.interactions"
+                | "aws-bedrock.converse"
+                | "aws-bedrock.invoke-model"
+        ),
+        "usage_decoder" => matches!(
+            value,
+            "anthropic.messages@1"
+                | "aws-bedrock.invoke-model@1"
+                | "aws-bedrock.converse@1"
+                | "openai.responses@1"
+                | "openai.chat@1"
+                | "google.generate-content@1"
+                | "google.interactions@1"
+                | "deepseek.chat@1"
+                | "qwen.chat@1"
+                | "kimi.chat@1"
+                | "glm.chat@1"
+                | "minimax.chat@1"
+                | "ark.messages@1"
+                | "ark.batch@1"
+        ),
+        "miss_reason" => matches!(
+            value,
+            "first_call"
+                | "route_changed"
+                | "tools_changed"
+                | "system_changed"
+                | "baseline_changed"
+                | "history_rewritten"
+                | "ttl_or_eviction"
+                | "prefix_stable"
+        ),
         _ => false,
     }
 }
@@ -1196,6 +1306,126 @@ mod tests {
     }
 
     #[test]
+    fn send_path_stage_vocabulary_is_registered_before_it_is_emitted() {
+        let closed: [(&str, &[&str]); 9] = [
+            (
+                "send.stage",
+                &["verify", "assemble", "statement", "http_started"],
+            ),
+            ("send.ready", &["memory", "db", "cold"]),
+            (
+                "ready.build.stage",
+                &["resolve", "body", "fold", "compaction", "prefix"],
+            ),
+            (
+                "egress.gate",
+                &["admitted", "rebind", "stopped", "billing_denied"],
+            ),
+            (
+                "authority.resolve.stage",
+                &["facts", "rpc", "verify", "store", "total"],
+            ),
+            (
+                "tool.stage",
+                &["gate", "start", "physical", "finish", "publication"],
+            ),
+            (
+                "content.store.op",
+                &["put", "put_stream", "read", "copy", "delete"],
+            ),
+            ("db.pool", &["request", "maintenance"]),
+            (
+                "error.stage",
+                &[
+                    "prior_discovery_source_reachability",
+                    "prior_discovery_source_order",
+                    "prior_discovery_accumulation",
+                    "prior_discovery_persisted_hash_decode",
+                    "prior_discovery_snapshot_rebuild",
+                    "prior_discovery_content_store",
+                    "prior_discovery_evidence_read",
+                    "prior_discovery_evidence_decode",
+                ],
+            ),
+        ];
+        for (field, values) in closed {
+            for value in values {
+                assert!(typed_string_field(field, value), "{field}={value}");
+            }
+            assert!(
+                !typed_string_field(field, "customer supplied"),
+                "{field} must stay closed"
+            );
+        }
+        for field in [
+            "content.store.bytes",
+            "content.store.duration_us",
+            "send.duration_us",
+            "ready.build.duration_us",
+            "authority.resolve.duration_us",
+            "tool.duration_us",
+            "db.acquire_us",
+            "dispatch.claim.lock_wait_us",
+            "provider.connect_us",
+            "provider.tls_us",
+            "content.cache.hits",
+            "content.cache.misses",
+            "content.cache.evictions",
+        ] {
+            assert!(integer_field(field, 0), "{field}");
+            assert!(!integer_field(field, -1), "{field} must be non-negative");
+        }
+
+        // The production formatter keeps them and nothing else.
+        let capture = Capture::default();
+        let subscriber =
+            tracing_subscriber::registry().with(fmt_layer(test_resource(), capture.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                "send.stage" = "statement",
+                "send.ready" = "memory",
+                "send.duration_us" = 4_200_u64,
+                "db.pool" = "request",
+                "db.acquire_us" = 25_000_u64,
+                payload = "private message"
+            );
+            tracing::info!(
+                "egress.gate" = "billing_denied",
+                "ready.build.stage" = "fold",
+                "ready.build.duration_us" = 41_000_u64
+            );
+        });
+        let output = String::from_utf8(capture.0.lock().expect("capture").clone()).expect("UTF-8");
+        let rows: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("diagnostic JSON"))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["send.stage"], "statement");
+        assert_eq!(rows[0]["send.ready"], "memory");
+        assert_eq!(rows[0]["send.duration_us"], 4_200);
+        assert_eq!(rows[0]["db.pool"], "request");
+        assert_eq!(rows[0]["db.acquire_us"], 25_000);
+        assert_eq!(rows[1]["egress.gate"], "billing_denied");
+        assert_eq!(rows[1]["ready.build.stage"], "fold");
+        assert_eq!(rows[1]["ready.build.duration_us"], 41_000);
+        assert!(!output.contains("private message"));
+    }
+
+    #[test]
+    fn values_emitted_by_existing_adapters_survive_the_formatter() {
+        for (field, value) in [
+            ("media.stage", "content_verified"),
+            ("media.stage", "delivery_reconnecting"),
+            ("provider.failure", "stream_context_overflow"),
+            ("task.handoff.error", "product_release_retired"),
+            ("error.stage", "prior_discovery_snapshot_rebuild"),
+        ] {
+            assert!(typed_string_field(field, value), "{field}={value}");
+        }
+    }
+
+    #[test]
     fn event_with_only_rejected_dynamic_fields_is_completely_suppressed() {
         let capture = Capture::default();
         let subscriber =
@@ -1345,5 +1575,74 @@ mod tests {
             "provider.error_code",
             "secret raw error"
         ));
+    }
+
+    #[test]
+    fn context_segments_event_survives_safe_formatter_and_drops_hashes_and_text() {
+        let capture = Capture::default();
+        let subscriber = diagnostic_subscriber(
+            test_resource(),
+            capture.clone(),
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        let run_id = "3817aa22-b38d-89f5-8744-ca50ec6f3118";
+        let invocation_id = "4d208d59-7517-59ab-9dc2-a4c206cfd689";
+        let cache_write_none: Option<u64> = None;
+        let zero_drop: Option<u64> = None;
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "musteragent.context.segments",
+                run_id = run_id,
+                invocation_id = invocation_id,
+                api_format = "anthropic.messages",
+                usage_decoder = Some("anthropic.messages@1"),
+                inferred = Some(false),
+                input_total = Some(4200_u64),
+                cache_read = Some(3800_u64),
+                cache_write = cache_write_none,
+                miss_reason = "history_rewritten",
+                history_items = 6_u64,
+                "reasoning_drop.thinking_dropped.organization_binding_mismatch" = Some(2_u64),
+                "reasoning_drop.thinking_dropped.prefix_binding_mismatch" = zero_drop,
+                route = "sha256:should-never-pass",
+                prompt_text = "private user prompt",
+                "context request segments",
+            );
+            // Non-closed values must be rejected so the event is dropped.
+            tracing::info!(
+                target: "musteragent.context.segments",
+                api_format = "customer-text",
+                usage_decoder = "arbitrary-decoder",
+                miss_reason = "arbitrary-reason",
+                input_total = -1_i64,
+            );
+        });
+        let output = String::from_utf8(capture.0.lock().expect("capture").clone()).expect("UTF-8");
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let record: Value = serde_json::from_str(lines[0]).expect("diagnostic JSON");
+        assert_eq!(record["run_id"], run_id);
+        assert_eq!(record["invocation_id"], invocation_id);
+        assert_eq!(record["api_format"], "anthropic.messages");
+        assert_eq!(record["usage_decoder"], "anthropic.messages@1");
+        assert_eq!(record["inferred"], false);
+        assert_eq!(record["input_total"], 4200);
+        assert_eq!(record["cache_read"], 3800);
+        assert!(record.get("cache_write").is_none());
+        assert_eq!(record["miss_reason"], "history_rewritten");
+        assert_eq!(record["history_items"], 6);
+        assert_eq!(
+            record["reasoning_drop.thinking_dropped.organization_binding_mismatch"],
+            2
+        );
+        assert!(
+            record
+                .get("reasoning_drop.thinking_dropped.prefix_binding_mismatch")
+                .is_none()
+        );
+        assert!(record.get("route").is_none());
+        assert!(record.get("prompt_text").is_none());
+        assert!(!output.contains("should-never-pass"));
+        assert!(!output.contains("private user prompt"));
     }
 }

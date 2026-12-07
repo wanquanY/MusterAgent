@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 musteragent-execution-grant.workspace = true
 musteragent-execution-liveness.workspace = true
@@ -21,6 +24,7 @@ musteragent-tool = { version = "0.1.0", path = "../../domains/tool" }
 tokio = { version = "1.53.1", features = ["sync", "time"] }
 futures-core = "0.3.33"
 thiserror.workspace = true
+tracing.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 

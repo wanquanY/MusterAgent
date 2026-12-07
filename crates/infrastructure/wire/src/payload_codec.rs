@@ -569,6 +569,7 @@ closed_enum!(error_code, wire::ErrorCode, ErrorCode, {
     MemoryNotPublishable => ErrorCode::MemoryNotPublishable,
 
     ModelContextExceeded => ErrorCode::ModelContextExceeded,
+    RequestTooLarge => ErrorCode::RequestTooLarge,
     ToolNotExposed => ErrorCode::ToolNotExposed,
     DependencyUnavailable => ErrorCode::DependencyUnavailable,
     DependencyTimeout => ErrorCode::DependencyTimeout,

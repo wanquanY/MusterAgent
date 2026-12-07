@@ -169,6 +169,7 @@ pub(crate) fn logical_context_plan_checksum(
         value: request,
         activity,
         repair_schema,
+        ..
     } = normalize_logical_request(codec, request_bytes)?;
     if repair_schema != delivery_repair.is_some() {
         return Err(ContextPlanError::invariant());
@@ -213,28 +214,34 @@ pub(crate) fn logical_context_plan_checksum(
     Ok(Sha256::digest(encoded))
 }
 
-/// Checks the complete sealed logical request using the same normalization as
-/// the immutable plan checksum. The Store remains responsible for authenticating
-/// both ContentRefs, the current plan, and the canonical request contract.
-/// Only physical Attempt ownership and the legacy physical deadline may differ.
-pub fn validate_context_plan_request(
+/// Fingerprints the complete sealed logical request with the same
+/// normalization as the immutable plan checksum: only physical Attempt
+/// ownership and the legacy physical deadline are removed. Returns the
+/// canonical schema version (`N` of `...-request.vN`) and the fingerprint.
+pub(crate) fn logical_request_fingerprint(
     codec: &dyn ContextCodec,
-    stored_bytes: &[u8],
-    candidate_bytes: &[u8],
-) -> Result<(), ContextPlanError> {
-    let fingerprint = |bytes: &[u8]| {
-        let request = normalize_logical_request(codec, bytes)?;
-        let mut encoded = Vec::new();
-        encode_json_fingerprint(&mut encoded, &request.value)?;
-        Ok::<_, ContextPlanError>(Sha256::digest(encoded))
-    };
-    if fingerprint(stored_bytes)? != fingerprint(candidate_bytes)? {
-        return Err(ContextPlanError::idempotency_conflict());
-    }
-    Ok(())
+    request_bytes: &[u8],
+) -> Result<(u8, Sha256), ContextPlanError> {
+    let request = normalize_logical_request(codec, request_bytes)?;
+    let mut encoded = Vec::new();
+    encode_json_fingerprint(&mut encoded, &request.value)?;
+    Ok((request.codec_version, Sha256::digest(encoded)))
+}
+
+const MODEL_REQUEST_SCHEMA_PREFIX: &str = "musteragent.canonical-model-request.v";
+
+fn model_request_codec_version(schema: &str) -> Result<u8, ContextPlanError> {
+    schema
+        .strip_prefix(MODEL_REQUEST_SCHEMA_PREFIX)
+        .and_then(|version| version.parse::<u8>().ok())
+        .filter(|version| {
+            (2..=9).contains(version) && schema.len() == MODEL_REQUEST_SCHEMA_PREFIX.len() + 1
+        })
+        .ok_or_else(ContextPlanError::invariant)
 }
 
 struct LogicalRequest {
+    codec_version: u8,
     value: JsonValue,
     activity: bool,
     repair_schema: bool,
@@ -302,6 +309,10 @@ fn normalize_logical_request(
         }
         _ => return Err(ContextPlanError::invariant()),
     };
+    let Some(JsonValue::String(schema)) = root.get("schema_version") else {
+        return Err(ContextPlanError::invariant());
+    };
+    let codec_version = model_request_codec_version(schema)?;
     let Some(JsonValue::Object(invocation)) = root.get_mut("invocation") else {
         return Err(ContextPlanError::invariant());
     };
@@ -320,6 +331,7 @@ fn normalize_logical_request(
     }
 
     Ok(LogicalRequest {
+        codec_version,
         value: request,
         activity,
         repair_schema,

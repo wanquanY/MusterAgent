@@ -56,19 +56,18 @@ impl PostgresFencedExecutionLivenessJournal {
         // Preserve the original maintenance/evaluation role boundary before
         // looking in public application sources. A private Tool is not a
         // missing application and may never be enabled by catalog fallback.
-        if admission::private_tool(self, &mut tx, &state, owner, key.as_str())
+        let identity = admission::snapshot_identity(&mut tx, &state, owner).await?;
+        if admission::private_tool(self, &mut tx, &identity, key.as_str())
             .await?
             .is_some()
         {
             tx.rollback().await?;
             return Ok(self.clone());
         }
-        let (_, bytes, hash) = admission::snapshot_bytes(&mut tx, &state, owner).await?;
+        let sealed = admission::sealed(self, &mut tx, &identity).await?;
+        let hash = identity.hash();
         tx.rollback().await?;
-        let snapshot = self
-            .snapshots
-            .decode_runtime_snapshot(&bytes)
-            .map_err(|_| StoreError::Corrupt)?;
+        let snapshot = sealed.content();
         if snapshot.tools.iter().any(|tool| tool.manifest.key == key) {
             return Ok(self.clone());
         }
@@ -78,7 +77,7 @@ impl PostgresFencedExecutionLivenessJournal {
         if snapshot.application_catalogs.is_empty() {
             return Err(StoreError::Invalid);
         }
-        let catalog = resolve_tool_catalog(&snapshot, self.application_catalogs.as_deref())
+        let catalog = resolve_tool_catalog(snapshot, self.application_catalogs.as_deref())
             .await
             .map_err(material_error)?;
         snapshot
@@ -88,7 +87,7 @@ impl PostgresFencedExecutionLivenessJournal {
             return Err(StoreError::Invalid);
         }
         let tool = catalog
-            .executable(&snapshot, self.application_catalogs.as_deref(), &key)
+            .executable(snapshot, self.application_catalogs.as_deref(), &key)
             .await
             .map_err(material_error)?;
         let mut prepared = self.clone();

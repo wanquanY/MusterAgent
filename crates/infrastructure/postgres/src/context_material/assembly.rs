@@ -44,33 +44,37 @@ impl PostgresContextMaterialSource {
                 resolved,
                 plan_selection,
                 model_action_rejection,
-            ) = slow_stage(run_id, "material_ledger", async {
-                tokio::try_join!(
-                    Self::load_ledger_facts_on(
-                        &self.pool,
-                        self.ledger_decoder.as_ref(),
-                        tenant_id,
-                        source.run_context.conversation_id,
-                        source_selector,
-                        source.ledger_cutoff,
-                    ),
-                    load_next_assistant_response_ordinal(
-                        &self.pool,
-                        &source.run_context,
-                        source.ledger_cutoff,
-                    ),
-                    async {
-                        musteragent_runtime_snapshot::application_catalog::resolve_tool_catalog(
-                            runtime_snapshot,
-                            self.application_catalogs.as_deref(),
-                        )
-                        .await
-                        .map_err(application_material_error)
-                    },
-                    self.observe_plan_selection(input, &source, dialogue_window.as_ref()),
-                    self.load_model_action_rejection(tenant_id, run_id, ledger_cutoff),
-                )
-            })
+            ) = slow_stage(
+                run_id,
+                "material_ledger",
+                Box::pin(async {
+                    tokio::try_join!(
+                        Self::load_ledger_facts_on(
+                            &self.pool,
+                            self.ledger_decoder.as_ref(),
+                            tenant_id,
+                            source.run_context.conversation_id,
+                            source_selector,
+                            source.ledger_cutoff,
+                        ),
+                        load_next_assistant_response_ordinal(
+                            &self.pool,
+                            &source.run_context,
+                            source.ledger_cutoff,
+                        ),
+                        async {
+                            musteragent_runtime_snapshot::application_catalog::resolve_tool_catalog(
+                                runtime_snapshot,
+                                self.application_catalogs.as_deref(),
+                            )
+                            .await
+                            .map_err(application_material_error)
+                        },
+                        self.observe_plan_selection(input, &source, dialogue_window.as_ref()),
+                        self.load_model_action_rejection(tenant_id, run_id, ledger_cutoff),
+                    )
+                }),
+            )
             .await?;
             if source.run_context.activity_kind == ActivityKind::Evaluation {
                 // Keep the evaluator's own durable history while excluding sibling
@@ -192,99 +196,105 @@ impl PostgresContextMaterialSource {
                     delegation_reports,
                 ),
                 usage_anchor,
-            ) = slow_stage(run_id, "material_sources", async {
-                tokio::try_join!(
-                    async {
-                        tokio::try_join!(
-                            self.materialize_contents(
-                                tenant_id,
-                                runtime_snapshot
-                                    .prompt
-                                    .sections
-                                    .iter()
-                                    .map(|section| &section.content_ref),
-                            ),
-                            self.materialize_skills(
-                                tenant_id,
-                                &runtime_snapshot.skills,
-                                &disclosed_skill_refs,
-                            ),
-                            self.materialize_memories(
-                                tenant_id,
-                                run_id,
-                                &runtime_snapshot.memory.selected,
-                            ),
-                            self.materialize_instincts(tenant_id, &runtime_snapshot.instincts),
-                            self.materialize_execution_plan(tenant_id, run_id),
-                        )
-                    },
-                    async {
-                        tokio::try_join!(
-                            load_assistant_origins(&self.pool, tenant_id, &facts),
-                            self.load_tool_exchange_sources(
-                                tenant_id,
-                                source.run_context.conversation_id,
-                                &facts,
-                                pending_native_reply,
-                            ),
-                            self.materialize_interrupted_exchanges(tenant_id, &facts),
-                            self.materialize_dialogue_history(input, dialogue_window.as_ref()),
-                            async {
-                                match delegation_input {
-                                    Some(input) => self
-                                        .materialize_delegation_input(tenant_id, input)
-                                        .await
-                                        .map(Some),
-                                    None => Ok(None),
-                                }
-                            },
-                            async {
-                                match coordination_input {
-                                    Some(input) => self
-                                        .materialize_coordination_input(tenant_id, input)
-                                        .await
-                                        .map(Some),
-                                    None => Ok(None),
-                                }
-                            },
-                            async {
-                                match standing_goal_input {
-                                    Some(input) => self
-                                        .materialize_standing_goal_input(tenant_id, input)
-                                        .await
-                                        .map(Some),
-                                    None => Ok(None),
-                                }
-                            },
-                            async {
-                                match judge_input {
-                                    Some(input) => self
-                                        .materialize_standing_goal_judge_input(tenant_id, input)
-                                        .await
-                                        .map(Some),
-                                    None => Ok(None),
-                                }
-                            },
-                            self.delegation_report_history(
-                                &source.run_context,
-                                source.ledger_cutoff,
-                                &facts,
-                            ),
-                        )
-                    },
-                    async {
-                        if isolated {
-                            Ok(None)
-                        } else {
-                            self.load_usage_anchor(tenant_id, &facts).await
-                        }
-                    },
-                )
-            })
+            ) = slow_stage(
+                run_id,
+                "material_sources",
+                Box::pin(async {
+                    tokio::try_join!(
+                        async {
+                            tokio::try_join!(
+                                self.materialize_contents(
+                                    tenant_id,
+                                    runtime_snapshot
+                                        .prompt
+                                        .sections
+                                        .iter()
+                                        .map(|section| &section.content_ref),
+                                ),
+                                self.materialize_skills(
+                                    tenant_id,
+                                    &runtime_snapshot.skills,
+                                    &disclosed_skill_refs,
+                                ),
+                                self.materialize_memories(
+                                    tenant_id,
+                                    run_id,
+                                    &runtime_snapshot.memory.selected,
+                                ),
+                                self.materialize_instincts(tenant_id, &runtime_snapshot.instincts),
+                                self.materialize_execution_plan(tenant_id, run_id),
+                            )
+                        },
+                        async {
+                            tokio::try_join!(
+                                load_assistant_origins(&self.pool, tenant_id, &facts),
+                                self.load_tool_exchange_sources(
+                                    tenant_id,
+                                    source.run_context.conversation_id,
+                                    &facts,
+                                    pending_native_reply,
+                                ),
+                                self.materialize_interrupted_exchanges(tenant_id, &facts),
+                                self.materialize_dialogue_history(input, dialogue_window.as_ref()),
+                                async {
+                                    match delegation_input {
+                                        Some(input) => self
+                                            .materialize_delegation_input(tenant_id, input)
+                                            .await
+                                            .map(Some),
+                                        None => Ok(None),
+                                    }
+                                },
+                                async {
+                                    match coordination_input {
+                                        Some(input) => self
+                                            .materialize_coordination_input(tenant_id, input)
+                                            .await
+                                            .map(Some),
+                                        None => Ok(None),
+                                    }
+                                },
+                                async {
+                                    match standing_goal_input {
+                                        Some(input) => self
+                                            .materialize_standing_goal_input(tenant_id, input)
+                                            .await
+                                            .map(Some),
+                                        None => Ok(None),
+                                    }
+                                },
+                                async {
+                                    match judge_input {
+                                        Some(input) => self
+                                            .materialize_standing_goal_judge_input(tenant_id, input)
+                                            .await
+                                            .map(Some),
+                                        None => Ok(None),
+                                    }
+                                },
+                                self.delegation_report_history(
+                                    &source.run_context,
+                                    source.ledger_cutoff,
+                                    &facts,
+                                ),
+                            )
+                        },
+                        async {
+                            if isolated {
+                                Ok(None)
+                            } else {
+                                self.load_usage_anchor(tenant_id, &facts).await
+                            }
+                        },
+                    )
+                }),
+            )
             .await?;
             // Entries every request hydrates: public history pages, reconstructed
             // interrupted batches, approval observations, and special activity inputs.
-            let mut hydrated = dialogue_entries;
+            let mut attachment_display_names = dialogue_entries.attachment_display_names;
+            attachment_display_names.extend(facts.attachment_display_names.clone());
+            let mut hydrated = dialogue_entries.entries;
             hydrated.extend(interrupted.entries);
             hydrated.extend(delegation_reports);
             for entry in facts.approval_observations.entries() {
@@ -323,19 +333,21 @@ impl PostgresContextMaterialSource {
             let previous_context = slow_stage(
                 run_id,
                 "material_previous_plan",
-                self.load_previous_plan(
-                    tenant_id,
-                    source.run_context.conversation_id,
-                    run_id,
-                    super::baseline::PlanPredecessor {
-                        next_iteration: input.next_iteration,
-                        source_seq_to,
-                        same_iteration_predecessor: plan_selection
-                            .lineage
-                            .and_then(|l| l.predecessor)
-                            .map(|p| p.snapshot_id),
-                    },
-                    &facts,
+                Box::pin(
+                    self.load_previous_plan(
+                        tenant_id,
+                        source.run_context.conversation_id,
+                        run_id,
+                        super::baseline::PlanPredecessor {
+                            next_iteration: input.next_iteration,
+                            source_seq_to,
+                            same_iteration_predecessor: plan_selection
+                                .lineage
+                                .and_then(|l| l.predecessor)
+                                .map(|p| p.snapshot_id),
+                        },
+                        &facts,
+                    ),
                 ),
             )
             .await?
@@ -368,23 +380,27 @@ impl PostgresContextMaterialSource {
                 std::mem::take(&mut facts.messages),
                 &excluded_assistant_content,
             );
-            let (mut entries, tool_exchanges) = slow_stage(run_id, "material_hydration", async {
-                tokio::try_join!(
-                    self.materialize_messages(
-                        tenant_id,
-                        messages,
-                        &excluded_assistant_content,
-                        &facts.model_completions,
-                        &assistant_origins,
-                    ),
-                    self.hydrate_tool_exchanges(
-                        tenant_id,
-                        exchange_sources,
-                        selection.exchange_flags(),
-                        &assistant_origins,
-                    ),
-                )
-            })
+            let (mut entries, tool_exchanges) = slow_stage(
+                run_id,
+                "material_hydration",
+                Box::pin(async {
+                    tokio::try_join!(
+                        self.materialize_messages(
+                            tenant_id,
+                            messages,
+                            &excluded_assistant_content,
+                            &facts.model_completions,
+                            &assistant_origins,
+                        ),
+                        self.hydrate_tool_exchanges(
+                            tenant_id,
+                            exchange_sources,
+                            selection.exchange_flags(),
+                            &assistant_origins,
+                        ),
+                    )
+                }),
+            )
             .await?;
             let omitted_entries = selection.omitted(outline);
             entries.extend(hydrated);
@@ -402,52 +418,97 @@ impl PostgresContextMaterialSource {
                 (),
                 measured_usage,
                 resolved_tools,
-                rejected_request_bytes,
+                rejected_sizes,
                 derived_source_run_id,
                 delegation_completions,
-            ) = slow_stage(run_id, "material_views", async {
-                tokio::try_join!(
-                    self.project_public_delivery_refs(
-                        &source.run_context,
-                        runtime_snapshot,
-                        &mut entries,
-                    ),
-                    async {
-                        if measured_usage_policy {
-                            self.load_measured_usage(
-                                &source.run_context,
-                                measured_source,
-                                previous_context.as_ref(),
-                                facts
-                                    .model_recovery
-                                    .and_then(|id| assistant_origins.get(&id)),
+            ) = slow_stage(
+                run_id,
+                "material_views",
+                Box::pin(async {
+                    tokio::try_join!(
+                        self.project_public_delivery_refs(
+                            &source.run_context,
+                            runtime_snapshot,
+                            &mut entries,
+                        ),
+                        async {
+                            if measured_usage_policy {
+                                self.load_measured_usage(
+                                    &source.run_context,
+                                    measured_source,
+                                    previous_context.as_ref(),
+                                    facts
+                                        .model_recovery
+                                        .and_then(|id| assistant_origins.get(&id)),
+                                )
+                                .await
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                        async {
+                            musteragent_context::resolve_context_tools(
+                                runtime_snapshot,
+                                &resolved,
+                                self.application_catalogs.as_deref(),
+                                &exposed_tool_keys,
                             )
                             .await
-                        } else {
-                            Ok(None)
-                        }
-                    },
-                    async {
-                        musteragent_context::resolve_context_tools(
-                            runtime_snapshot,
-                            &resolved,
-                            self.application_catalogs.as_deref(),
-                            &exposed_tool_keys,
-                        )
-                        .await
-                        .map_err(application_material_error)
-                    },
-                    self.rejected_request_bytes(
-                        &source.run_context,
-                        facts.context_capacity_exceeded,
-                        facts.primary_invocation_id,
-                    ),
-                    self.derived_source(&source.run_context),
-                    self.delegation_completions(&source.run_context),
-                )
-            })
+                            .map_err(application_material_error)
+                        },
+                        self.rejected_request_bytes(
+                            &source.run_context,
+                            facts.context_capacity_exceeded,
+                            facts.primary_invocation_id,
+                        ),
+                        self.derived_source(&source.run_context),
+                        self.delegation_completions(&source.run_context),
+                    )
+                }),
+            )
             .await?;
+            let (image_renditions, mut rendition_refs) =
+                if let Some(renditions) = &self.image_renditions {
+                    let loaded = musteragent_context::load_context_image_renditions(
+                        renditions.as_ref(),
+                        tenant_id,
+                        &entries,
+                        musteragent_context::RenditionLoadMode::CurrentRunOnly {
+                            run_id: source.run_context.run_id,
+                            admitted_sequence: source.visibility.admitted_sequence,
+                        },
+                        self.image_rendition_backfill.as_ref(),
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        musteragent_runtime_content::ModelImageRenditionError::SourceCorrupt => {
+                            PostgresContextMaterialError::CorruptStateAt(
+                                "model_image_renditions_source",
+                            )
+                        }
+                        musteragent_runtime_content::ModelImageRenditionError::NotFound => {
+                            PostgresContextMaterialError::Content(
+                                musteragent_runtime_content::ContentStoreError::NotFound,
+                            )
+                        }
+                        musteragent_runtime_content::ModelImageRenditionError::Unauthorized => {
+                            PostgresContextMaterialError::Content(
+                                musteragent_runtime_content::ContentStoreError::Unauthorized,
+                            )
+                        }
+                        musteragent_runtime_content::ModelImageRenditionError::Unavailable
+                        | musteragent_runtime_content::ModelImageRenditionError::Corrupt => {
+                            PostgresContextMaterialError::Content(
+                                musteragent_runtime_content::ContentStoreError::Unavailable,
+                            )
+                        }
+                    })?;
+                    (loaded.renditions, loaded.extra_refs)
+                } else {
+                    (BTreeMap::new(), Vec::new())
+                };
             let mut source_content_refs = tool_exchanges.current_replay_refs;
+            source_content_refs.append(&mut rendition_refs);
             source_content_refs.sort_by(|left, right| left.content_id.cmp(&right.content_id));
             Ok(ContextMaterial {
                 derived_source_run_id,
@@ -460,6 +521,8 @@ impl PostgresContextMaterialSource {
                 plan_selection: Some(plan_selection),
                 // `load_recorded` merges these with every reference this load read.
                 source_content_refs,
+                image_renditions,
+                attachment_display_names,
                 run_context: source.run_context,
                 admitted_sequence: source.visibility.admitted_sequence,
                 retry_stimulus_record_id,
@@ -475,8 +538,13 @@ impl PostgresContextMaterialSource {
                 delegation_completions,
                 model_action_rejection,
                 context_capacity_exceeded: facts.context_capacity_exceeded,
+                context_capacity_cause: facts.context_capacity_cause,
+                inline_content_unavailable: facts.inline_content_unavailable,
                 model_recovery: facts.model_recovery,
-                rejected_request_bytes,
+                rejected_request_bytes: rejected_sizes.rejected_request_bytes,
+                rejected_encoded_body_bytes: rejected_sizes.rejected_encoded_body_bytes,
+                run_request_too_large_rejected_bytes: rejected_sizes
+                    .run_request_too_large_rejected_bytes,
                 measured_usage,
                 entries,
                 omitted_entries,

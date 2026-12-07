@@ -15,7 +15,7 @@ impl BlobStore for MemoryBlobs {
             let locator = self.derive_locator(request.identity)?;
             self.0
                 .lock()
-                .unwrap()
+                .expect("blob store lock")
                 .insert(request.identity, request.bytes);
             Ok(PutBlobReceipt {
                 locator,
@@ -32,7 +32,7 @@ impl BlobStore for MemoryBlobs {
             self.validate_locator(id, locator)?;
             self.0
                 .lock()
-                .unwrap()
+                .expect("blob store lock")
                 .get(&id)
                 .cloned()
                 .ok_or(BlobStoreError::Unavailable)
@@ -45,7 +45,7 @@ impl BlobStore for MemoryBlobs {
     ) -> ApplicationFuture<'a, Result<(), BlobStoreError>> {
         Box::pin(async move {
             self.validate_locator(id, locator)?;
-            self.0.lock().unwrap().remove(&id);
+            self.0.lock().expect("blob store lock").remove(&id);
             Ok(())
         })
     }

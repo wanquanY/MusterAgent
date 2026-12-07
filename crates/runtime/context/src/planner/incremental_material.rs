@@ -9,6 +9,7 @@ use musteragent_runtime_content::{
 use musteragent_runtime_model::JsonValue;
 use sha2::Digest as _;
 mod history;
+pub(in crate::planner) use history::EntryMediaTier;
 mod message_identity;
 mod tool_views;
 

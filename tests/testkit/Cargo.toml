@@ -9,8 +9,10 @@ publish.workspace = true
 [dependencies]
 async-stream = "0.3.6"
 axum = "0.8.9"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 musteragent-identity.workspace = true
 musteragent-ledger.workspace = true
+musteragent-runtime-model = { workspace = true, features = ["test-support"] }
 opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic", "metrics", "trace"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -7,10 +7,10 @@ use std::time::Duration;
 use musteragent_content_ref::Sha256;
 use musteragent_runtime_contract::execution_liveness::ExecutionBinding;
 
-use crate::state::{AnchoredDeadline, Cursor};
+use crate::state::AnchoredDeadline;
 use crate::{
-    Action, ActivityObservation, ClockSample, Closure, ExecutionCheckpoint, ExecutionLiveness,
-    LivenessError, LocalInstant, ObservationOrigin, Phase, StopReason, Transition,
+    Action, ClockSample, Closure, ExecutionCheckpoint, ExecutionLiveness, LivenessError,
+    LocalInstant, Phase, StopReason, Transition,
 };
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -22,15 +22,6 @@ pub struct RecoveryTicket {
     due: LocalInstant,
     business_due: Option<LocalInstant>,
     revision: u64,
-}
-
-/// Only an authenticated adapter can establish this proof. An echoed nonce,
-/// generic heartbeat or repeated processing status is not work evidence.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct RecoveryActivityProof {
-    pub binding: ExecutionBinding,
-    pub nonce: Sha256,
-    pub observation: ActivityObservation,
 }
 
 impl ExecutionCheckpoint {
@@ -101,6 +92,60 @@ impl ExecutionCheckpoint {
         };
         next.checkpoint(now)?;
         Ok(Transition { next, action })
+    }
+
+    /// Takeover closes an unobserved execution immediately as `StopUnconfirmed`,
+    /// without waiting for a challenge window or a cleanup window.
+    ///
+    /// A durable `Waiting` scope is not an unobserved execution and fails with
+    /// `InvalidPhase`. Already `Closed` scopes fail with `ScopeClosed`.
+    /// Existing `Stopping` records (including those saved by an older worker)
+    /// preserve their original `StopReason`.
+    pub fn abandon_unobserved(
+        &self,
+        binding: ExecutionBinding,
+        now: ClockSample,
+    ) -> Result<Transition, LivenessError> {
+        match self.state.phase {
+            Phase::Closed(_) => return Err(LivenessError::ScopeClosed),
+            Phase::Waiting { .. } => return Err(LivenessError::InvalidPhase),
+            Phase::Starting { .. }
+            | Phase::Running { .. }
+            | Phase::Draining { .. }
+            | Phase::Stopping { .. } => {}
+        }
+        validate_rebind(self, binding)?;
+        let mut next = rebase(self, binding, now)?;
+        let reason = match self.state.phase {
+            Phase::Stopping { reason, .. } => reason,
+            Phase::Draining { due, .. } => {
+                if now.utc < self.saved_at.utc {
+                    StopReason::RecoveryUnverified
+                } else if business_expired(&next, now.monotonic) {
+                    StopReason::BusinessDeadlineExpired
+                } else if remaining_until(self, due, now)?.is_zero() {
+                    StopReason::PostExitDrainExpired
+                } else {
+                    StopReason::ExecutionFailed
+                }
+            }
+            Phase::Starting { .. } | Phase::Running { .. } => {
+                if now.utc < self.saved_at.utc {
+                    StopReason::RecoveryUnverified
+                } else if business_expired(&next, now.monotonic) {
+                    StopReason::BusinessDeadlineExpired
+                } else {
+                    StopReason::RecoveryUnverified
+                }
+            }
+            Phase::Waiting { .. } | Phase::Closed(_) => return Err(LivenessError::InvalidPhase),
+        };
+        next.phase = Phase::Closed(Closure::StopUnconfirmed(reason));
+        next.checkpoint(now)?;
+        Ok(Transition {
+            next,
+            action: Action::RecordUnconfirmedStop(reason),
+        })
     }
 }
 
@@ -179,47 +224,6 @@ impl RecoveryTicket {
         self.started_at.index_time(self.due)
     }
 
-    pub fn confirm_activity(
-        &self,
-        proof: RecoveryActivityProof,
-        now: ClockSample,
-    ) -> Result<Transition, LivenessError> {
-        self.validate_response(proof.binding, proof.nonce, now)?;
-        let observation = proof.observation;
-        if observation.origin != ObservationOrigin::Live {
-            return Err(LivenessError::ReplayCannotRenew);
-        }
-        if !self.checkpoint.state.policy.accepts(observation.source) {
-            return Err(LivenessError::SourceNotAdmitted);
-        }
-        observation.observed_at.since(self.started_at.monotonic)?;
-        if now.monotonic.since(observation.observed_at)?
-            > self.checkpoint.state.policy.max_delivery_lag()
-        {
-            return Err(LivenessError::StaleObservation);
-        }
-        let old = self.checkpoint.state.cursors[observation.source.index()];
-        if observation.sequence.get() <= old.sequence || observation.work_cursor.get() <= old.work {
-            return Err(LivenessError::NonAdvancingEvidence);
-        }
-        let mut next = self.recovered(now)?;
-        next.accepted_at = next.accepted_at.or(Some(observation.observed_at));
-        next.active_since = Some(observation.observed_at);
-        next.last_activity_at = Some(observation.observed_at);
-        next.cursors[observation.source.index()] = Cursor {
-            sequence: observation.sequence.get(),
-            work: observation.work_cursor.get(),
-        };
-        next.phase = Phase::Running {
-            due: observation
-                .observed_at
-                .checked_add(next.policy.idle_window())?,
-        };
-        let action = expire_business(&mut next, now.monotonic)?;
-        next.checkpoint(now)?;
-        Ok(Transition { next, action })
-    }
-
     /// Existing reconciliation validates the terminal outcome and commits it
     /// together with this closure. Closing supervision alone is not success.
     pub fn confirm_terminal(
@@ -238,16 +242,15 @@ impl RecoveryTicket {
         })
     }
 
-    /// Verification expired, or the process carrying an issued ticket was
-    /// interrupted. A second epoch cannot restart verification. Stop intent
-    /// still needs its normal atomic commit before cancellation is sent.
+    /// Close an unconfirmed recovery ticket immediately as `StopUnconfirmed`.
+    /// No challenge wait or cleanup wait is added on takeover.
     pub fn abandon(&self, now: ClockSample) -> Result<Transition, LivenessError> {
         self.abandon_for(self.binding, now)
     }
 
-    /// A fenced successor may close an interrupted recovery, but never obtains
-    /// another verification window. Validate against the issued ticket owner,
-    /// not only its older checkpoint owner.
+    /// A fenced successor may close an issued recovery ticket (including one
+    /// saved by an older worker) immediately as `StopUnconfirmed`. Validates
+    /// against both the original checkpoint and the issued ticket owner.
     pub fn abandon_for(
         &self,
         binding: ExecutionBinding,
@@ -260,22 +263,22 @@ impl RecoveryTicket {
         {
             return Err(LivenessError::BindingMismatch);
         }
-        if now.monotonic.epoch == self.due.epoch && now.monotonic.elapsed < self.due.elapsed {
-            return Err(LivenessError::RecoveryStillPending);
-        }
         let mut next = self.recovered(now)?;
         next.binding = binding;
-        let action = if now.utc < self.started_at.utc {
+        let reason = if now.utc < self.started_at.utc {
             // A broken wall clock proves uncertainty, not business expiry.
-            next.request_stop(StopReason::RecoveryUnverified, now.monotonic)?
+            StopReason::RecoveryUnverified
+        } else if business_expired(&next, now.monotonic) {
+            StopReason::BusinessDeadlineExpired
         } else {
-            match expire_business(&mut next, now.monotonic)? {
-                Action::None => next.request_stop(StopReason::RecoveryUnverified, now.monotonic)?,
-                action => action,
-            }
+            StopReason::RecoveryUnverified
         };
+        next.phase = Phase::Closed(Closure::StopUnconfirmed(reason));
         next.checkpoint(now)?;
-        Ok(Transition { next, action })
+        Ok(Transition {
+            next,
+            action: Action::RecordUnconfirmedStop(reason),
+        })
     }
 
     fn recovered(&self, now: ClockSample) -> Result<ExecutionLiveness, LivenessError> {
@@ -437,15 +440,18 @@ fn remaining_between(
     Ok(remaining_at_save.saturating_sub(elapsed_wall))
 }
 
+fn business_expired(state: &ExecutionLiveness, now: LocalInstant) -> bool {
+    state
+        .business
+        .as_ref()
+        .is_some_and(|value| value.due.elapsed <= now.elapsed)
+}
+
 fn expire_business(
     state: &mut ExecutionLiveness,
     now: LocalInstant,
 ) -> Result<Action, LivenessError> {
-    if state
-        .business
-        .as_ref()
-        .is_some_and(|value| value.due.elapsed <= now.elapsed)
-    {
+    if business_expired(state, now) {
         state.request_stop(StopReason::BusinessDeadlineExpired, now)
     } else {
         Ok(Action::None)

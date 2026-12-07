@@ -1,8 +1,8 @@
 //! One durable supervision row. Recovery is an explicit mutually exclusive
 //! state, so a committed ticket cannot be mistaken for a new checkpoint.
 use crate::{
-    Action, ActivityObservation, ClockSample, Command, Event, ExecutionCheckpoint, LivenessError,
-    Phase, RecoveryActivityProof, RecoveryTicket, Transition,
+    Action, ActivityObservation, ClockSample, Closure, Command, Event, ExecutionCheckpoint,
+    LivenessError, Phase, RecoveryTicket, StopReason, Transition,
 };
 use musteragent_content_ref::Sha256;
 use musteragent_identity::UtcTimestamp;
@@ -37,7 +37,6 @@ pub enum RecordMutation {
     RebindPassive {
         rebound: ExecutionBinding,
     },
-    ConfirmRecoveryActivity(RecoveryActivityProof),
     ConfirmRecoveryTerminal {
         binding: ExecutionBinding,
         nonce: Sha256,
@@ -82,6 +81,28 @@ impl ExecutionRecord {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         matches!(self, Self::Checkpoint(value) if matches!(value.state().phase(), Phase::Closed(_)))
+    }
+
+    /// The scope's own owner stopped it on the way out: a graceful shutdown
+    /// or a lost lease records that stop before another owner takes over. A
+    /// takeover never writes these reasons itself (it keeps a `Stopping`
+    /// reason it finds), so a takeover after such a stop is not a crash.
+    #[must_use]
+    pub fn stopped_by_its_owner(&self) -> bool {
+        let Self::Checkpoint(value) = self else {
+            return false;
+        };
+        let reason = match value.state().phase() {
+            Phase::Stopping { reason, .. }
+            | Phase::Closed(Closure::StopConfirmed(reason) | Closure::StopUnconfirmed(reason)) => {
+                reason
+            }
+            _ => return false,
+        };
+        matches!(
+            reason,
+            StopReason::SystemShutdown | StopReason::OwnershipLost
+        )
     }
     pub fn next_due_utc(&self) -> Result<Option<UtcTimestamp>, LivenessError> {
         match self {
@@ -169,8 +190,8 @@ impl ExecutionRecord {
             (Self::Checkpoint(value), RecordMutation::RebindPassive { rebound }) => {
                 value.rebind_passive(rebound, now)?
             }
-            (Self::Recovering(value), RecordMutation::ConfirmRecoveryActivity(proof)) => {
-                value.confirm_activity(proof, now)?
+            (Self::Checkpoint(value), RecordMutation::AbandonRecovery { rebound }) => {
+                value.abandon_unobserved(rebound, now)?
             }
             (
                 Self::Recovering(value),

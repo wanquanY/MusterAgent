@@ -62,6 +62,7 @@ async fn source_mutation_prevents_commit(change: mutation::SourceMutation) {
         Arc::new(PostgresContextPlanStore::new(pool.clone(), codec)),
         Arc::new(CanonicalJsonContextCodec),
         Arc::new(mutation::NeverCompact),
+        Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
     );
     let result = planner
         .prepare_model_iteration(ContextPlanInput {

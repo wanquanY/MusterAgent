@@ -9,6 +9,9 @@ use musteragent_tool::ToolInvocation;
 pub(crate) struct LifecycleChange {
     pub(super) prior: Option<ExecutionRecord>,
     pub(super) next: ExecutionRecord,
+    /// What a newly admitted record holds (`prior` is `None`); a stored
+    /// record keeps the resource it was admitted with.
+    pub(super) held: Option<musteragent_runtime_contract::execution_liveness::HeldResource>,
 }
 impl LifecycleChange {
     pub(crate) fn event(&self) -> DomainEvent {
@@ -76,7 +79,7 @@ impl LifecycleChange {
     ) -> Result<(), LivenessJournalError> {
         match &self.prior {
             Some(prior) => storage::update(tx, prior, &self.next).await,
-            None => storage::insert(tx, &self.next).await,
+            None => storage::insert(tx, &self.next, self.held).await,
         }
         .map_err(StoreError::port)
     }
@@ -107,6 +110,14 @@ impl PostgresFencedExecutionLivenessJournal {
         async {
             let admission =
                 admission::tool_intent(self, tx, state, owner, invocation, retry_contract).await?;
+            let held = held::tool_resource(
+                tx,
+                state.tenant_id,
+                owner.run_id,
+                invocation.tool_key.as_str(),
+            )
+            .await?;
+            held::require_resource_free(tx, state.tenant_id, held).await?;
             let prior =
                 storage::load(tx, state.tenant_id, owner.run_id, admission.binding.scope).await?;
             let now = self.clock.sample().map_err(StoreError::Rejected)?;
@@ -150,13 +161,18 @@ impl PostgresFencedExecutionLivenessJournal {
                 return Ok(LifecycleChange {
                     prior: Some(prior),
                     next: resumed.next,
+                    held: None,
                 });
             }
             let next = admission
                 .into_checkpoint(now)
                 .map_err(StoreError::Rejected)?
                 .into();
-            Ok(LifecycleChange { prior: None, next })
+            Ok(LifecycleChange {
+                prior: None,
+                next,
+                held,
+            })
         }
         .await
         .map_err(StoreError::port)
@@ -241,16 +257,23 @@ impl PostgresFencedExecutionLivenessJournal {
                 return Ok(Some(LifecycleChange {
                     prior: Some(prior),
                     next: terminal.next,
+                    held: None,
                 }));
             }
             // A successor can recover a read result only under the original
             // bounded ticket. If observation has closed without a result, a
             // failed read may be recorded while preserving the physical closure.
             // Neither case creates a new startup or rewrites the old owner.
-            if outcome.is_activity_read_recovery_candidate(invocation, retry_contract, owner)
-                && (invocation.execution_attempt_id != Some(owner.attempt_id)
-                    || outcome.is_unobserved_read_failure())
-            {
+            // A successor records a write's proven outcome only under its own
+            // live ticket: every checkpoint below is rejected for it, so a
+            // closed (stopped or unknown) write is never rewritten.
+            let read_recovery =
+                outcome.is_activity_read_recovery_candidate(invocation, retry_contract, owner)
+                    && (invocation.execution_attempt_id != Some(owner.attempt_id)
+                        || outcome.is_unobserved_read_failure());
+            let write_recovery =
+                outcome.is_activity_write_recovery_candidate(invocation, retry_contract, owner);
+            if read_recovery || write_recovery {
                 let admission =
                     admission::retained_tool_intent(tx, state, owner, invocation, &prior).await?;
                 let binding = prior.binding();
@@ -268,13 +291,15 @@ impl PostgresFencedExecutionLivenessJournal {
                     return Err(StoreError::Invalid);
                 }
                 if let ExecutionRecord::Checkpoint(checkpoint) = &prior {
-                    if matches!(
-                        checkpoint.state().phase(),
-                        musteragent_execution_liveness::Phase::Closed(
-                            musteragent_execution_liveness::Closure::StopConfirmed(_)
-                                | musteragent_execution_liveness::Closure::StopUnconfirmed(_)
+                    if read_recovery
+                        && matches!(
+                            checkpoint.state().phase(),
+                            musteragent_execution_liveness::Phase::Closed(
+                                musteragent_execution_liveness::Closure::StopConfirmed(_)
+                                    | musteragent_execution_liveness::Closure::StopUnconfirmed(_)
+                            )
                         )
-                    ) && outcome.is_unobserved_read_failure()
+                        && outcome.is_unobserved_read_failure()
                     {
                         // This closes only the missing read result. In particular
                         // StopUnconfirmed remains StopUnconfirmed, across restarts.
@@ -323,6 +348,7 @@ impl PostgresFencedExecutionLivenessJournal {
             Ok(Some(LifecycleChange {
                 prior: Some(prior),
                 next: transition.next,
+                held: None,
             }))
         }
         .await
@@ -371,6 +397,7 @@ impl PostgresFencedExecutionLivenessJournal {
             Ok(Some(LifecycleChange {
                 prior: Some(prior),
                 next: changed.next,
+                held: None,
             }))
         }
         .await

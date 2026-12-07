@@ -28,7 +28,7 @@ impl DurableAgentLoop {
                     musteragent_runtime_model::ProviderError {
                         kind: musteragent_runtime_model::ProviderErrorKind::Timeout,
                         safe_code: musteragent_runtime_model::ProviderErrorCode::ExistingInvocationTimeout,
-                        retryable: false, retry_after_ms: None, diagnostic_ref: None,
+                        retryable: false, retry_after_ms: None, diagnostic_ref: None, encoded_body_bytes: None,
                     })))
             }
         };

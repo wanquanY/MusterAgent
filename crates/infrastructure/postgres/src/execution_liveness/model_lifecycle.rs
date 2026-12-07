@@ -34,6 +34,20 @@ impl PostgresFencedExecutionLivenessJournal {
         .map_err(musteragent_loop::ExecutionSupervisionError::into_journal_error)
     }
 
+    /// Whether the call's own owner stopped it on the way out (graceful
+    /// shutdown or a lost lease). Closing such a call is not a crash and does
+    /// not count toward the Run's crash-loop bound.
+    pub(crate) async fn model_stopped_by_its_owner(
+        &self,
+        owner: &AttemptContext,
+        invocation: InvocationId,
+    ) -> Result<bool, LivenessJournalError> {
+        Ok(self
+            .load(owner, ExecutionScope::Invocation(invocation))
+            .await?
+            .is_some_and(|record| record.stopped_by_its_owner()))
+    }
+
     /// A canonical terminal from the original idempotent operation is positive
     /// result proof, never fresh activity. This change joins its output batch.
     pub(crate) async fn prepare_recovered_model_terminal(
@@ -69,6 +83,7 @@ impl PostgresFencedExecutionLivenessJournal {
             Ok(LifecycleChange {
                 prior: Some(prior),
                 next,
+                held: None,
             })
         }
         .await
@@ -228,7 +243,12 @@ impl PostgresFencedExecutionLivenessJournal {
                 .into_checkpoint(now)
                 .map_err(StoreError::Rejected)?
                 .into();
-            Ok(LifecycleChange { prior: None, next })
+            // A model call holds no workspace.
+            Ok(LifecycleChange {
+                prior: None,
+                next,
+                held: None,
+            })
         }
         .await
         .map_err(StoreError::port)
@@ -345,6 +365,7 @@ impl PostgresFencedExecutionLivenessJournal {
             Ok(Some(LifecycleChange {
                 prior: Some(prior),
                 next,
+                held: None,
             }))
         }
         .await

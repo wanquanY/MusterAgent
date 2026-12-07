@@ -51,7 +51,7 @@ fn request() -> CanonicalModelRequest {
 
 #[test]
 fn historical_recordings_roundtrip_without_upload_and_reject_substituted_sources() {
-    for mime in ["video/mp4", "audio/wav", "image/png"] {
+    for mime in ["video/mp4", "audio/wav"] {
         let mut request = request();
         let CanonicalRuntimeEvent::AgentDialogueHistory {
             input_attachments, ..
@@ -62,13 +62,8 @@ fn historical_recordings_roundtrip_without_upload_and_reject_substituted_sources
         let input = &mut input_attachments[0];
         input.attachment.content_ref.media_type = MediaType::new(mime).unwrap();
         input.parts = vec![
-            DialogueInputObservation::historical_image_reference(&input.attachment.content_ref)
-                .or_else(|| {
-                    DialogueInputObservation::historical_recording_reference(
-                        &input.attachment.content_ref,
-                    )
-                })
-                .unwrap(),
+            DialogueInputObservation::historical_recording_reference(&input.attachment.content_ref)
+                .expect("recording reference"),
         ];
         let bytes = CanonicalJsonContextCodec
             .encode_model_request(&request)

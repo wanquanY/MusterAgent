@@ -23,6 +23,12 @@ pub mod dialogue_context_codec;
 mod product_release_codec;
 mod snapshot_components;
 pub use snapshot_components::*;
+mod snapshot_parts;
+pub use snapshot_parts::{
+    RUNTIME_SNAPSHOT_ENVELOPE_FIELDS, SnapshotOpenError, SnapshotPartsError,
+    assemble_snapshot_parts, open_snapshot_bytes, split_runtime_snapshot, split_snapshot_parts,
+    whole_snapshot_parts,
+};
 mod execution_liveness_codec;
 pub use execution_liveness_codec::*;
 

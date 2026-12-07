@@ -3,6 +3,14 @@
 use crate::{ProtobufMaintenanceSnapshotCodec, SnapshotCodecError};
 use musteragent_runtime_memory::MaintenanceSnapshotCodec;
 use musteragent_runtime_snapshot::RunExecutionPolicySnapshot;
+
+/// Whether a Snapshot schema is a Runtime-private Snapshot contract
+/// (Dream maintenance) rather than an interactive Runtime Snapshot.
+#[must_use]
+pub fn is_private_runtime_snapshot_schema(schema: &str) -> bool {
+    schema == musteragent_runtime_memory::MAINTENANCE_RUNTIME_SNAPSHOT_SCHEMA_VERSION
+}
+
 pub fn decode_private_run_execution_policy(
     schema: &str,
     bytes: &[u8],

@@ -136,6 +136,7 @@ pub(super) fn decode(v: wire::AgentContextReply) -> Result<AgentContextReply> {
                 )?))?,
                 admitted_at: UtcTimestamp::from_unix_millis(v.admitted_at_ms),
                 model_route_count: positive(v.model_route_count)?,
+                sealed_snapshot: None,
             }
             .validate(),
         )?)),

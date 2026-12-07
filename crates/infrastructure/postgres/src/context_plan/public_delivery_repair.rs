@@ -1,8 +1,8 @@
 //! The original ContextPlan transaction validates both the private candidate
-//! authority and the exact canonical request persisted by the planner.
+//! authority and the exact canonical request the planner sealed, which the
+//! commit carries in memory (request bytes are never stored).
 use super::*;
 use musteragent_runtime_content::verify_content;
-use std::num::NonZeroUsize;
 
 impl PostgresContextPlanStore {
     pub(super) async fn validate_delivery_repair(
@@ -52,19 +52,7 @@ impl PostgresContextPlanStore {
             .content
             .as_ref()
             .ok_or(PostgresContextPlanError::IdentityMismatch)?;
-        let reference = &plan.snapshot.model_request_ref;
-        let bytes = content
-            .read(tenant, reference)
-            .await
-            .map_err(PostgresContextPlanError::Content)?;
-        verify_content(reference, &bytes)
-            .map_err(|_| PostgresContextPlanError::IdentityMismatch)?;
-        let request = musteragent_persistence_codec::CanonicalJsonContextCodec
-            .decode_model_request(
-                &bytes,
-                NonZeroUsize::new(bytes.len()).ok_or(PostgresContextPlanError::IdentityMismatch)?,
-            )
-            .map_err(|_| PostgresContextPlanError::IdentityMismatch)?;
+        let request = plan.request.request.as_ref();
         if request.invocation.invocation_id != plan.invocation_id
             || request.invocation.run_context.tenant_id != tenant
             || request.invocation.run_context.run_id != plan.snapshot.run_id
@@ -92,14 +80,14 @@ impl PostgresContextPlanStore {
             self.repair_decoder
                 .clone()
                 .ok_or(PostgresContextPlanError::IdentityMismatch)?,
-            &request,
+            request,
             plan.snapshot.iteration,
             self.application_catalogs.clone(),
         )
         .await
         .map_err(material_error)?;
         musteragent_context::validate_public_delivery_repair_request(
-            &repair, &candidate, &material, &request,
+            &repair, &candidate, &material, request,
         )
         .map_err(|_| PostgresContextPlanError::IdentityMismatch)?;
         Ok(())

@@ -19,6 +19,8 @@ mod iteration_identity;
 mod material;
 mod message_text;
 pub use message_text::materialize_input_body_from_batch;
+mod model_request_record;
+pub use model_request_record::{ModelRequestRecord, PlannedModelRequest};
 pub mod compaction_history;
 mod dialogue_material;
 mod model_compaction;
@@ -31,7 +33,6 @@ pub use dialogue_material::{
     materialize_dialogue_history_with_transcripts,
 };
 mod plan_checksum;
-pub use plan_checksum::validate_context_plan_request;
 mod plan_lifecycle;
 mod planner;
 mod port;
@@ -41,6 +42,7 @@ mod model_skill_views;
 #[cfg(test)]
 mod model_skill_views_tests;
 mod provider_context;
+pub mod request_segments;
 mod skill_history_view;
 pub mod token_estimate;
 mod tool_message;
@@ -79,13 +81,16 @@ pub use compaction_persistence::{
 pub use content::{ContextPlanContentKind, ContextPlanContentWrite, ContextPlanContentWriter};
 pub use material::{
     AgentInstructionMaterial, AssistantOrigin, CONTEXT_SUMMARY_SCHEMA, ConsumedStimulusCut,
-    ContextEntry, ContextFileOperations, ContextMaterial, ContextPresentationOrder,
-    ContextSourceFence, ContextSummaryDocument, ContextSummaryItem, ContextSummaryRole,
-    ContextToolPolicy, ContextUsageAnchor, DesktopSourceHost, ISOLATED_CONTEXT_SUMMARY_SCHEMA,
-    LEGACY_CONTEXT_SUMMARY_SCHEMA, MAX_CONSECUTIVE_MODEL_ACTION_REJECTIONS, MaterializedContent,
-    MaterializedContextBaseline, MaterializedDelegationCompletion, MaterializedExecutionPlan,
-    MaterializedInstinct, MaterializedMemory, MaterializedModelActionRejection, MaterializedSkill,
-    MeasuredContextUsage, NATIVE_CONTEXT_SUMMARY_SCHEMA,
+    ContextCapacityCause, ContextEntry, ContextFileOperations, ContextImageRenditionsLoad,
+    ContextMaterial, ContextPresentationOrder, ContextSourceFence, ContextSummaryDocument,
+    ContextSummaryItem, ContextSummaryRole, ContextToolPolicy, ContextUsageAnchor,
+    DEFAULT_BACKGROUND_RENDITION_ENSURES_PER_PASS, DesktopSourceHost,
+    ISOLATED_CONTEXT_SUMMARY_SCHEMA, LEGACY_CONTEXT_SUMMARY_SCHEMA,
+    MAX_CONSECUTIVE_MODEL_ACTION_REJECTIONS, MaterializedContent, MaterializedContextBaseline,
+    MaterializedDelegationCompletion, MaterializedExecutionPlan, MaterializedInstinct,
+    MaterializedMemory, MaterializedModelActionRejection, MaterializedSkill, MeasuredContextUsage,
+    NATIVE_CONTEXT_SUMMARY_SCHEMA, RenditionLoadMode, RenditionLoadSummary,
+    collect_image_content_refs, load_context_image_renditions,
 };
 pub use message_text::{
     materialize_message_text_from_batch, materialize_tool_assistant_text_from_batch,
@@ -100,7 +105,8 @@ pub use plan_lifecycle::{
     ContextPlanSelection, select_context_plan_for_sealed_input, select_context_plan_generation,
 };
 pub use planner::{
-    ContextBaselineDecision, DurableContextPlanner, present_file_read_parts_for_route,
+    ContextBaselineDecision, DurableContextPlanner, effective_max_body_bytes,
+    present_file_read_parts_for_route,
 };
 pub use port::{
     COMPACTION_HISTORY_CODEC_SCHEMA, COMPACTION_PROMPT_SCHEMA, CONTEXT_PLAN_GENERATION,
@@ -110,7 +116,7 @@ pub use port::{
     ContextPlanCommit, ContextPlanDisposition, ContextPlanError, ContextPlanInput, ContextPlanMode,
     ContextPlanResolution, ContextPlanStore, ContextPlanner, ModelIteration,
     NoopRunProgressCoordinator, RunProgressCoordinator, RunProgressDirective,
-    RuntimeSnapshotDecoder, StoredContextPlanIdentity,
+    RuntimeSnapshotDecoder, StoredContextPlanIdentity, TOOLS_CLOSED_INSTRUCTION,
 };
 pub use provider_context::{HandoffProjection, ProviderContextCompilation};
 pub use tool_message::materialize_tool_message_from_batch;

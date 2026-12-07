@@ -97,6 +97,7 @@ async fn loop_sealed_fallback_boundary() {
                 retryable: true,
             },
             retry_after_ms: None,
+            rejected_encoded_body_bytes: None,
             resolution: ModelFailureResolution::RetryFallbackRoute {
                 next_route_ordinal: 1,
             },
@@ -190,6 +191,7 @@ async fn loop_sealed_fallback_boundary() {
                     retryable: true,
                 },
                 retry_after_ms: None,
+                rejected_encoded_body_bytes: None,
                 resolution: ModelFailureResolution::RetryFallbackRoute {
                     next_route_ordinal: 3,
                 },
@@ -299,6 +301,7 @@ async fn journal_rejects_caller_false_when_durable_text_or_tool_output_exists() 
                     retryable: true,
                 },
                 retry_after_ms: None,
+                rejected_encoded_body_bytes: None,
                 resolution: ModelFailureResolution::RetryFallbackRoute {
                     next_route_ordinal: 1,
                 },
@@ -328,6 +331,7 @@ async fn journal_rejects_caller_false_when_durable_text_or_tool_output_exists() 
                     retryable: true,
                 },
                 retry_after_ms: None,
+                rejected_encoded_body_bytes: None,
                 resolution: ModelFailureResolution::RetryNewAttempt,
             },
         )
@@ -458,6 +462,7 @@ async fn retry_cancel_and_terminal_failure_close_every_owner_row_atomically() {
                             retryable: true,
                         },
                         retry_after_ms: None,
+                        rejected_encoded_body_bytes: None,
                         resolution: ModelFailureResolution::RetryNewAttempt,
                     },
                 )
@@ -476,6 +481,7 @@ async fn retry_cancel_and_terminal_failure_close_every_owner_row_atomically() {
                             retryable: true,
                         },
                         retry_after_ms: None,
+                        rejected_encoded_body_bytes: None,
                         resolution: ModelFailureResolution::FailRun {
                             failure: ModelFailure {
                                 code: ErrorCode::QuotaExceeded,
@@ -629,6 +635,7 @@ async fn terminal_owner_write_failure_rolls_back_invocation_usage_partial_and_ru
                 retryable: false,
             },
             retry_after_ms: None,
+            rejected_encoded_body_bytes: None,
             resolution: ModelFailureResolution::FailRun {
                 failure: ModelFailure {
                     code: ErrorCode::QuotaExceeded,
@@ -709,6 +716,7 @@ async fn journal_rejects_retry_new_attempt_for_retryable_but_disallowed_codes() 
                     retryable: true,
                 },
                 retry_after_ms: None,
+                rejected_encoded_body_bytes: None,
                 resolution: ModelFailureResolution::RetryNewAttempt,
             },
         )

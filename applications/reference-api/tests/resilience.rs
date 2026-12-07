@@ -91,12 +91,11 @@ fn save(h: &Harness, name: &str, value: &impl serde::Serialize) -> Result<()> {
 }
 async fn assert_receipts(h: &Harness, root: &str, restarted: bool) -> Result<()> {
     let root: uuid::Uuid = root.parse()?;
-    let encoded: Vec<u8> = sqlx::query_scalar(
-        "SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE run_id=$1",
-    )
-    .bind(root)
-    .fetch_one(&h.pool)
-    .await?;
+    let encoded: Vec<u8> =
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &h.pool, root,
+        )
+        .await?;
     let snapshot = musteragent_runtime_snapshot::SnapshotCodec::decode_content(
         &musteragent_wire::ProtobufSnapshotCodec,
         &encoded,
@@ -647,11 +646,9 @@ async fn empty_workspace_catalog_admits_and_replays_a_connector_free_snapshot() 
     let run = uuid::Uuid::parse_str(admitted["run_id"].as_str().expect("admitted run"))?;
     let pool = h.pool.clone();
     let read_snapshot = || {
-        sqlx::query_scalar::<_, Vec<u8>>(
-            "SELECT encoded_snapshot FROM capability.runtime_snapshots WHERE run_id=$1",
+        musteragent_postgres::runtime_snapshot_store::test_support::encoded_snapshot_by_run_id(
+            &pool, run,
         )
-        .bind(run)
-        .fetch_one(&pool)
     };
     let before = read_snapshot().await?;
     let snapshot = musteragent_runtime_snapshot::SnapshotCodec::decode_content(

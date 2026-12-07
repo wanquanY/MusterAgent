@@ -75,9 +75,17 @@ fn request(schema: &str) -> Value {
     }
     value
 }
+fn fingerprint(bytes: &[u8]) -> Result<(u8, Sha256), ContextPlanError> {
+    logical_request_fingerprint(&Codec, bytes)
+}
+fn compare_bytes(a: &[u8], b: &[u8]) -> Result<(), ContextPlanError> {
+    if fingerprint(a)? != fingerprint(b)? {
+        return Err(ContextPlanError::idempotency_conflict());
+    }
+    Ok(())
+}
 fn compare(a: &Value, b: &Value) -> Result<(), ContextPlanError> {
-    validate_context_plan_request(
-        &Codec,
+    compare_bytes(
         &serde_json::to_vec(a).unwrap(),
         &serde_json::to_vec(b).unwrap(),
     )
@@ -179,8 +187,7 @@ fn absent_required_physical_fields_and_mixed_timing_fail_closed() {
 #[test]
 fn serialization_layout_is_ignored_but_schema_versions_are_not() {
     let stored = request("musteragent.canonical-model-request.v4");
-    validate_context_plan_request(
-        &Codec,
+    compare_bytes(
         &serde_json::to_vec(&stored).unwrap(),
         &serde_json::to_vec_pretty(&stored).unwrap(),
     )
@@ -319,5 +326,56 @@ fn native_publication_v8_preserves_original_source_and_all_logical_fields() {
         let mut alias = successor;
         alias["schema_version"] = json!("musteragent.canonical-model-request.v7");
         assert!(compare(&stored, &alias).is_err());
+    }
+}
+
+#[test]
+fn request_record_names_the_canonical_schema_and_is_stable_across_attempts() {
+    let stored = request("musteragent.canonical-model-request.v7");
+    let mut takeover = stored.clone();
+    takeover["invocation"]["attempt_context"] = json!({"attempt_id":"takeover", "epoch":2});
+    let stored_bytes = serde_json::to_vec(&stored).unwrap();
+    let takeover_bytes = serde_json::to_vec(&takeover).unwrap();
+    let original = crate::ModelRequestRecord::from_canonical_bytes(&Codec, &stored_bytes).unwrap();
+    let replanned =
+        crate::ModelRequestRecord::from_canonical_bytes(&Codec, &takeover_bytes).unwrap();
+    assert_eq!(original.codec_version, 7);
+    assert_eq!(original.byte_length, stored_bytes.len() as u64);
+    assert_eq!(original.sha256, Sha256::digest(&stored_bytes));
+    assert_ne!(original.sha256, replanned.sha256);
+    assert_eq!(original.logical_sha256, replanned.logical_sha256);
+
+    let invocation = musteragent_identity::InvocationId::generate();
+    let reference = original.content_ref(invocation).unwrap();
+    assert_eq!(reference.sha256, original.sha256);
+    assert_eq!(reference.byte_length, original.byte_length);
+    assert_eq!(
+        reference.media_type.as_str(),
+        musteragent_runtime_model::MODEL_REQUEST_MEDIA_TYPE
+    );
+    assert_eq!(reference, original.content_ref(invocation).unwrap());
+    assert!(original.names(invocation, &reference));
+    assert!(!replanned.names(invocation, &reference));
+    assert!(!original.names(musteragent_identity::InvocationId::generate(), &reference));
+}
+
+#[test]
+fn request_record_rejects_unknown_canonical_schemas() {
+    for schema in [
+        "musteragent.canonical-model-request.v1",
+        "musteragent.canonical-model-request.v10",
+        "musteragent.canonical-model-request.v9x",
+        "unknown",
+    ] {
+        let mut value = request("musteragent.canonical-model-request.v4");
+        value["schema_version"] = json!(schema);
+        assert!(
+            crate::ModelRequestRecord::from_canonical_bytes(
+                &Codec,
+                &serde_json::to_vec(&value).unwrap()
+            )
+            .is_err(),
+            "{schema}"
+        );
     }
 }

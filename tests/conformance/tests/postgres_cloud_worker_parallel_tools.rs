@@ -90,7 +90,7 @@ use running_loop::{
     Fixture, attempt_telemetry, database_now, execute_loop, execution_receipt, keyring, run_context,
 };
 use scenario_support::{FixedClock, FixedTrace};
-use tokio::sync::{Barrier, Notify, mpsc};
+use tokio::sync::{Barrier, Notify};
 use tokio_stream::{self as stream, Stream};
 use tokio_util::sync::CancellationToken;
 use tool_material::{fixture_model_route as model_route, production_tool_material_source};
@@ -290,6 +290,7 @@ impl ExecutionPolicySource for FixedExecutionPolicy {
                 snapshot: live_runtime::execution_policy(),
                 admitted_at,
                 model_route_count: NonZeroU32::new(1).expect("route count"),
+                sealed_snapshot: None,
             })
         })
     }
@@ -297,6 +298,7 @@ impl ExecutionPolicySource for FixedExecutionPolicy {
     fn tool_execution_policy(
         &self,
         _attempt: &AttemptContext,
+        _execution: &PinnedRunExecutionPolicy,
         wire_name: &WireName,
         _default_mode: ToolExecutionMode,
     ) -> ApplicationFuture<'_, Result<ToolExecutionPolicyDecision, LoopPortError>> {

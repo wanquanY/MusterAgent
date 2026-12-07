@@ -19,7 +19,7 @@ impl PostgresFencedExecutionLivenessJournal {
             let owner = &context.attempt_context;
             let (snapshot, hash) = admission::snapshot(self, &mut tx, state, owner).await?;
             request
-                .validate_snapshot(&snapshot)
+                .validate_snapshot(snapshot.content())
                 .map_err(|_| StoreError::Invalid)?;
             let scope = ExecutionScope::Invocation(context.invocation_id);
             let intent = ExecutionAdmission {
@@ -41,6 +41,7 @@ impl PostgresFencedExecutionLivenessJournal {
                 },
                 policy: Arc::new(
                     snapshot
+                        .content()
                         .execution_policy
                         .liveness
                         .ok_or(StoreError::Invalid)?
@@ -65,7 +66,7 @@ impl PostgresFencedExecutionLivenessJournal {
                 .into_checkpoint(self.clock.sample().map_err(StoreError::Rejected)?)
                 .map_err(|_| StoreError::Invalid)?
                 .into();
-            self.commit(tx, state, owner, None, &record).await?;
+            self.commit(tx, state, owner, None, &record, None).await?;
             Ok(record)
         }
         .await
@@ -89,7 +90,7 @@ impl PostgresFencedExecutionLivenessJournal {
             let (snapshot, _) =
                 admission::snapshot(self, tx, state, &context.attempt_context).await?;
             completion
-                .validate_snapshot(&snapshot)
+                .validate_snapshot(snapshot.content())
                 .map_err(|_| StoreError::Invalid)?;
             if source.kind != ExecutionOperationKind::AuxiliaryModel
                 || source.request_hash != completion.completion.invocation.request_hash
@@ -130,6 +131,7 @@ impl PostgresFencedExecutionLivenessJournal {
                 &context.attempt_context,
                 Some(&prior),
                 &next.next,
+                None,
             )
             .await
         }

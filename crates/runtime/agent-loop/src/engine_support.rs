@@ -48,8 +48,7 @@ pub(super) fn recovery_matches(attempt: &AttemptContext, recovered: &RecoveredLo
     if !checkpoint_matches(attempt, &recovered.checkpoint)
         || (matches!(recovered.checkpoint.phase, LoopPhase::ModelInFlight { .. })
             != recovered.pending_model_recovery.is_some())
-        || (recovered.replacement_attempt_scheduled
-            && recovered.recovered_model_completion.is_some())
+        || recovered.replacement_attempt_scheduled
     {
         return false;
     }
@@ -97,8 +96,10 @@ pub(super) struct ModelConsumptionFailure {
     pub error: LoopPortError,
     pub retry_after_ms: Option<u64>,
     /// Set only when the Adapter classified a verified explicit Provider
-    /// context-capacity overflow; local or unknown failures stay `NotCapacity`.
+    /// context-capacity overflow or request-body-too-large failure; local or
+    /// unknown failures stay `NotCapacity`.
     pub capacity_signal: crate::ContextCapacitySignal,
+    pub rejected_encoded_body_bytes: Option<u64>,
 }
 
 impl From<LoopPortError> for ModelConsumptionFailure {
@@ -108,6 +109,7 @@ impl From<LoopPortError> for ModelConsumptionFailure {
             provider_code: None,
             retry_after_ms: None,
             capacity_signal: crate::ContextCapacitySignal::NotCapacity,
+            rejected_encoded_body_bytes: None,
         }
     }
 }
@@ -131,6 +133,7 @@ pub(super) fn provider_error(
         provider_code: Some(error.safe_code),
         retry_after_ms,
         capacity_signal: crate::ContextCapacitySignal::from_provider_code(error.safe_code),
+        rejected_encoded_body_bytes: error.encoded_body_bytes,
     }
 }
 
@@ -337,6 +340,7 @@ mod tests {
                     retryable: false,
                     retry_after_ms: None,
                     diagnostic_ref: None,
+                    encoded_body_bytes: None,
                 },
             );
             assert_eq!(failure.error.code, expected);

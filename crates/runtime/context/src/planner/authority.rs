@@ -15,7 +15,7 @@ pub(super) fn protected(material: &ContextMaterial, entry: &ContextEntry) -> boo
         || assigned_input(material, entry)
 }
 
-fn assigned_input(material: &ContextMaterial, entry: &ContextEntry) -> bool {
+pub(super) fn assigned_input(material: &ContextMaterial, entry: &ContextEntry) -> bool {
     assigned(
         entry,
         material.run_context.run_id,

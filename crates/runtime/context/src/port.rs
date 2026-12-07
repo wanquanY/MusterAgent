@@ -24,14 +24,24 @@ pub const COMPACTION_HISTORY_CODEC_SCHEMA: &str =
     "musteragent.legacy.context-compaction-history.v1";
 pub const CONTEXT_PLAN_GENERATION: NonZeroU32 = NonZeroU32::MIN;
 
-/// Invocation catalog mode retained as an explicit request contract. The
-/// Runtime must not synthesize a Tool-free "last turn" from cumulative Run
-/// counters; ordinary Agent work is always planned as Tool-capable.
-/// A sealed Dialogue delivery repair contract may narrow the effective Tool
-/// catalog independently of this mode.
+/// What a final reply's closing instruction says when a loop bound closes
+/// the Run's Tools.
+pub const TOOLS_CLOSED_INSTRUCTION: &str =
+    "Tools are no longer available in this turn; reply to the user.";
+
+/// Invocation catalog mode retained as an explicit request contract.
+/// Ordinary Agent work is planned as Tool-capable. A sealed Dialogue delivery
+/// repair contract may narrow the effective Tool catalog independently of
+/// this mode.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ContextPlanMode {
     ToolCapable,
+    /// The Run's last call after a loop bound closed its Tools: the request
+    /// keeps its Tool definitions, so the cached prefix holds, and one closing
+    /// instruction tells the Agent to reply to the user from what it has seen.
+    /// Only the journal that closed the Tools decides this mode; nothing here
+    /// infers it from Run counters.
+    FinalReply,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -64,6 +74,24 @@ pub struct ModelIteration {
     pub reasoning_output_id: OutputId,
     pub request_ref: ContentRef,
     pub request: CanonicalModelRequest,
+    /// Planned as [`ContextPlanMode::FinalReply`]: the journal admits this
+    /// call while the Run's Tools are closed, and nothing it asks for runs.
+    pub tools_closed: bool,
+}
+
+impl ModelIteration {
+    /// The bytes `request_ref` names, given the in-memory encoding of
+    /// `request`: that encoding when it has the reference's digest and length,
+    /// otherwise none, because the referenced bytes are then a different
+    /// request. Validators that require the exact referenced content compare
+    /// against this without reading it back.
+    #[must_use]
+    pub fn named_request_bytes<'a>(&self, encoded: &'a [u8]) -> &'a [u8] {
+        let named = u64::try_from(encoded.len())
+            .is_ok_and(|length| length == self.request_ref.byte_length)
+            && musteragent_content_ref::Sha256::digest(encoded) == self.request_ref.sha256;
+        if named { encoded } else { &[] }
+    }
 }
 
 pub trait ContextPlanner: Send + Sync {
@@ -363,6 +391,37 @@ pub struct ContextPlanCommit {
     /// request. The plan store binds each delivery to `snapshot_id` in the
     /// same transaction as the ContextPlan commit.
     pub delegation_delivery_ids: Vec<musteragent_identity::DelegationDeliveryId>,
+    /// The exact request this plan seals. Stores record only its
+    /// `ModelRequestRecord`; the bytes are never written.
+    pub request: crate::PlannedModelRequest,
+    /// Effective wire-encoded request body budget enforced for this plan
+    /// (`min(route limit, floor(0.70 * prior 413 rejected_encoded_body_bytes))`).
+    /// Persisted on the plan row and consumed by MediaBudget and the adapter guard.
+    pub effective_max_body_bytes: Option<u64>,
+    /// Exact wire-encoded request body length with all inline binary parts removed,
+    /// persisted on the plan row and consumed by `vision_analyze` native-mount budgeting.
+    pub request_base_bytes: Option<u64>,
+}
+
+impl ContextPlanCommit {
+    /// The in-memory request belongs to this plan and the snapshot names it by
+    /// its non-resolvable identity. It does not re-encode the request: the
+    /// planner derived the record from the bytes it encoded, and a remote
+    /// commit derives it from the received bytes before calling this.
+    pub fn validate_request(&self) -> Result<(), ContextPlanError> {
+        let request = &self.request.request;
+        if request.invocation.invocation_id != self.invocation_id
+            || request.invocation.attempt_context != self.attempt
+            || request.invocation.run_context.run_id != self.snapshot.run_id
+            || !self
+                .request
+                .record
+                .names(self.invocation_id, &self.snapshot.model_request_ref)
+        {
+            return Err(ContextPlanError::invariant());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

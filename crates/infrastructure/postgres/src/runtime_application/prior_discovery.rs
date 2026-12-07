@@ -169,13 +169,10 @@ impl PostgresRuntimeApplicationStore {
                 return Err(corrupt(correlation_id));
             }
             previous_sequence = Some(admitted_sequence);
-            let encoded_snapshot: Vec<u8> = source
-                .try_get("encoded_snapshot")
-                .map_err(|_| dependency(correlation_id))?;
-            let persisted_hash = Sha256::from_bytes(
-                source
-                    .try_get::<Vec<u8>, _>("content_hash")
-                    .map_err(|_| dependency(correlation_id))?,
+            let reference = crate::sealed_snapshot_ref(
+                tenant_id,
+                &source,
+                crate::SnapshotColumns::PLAIN,
             )
             .map_err(|error| {
                 tracing::warn!(
@@ -185,10 +182,34 @@ impl PostgresRuntimeApplicationStore {
                     error.code = ErrorCode::InternalInvariantViolated.as_str(),
                     error.stage = "prior_discovery_persisted_hash_decode",
                     error = %error,
-                    "Prior discovery reconstruction found an invalid persisted Snapshot hash"
+                    "Prior discovery reconstruction found an invalid persisted Snapshot identity"
                 );
                 corrupt(correlation_id)
             })?;
+            let mut connection = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|_| dependency(correlation_id))?;
+            let sealed =
+                crate::load_sealed_snapshot(&mut connection, self.snapshots.as_ref(), reference)
+                    .await
+                    .map_err(|error| {
+                        if error.is_retryable() {
+                            return dependency(correlation_id);
+                        }
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            conversation_id = %conversation_id,
+                            source_run_id = %source_run_id,
+                            error.code = ErrorCode::InternalInvariantViolated.as_str(),
+                            error.stage = "prior_discovery_snapshot_rebuild",
+                            error = %error,
+                            "Prior discovery reconstruction rejected persisted Snapshot material"
+                        );
+                        corrupt(correlation_id)
+                    })?;
+            drop(connection);
             let rows = context_reachability::load_reachable_tool_exposures(
                 &self.pool,
                 tenant_id,
@@ -228,10 +249,8 @@ impl PostgresRuntimeApplicationStore {
                 })
                 .collect::<Result<Vec<_>, RuntimeError>>()?;
             let rebuilt = rebuild_prior_run_discovery_with_applications(
-                self.snapshots.as_ref(),
                 source_run_id,
-                &encoded_snapshot,
-                persisted_hash,
+                &sealed,
                 &projected_exposures,
                 self.application_catalogs.as_deref(),
             )

@@ -359,7 +359,7 @@ fn model_request(request: &CanonicalModelRequest) -> Value {
     model_request_for_schema(request, schema)
 }
 fn model_request_for_schema(request: &CanonicalModelRequest, schema: ModelRequestSchema) -> Value {
-    json!({
+    let mut value = json!({
         "schema_version": schema.as_str(),
         "invocation": invocation(&request.invocation),
         "route": route(&request.route),
@@ -391,7 +391,11 @@ fn model_request_for_schema(request: &CanonicalModelRequest, schema: ModelReques
         },
         "max_output_tokens": request.max_output_tokens.get(),
         "temperature": request.temperature,
-    })
+    });
+    if let Some(limit) = request.effective_max_body_bytes {
+        value["effective_max_body_bytes"] = json!(limit);
+    }
+    value
 }
 
 fn runtime_event(value: &CanonicalRuntimeEvent) -> Value {

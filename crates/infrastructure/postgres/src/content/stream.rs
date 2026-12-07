@@ -72,6 +72,14 @@ impl PostgresContentStore {
         if reference.byte_length > MAX_CONTENT_BYTES {
             return Err(Error::TooLarge);
         }
+        if reference.byte_length <= crate::INLINE_CONTENT_MAX_BYTES as u64 {
+            return self
+                .put_stream_inline(tenant, reference, source, invocation)
+                .await
+                .inspect_err(|error| {
+                    stream_failure("inline_write", tenant, reference, invocation, error)
+                });
+        }
         let _permit = self
             .read_permits
             .acquire()
@@ -105,6 +113,7 @@ impl PostgresContentStore {
                 sha256: reference.sha256,
                 invocation,
                 share_existing_blob: spooled.is_some(),
+                allow_inline_donor: true,
             })
             .await
             .map_err(Error::from)
@@ -136,6 +145,44 @@ impl PostgresContentStore {
                 stream_failure("finalize", tenant, reference, invocation, error)
             })?;
         Ok(reference.clone())
+    }
+    /// Inline-sized streams are collected (the declared length bounds the
+    /// buffer), verified, and written with their READY row in one statement.
+    async fn put_stream_inline(
+        &self,
+        tenant: TenantId,
+        reference: &ContentRef,
+        source: &mut dyn ContentSource,
+        invocation: Option<musteragent_identity::InvocationId>,
+    ) -> Result<ContentRef, Error> {
+        let mut collected = Collected(Vec::with_capacity(
+            usize::try_from(reference.byte_length).map_err(|_| Error::TooLarge)?,
+        ));
+        transfer_content(
+            source,
+            &mut collected,
+            reference.byte_length,
+            reference.sha256,
+        )
+        .await?;
+        let stored = self
+            .put_inline(
+                tenant,
+                super::InlineContent {
+                    identity: super::InlineIdentity::Exact(reference.content_id),
+                    owner: Some(tenant),
+                    reclaimable: true,
+                    invocation,
+                    media_type: reference.media_type.clone(),
+                    bytes: collected.0,
+                },
+            )
+            .await
+            .map_err(Error::from)?;
+        if stored != *reference {
+            return Err(Error::Invariant);
+        }
+        Ok(stored)
     }
     async fn shared_blob_candidate_exists(
         &self,
@@ -299,6 +346,17 @@ pub(super) struct Discard;
 impl ContentSink for Discard {
     fn write<'a>(&'a mut self, _: &'a [u8]) -> ApplicationFuture<'a, Result<(), Error>> {
         Box::pin(async { Ok(()) })
+    }
+}
+/// Collects an inline-sized stream; `transfer_content` stops at the declared
+/// length.
+struct Collected(Vec<u8>);
+impl ContentSink for Collected {
+    fn write<'a>(&'a mut self, bytes: &'a [u8]) -> ApplicationFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        })
     }
 }
 struct FileSink(tokio::fs::File);

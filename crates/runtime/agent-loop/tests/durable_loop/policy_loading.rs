@@ -19,6 +19,7 @@ impl ExecutionPolicySource for PolicySource {
                 snapshot: RunExecutionPolicySnapshot::production_defaults(),
                 admitted_at: UtcTimestamp::from_unix_millis(1_000),
                 model_route_count: NonZeroU32::MIN,
+                sealed_snapshot: None,
             })
         })
     }
@@ -137,6 +138,7 @@ async fn obsolete_snapshot_is_an_explicit_compatibility_failure_before_dispatch(
                     snapshot: RunExecutionPolicySnapshot::legacy_defaults(),
                     admitted_at: UtcTimestamp::from_unix_millis(1_000),
                     model_route_count: NonZeroU32::MIN,
+                    sealed_snapshot: None,
                 })
             })
         }

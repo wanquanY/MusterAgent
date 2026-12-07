@@ -3,7 +3,7 @@
 use super::device_target::{now, schema, target};
 use super::*;
 use musteragent_postgres::{
-    PostgresContentStore, PostgresDialogueIntentHandoffStore, PostgresTieredBlobStore,
+    ObservedObjectTier, PostgresContentStore, PostgresDialogueIntentHandoffStore,
 };
 use musteragent_runtime_content::{ContentStore, PutContent};
 use musteragent_storage_protection::OpaqueRefKeyring;
@@ -29,10 +29,9 @@ impl Fixture {
         let key = DottedKey::new("dialogue.source.failure.test").unwrap();
         let content = Arc::new(PostgresContentStore::new(
             pool.clone(),
-            Arc::new(PostgresTieredBlobStore::new(
-                pool.clone(),
-                Arc::new(crate::fixture::MemoryBlobs::default()),
-            )),
+            Arc::new(ObservedObjectTier::new(Arc::new(
+                crate::fixture::MemoryBlobs::default(),
+            ))),
             Arc::new(OpaqueRefKeyring::new(key.clone(), [(key, [63; 32])]).unwrap()),
         ));
         let active = attachment_fixture::activate_with_content(&pool, owner, content.clone()).await;

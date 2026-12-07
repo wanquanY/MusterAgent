@@ -9,6 +9,7 @@ async fn fixed_protocol_exhaustion_fails_terminally_without_entering_budget_wait
             snapshot: RunExecutionPolicySnapshot::production_defaults(),
             admitted_at: UtcTimestamp::from_unix_millis(1_000),
             model_route_count: NonZeroU32::MIN,
+            sealed_snapshot: None,
         },
     });
     let provider = Arc::new(ScriptedProvider::new(vec![Script::Pending]));

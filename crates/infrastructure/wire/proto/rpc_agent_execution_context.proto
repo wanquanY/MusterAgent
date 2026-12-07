@@ -196,6 +196,10 @@ message AgentContextMaterial {
   optional DialogueExecutionContext dialogue_execution_context = 32;
   LedgerRecordId superseding_control_id = 34;
   DesktopSourceHost desktop_source_host = 36;
+  optional uint32 context_capacity_cause = 38;
+  optional uint64 rejected_encoded_body_bytes = 39;
+  optional uint64 run_request_too_large_rejected_bytes = 40;
+  bool inline_content_unavailable = 41;
 }
 
 message AgentContextMaterializedContent {
@@ -235,6 +239,9 @@ message AgentContextPlanCommit {
   AgentContextCompactionResolution compaction = 9;
   AgentContextSourceFence source_fence = 10;
   ContextPlanSelectionV1 plan_selection = 11;
+  bytes canonical_model_request = 12;
+  optional uint64 effective_max_body_bytes = 13;
+  optional uint64 request_base_bytes = 14;
 }
 
 message AgentContextPlanContentWrite {

@@ -2,8 +2,8 @@
 //! and failure settlement. Existing terminal facts must survive unchanged.
 use super::*;
 use crate::{
-    PostgresAdmissionStore, PostgresContentStore, PostgresDialogueExecutionStore,
-    PostgresDialogueIntentHandoffStore, PostgresTieredBlobStore,
+    ObservedObjectTier, PostgresAdmissionStore, PostgresContentStore,
+    PostgresDialogueExecutionStore, PostgresDialogueIntentHandoffStore,
 };
 use musteragent_persistence_codec::ProtobufSnapshotCodec;
 use musteragent_storage_protection::{GrantKeyring, OpaqueRefKeyring};
@@ -18,10 +18,9 @@ pub(super) async fn settle_corrupt_successor(
     let key = DottedKey::new("capability.failure.test").unwrap();
     let blobs = PostgresContentStore::new(
         pool.clone(),
-        Arc::new(PostgresTieredBlobStore::new(
-            pool.clone(),
-            Arc::new(fixture::MemoryBlobs::default()),
-        )),
+        Arc::new(ObservedObjectTier::new(Arc::new(
+            fixture::MemoryBlobs::default(),
+        ))),
         Arc::new(OpaqueRefKeyring::new(key.clone(), [(key.clone(), [64; 32])]).unwrap()),
     );
     let queue = PostgresDialogueIntentHandoffStore::new(pool.clone()).with_rejection_authority(

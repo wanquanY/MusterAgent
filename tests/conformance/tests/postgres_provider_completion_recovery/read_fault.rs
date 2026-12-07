@@ -7,7 +7,7 @@ pub(super) async fn assert_unavailable_intent_read_recovers_without_redispatch()
     let pool = postgres.pool().await.expect("connect PostgreSQL");
     migrate(&pool).await.expect("migrate");
     let (fixture, attempt) = seed_running_loop(&pool).await;
-    let provider = Arc::new(SingleCompletionProvider::new());
+    let provider = Arc::new(ObjectTierIntentProvider::new());
     let gated = Arc::new(DeleteGateBlobStore::staging_fault());
     let blobs: Arc<dyn BlobStore> = gated.clone();
     let (first, _) = build_loop_with_storage(
@@ -92,15 +92,17 @@ pub(super) async fn assert_unavailable_intent_read_recovers_without_redispatch()
             .await,
         AgentLoopExit::Completed { .. }
     ));
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    // The recovered continuation asks for the final answer once.
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     let terminal: (i16, i16, bool) = sqlx::query_as(
         "SELECT invocation.status, intent.lifecycle,
                 invocation.completion_intent_content_id IS NULL
          FROM runtime.model_invocations AS invocation
          JOIN runtime.model_completion_intents AS intent USING (invocation_id)
-         WHERE invocation.run_id = $1",
+         WHERE invocation.run_id = $1 AND intent.plaintext_bytes > $2",
     )
     .bind(fixture.run_id.into_uuid())
+    .bind(object_tier_plaintext_bytes())
     .fetch_one(&pool)
     .await
     .expect("read recovered terminal");

@@ -57,6 +57,7 @@ musteragent-tool.workspace = true
 musteragent-wire.workspace = true
 
 [dev-dependencies]
+musteragent-postgres = { workspace = true, features = ["test-support"] }
 musteragent-object-store.workspace = true
 musteragent-testkit.workspace = true
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "json", "stream"] }

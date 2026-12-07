@@ -178,7 +178,7 @@ pub(super) async fn install(f: &Fixture, run: RunContext) {
     let bytes = musteragent_persistence_codec::ProtobufSnapshotCodec
         .encode_content(&content)
         .expect("current snapshot bytes");
-    sqlx::query("INSERT INTO capability.runtime_snapshots(runtime_snapshot_id,tenant_id,conversation_id,run_id,schema_version,encoded_snapshot,content_hash,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,1)")
+    sqlx::query("WITH body AS (INSERT INTO capability.runtime_snapshot_bodies(tenant_id,body_sha256,encoded_snapshot_body,created_at_ms) VALUES($2,$7,$6,1) ON CONFLICT DO NOTHING) INSERT INTO capability.runtime_snapshots(runtime_snapshot_id,tenant_id,conversation_id,run_id,schema_version,body_sha256,encoded_snapshot_envelope,content_hash,created_at_ms) VALUES($1,$2,$3,$4,$5,$7,''::bytea,$7,1)")
         .bind(run.runtime_snapshot_id.into_uuid()).bind(run.tenant_id.into_uuid()).bind(run.conversation_id.into_uuid()).bind(run.run_id.into_uuid())
         .bind(content.schema_version.as_str()).bind(&bytes).bind(Sha256::digest(&bytes).into_bytes().to_vec()).execute(&f.pool).await.expect("persist current snapshot");
 }

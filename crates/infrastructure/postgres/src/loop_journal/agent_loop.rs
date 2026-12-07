@@ -109,12 +109,59 @@ impl AgentLoopJournal for PostgresAgentLoopJournal {
         })
     }
 
+    fn open_tool_recovery_stop(
+        &self,
+        attempt: &AttemptContext,
+    ) -> ApplicationFuture<'_, Result<Option<ErrorCode>, LoopPortError>> {
+        let attempt = attempt.clone();
+        Box::pin(async move {
+            let mut conn = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|error| loop_error(error.into()))?;
+            let state = self
+                .load_state_on(&mut conn, &attempt)
+                .await
+                .map_err(loop_error)?;
+            if state.checkpoint.phase != LoopPhase::ReadyForModel {
+                return Ok(None);
+            }
+            super::tool_recovery::read_stop(&mut conn, state.tenant_id, attempt.run_id)
+                .await
+                .map(|stop| stop.map(|stop| stop.code))
+                .map_err(loop_error)
+        })
+    }
+
     fn begin_model(
         &self,
         attempt: &AttemptContext,
         iteration: &ModelIteration,
         recovery_capability: ProviderRecoveryCapability,
     ) -> ApplicationFuture<'_, Result<DurableLoopCheckpoint, LoopPortError>> {
+        let attempt = attempt.clone();
+        let iteration = iteration.clone();
+        Box::pin(async move {
+            match self
+                .begin_model_transition(&attempt, &iteration, recovery_capability)
+                .await
+                .map_err(loop_error)?
+            {
+                musteragent_loop::ModelBegin::Committed(checkpoint) => Ok(checkpoint),
+                musteragent_loop::ModelBegin::ToolsClosed { code } => Err(loop_error(
+                    PostgresAgentLoopJournalError::ToolRecoveryStopped(code),
+                )),
+            }
+        })
+    }
+
+    fn begin_model_outcome<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        iteration: &'a ModelIteration,
+        recovery_capability: ProviderRecoveryCapability,
+    ) -> ApplicationFuture<'a, Result<musteragent_loop::ModelBegin, LoopPortError>> {
         let attempt = attempt.clone();
         let iteration = iteration.clone();
         Box::pin(async move {
@@ -342,6 +389,7 @@ impl AgentLoopJournal for PostgresAgentLoopJournal {
                                 observation,
                                 provider_failure: failure,
                                 retry_after_ms,
+                                rejected_encoded_body_bytes: None,
                                 resolution,
                             },
                         )

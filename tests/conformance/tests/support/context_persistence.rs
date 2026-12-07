@@ -321,6 +321,7 @@ async fn run_compaction_failure_fixture(
         )),
         Arc::new(CanonicalJsonContextCodec),
         compactor,
+        Arc::new(musteragent_testkit::FixtureEncodedRequestSizer),
     );
     let result = planner
         .prepare_model_iteration(ContextPlanInput {

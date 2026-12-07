@@ -2,7 +2,21 @@
 use super::*;
 
 impl DurableToolExecutor {
-    pub(super) async fn settle_dispatched(
+    /// Settles a dispatched outcome as a heap future: it is the physical
+    /// boundary's commit, and the execution reactor keeps that boundary by
+    /// value in several layers of its own state.
+    pub(super) fn settle_dispatched<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        call: &'a PlannedToolCall,
+        material: &'a ToolExecutionMaterial,
+        durable: DurableToolInvocation,
+        dispatched: DispatchedCapabilityOutcome,
+    ) -> ApplicationFuture<'a, Result<ToolExecutionOutcome, PhysicalToolError>> {
+        Box::pin(self.settle_dispatched_inner(attempt, call, material, durable, dispatched))
+    }
+
+    async fn settle_dispatched_inner(
         &self,
         attempt: &AttemptContext,
         call: &PlannedToolCall,

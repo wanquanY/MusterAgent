@@ -8,6 +8,7 @@ pub(super) struct ClassifiedModelFailure {
     pub failure: ModelFailure,
     pub retry_after_ms: Option<u64>,
     pub capacity_signal: crate::ContextCapacitySignal,
+    pub rejected_encoded_body_bytes: Option<u64>,
 }
 
 impl DurableAgentLoop {
@@ -24,34 +25,33 @@ impl DurableAgentLoop {
             failure,
             retry_after_ms,
             capacity_signal,
+            rejected_encoded_body_bytes,
         } = classified;
-        // Explicit Provider context-capacity overflow under an admitted @7
-        // compaction policy recovers transparently: the physical failure is
-        // still committed below as a durable audit fact, but the failure
-        // identity becomes retryable so the resolution schedules a same-route
-        // replacement Attempt (the next Context plan compacts before it
-        // requests). A failed policy lookup interrupts without inventing a terminal failure,
-        // and cancellation/lease loss keep precedence over this recovery.
-        let admitted_policy = match failure {
-            ModelFailure {
-                code: ErrorCode::ModelContextExceeded,
-                ..
-            } if matches!(
-                capacity_signal,
-                crate::ContextCapacitySignal::ExplicitOverflow
-            ) =>
-            {
-                self.policy
-                    .context_compaction_policy_ref(attempt)
-                    .await
-                    .map_err(|error| AgentLoopExit::Interrupted {
-                        cause: if error.code == ErrorCode::AttemptLeaseStale {
-                            CancellationCause::LeaseLost
-                        } else {
-                            CancellationCause::SystemShutdown
-                        },
-                    })?
-            }
+        // Explicit Provider context-capacity overflow, request-body-too-large,
+        // or unloadable inline content under an admitted @7+ compaction policy
+        // recovers transparently: the physical failure is still committed below
+        // as a durable audit fact, but the failure identity becomes retryable
+        // so the resolution schedules a same-route replacement Attempt (the
+        // next Context plan compacts or demotes before it requests). A failed
+        // policy lookup interrupts without inventing a terminal failure, and
+        // cancellation/lease loss keep precedence over this recovery.
+        let admitted_policy = match (failure.code, capacity_signal) {
+            (ErrorCode::ModelContextExceeded, crate::ContextCapacitySignal::ExplicitOverflow)
+            | (ErrorCode::RequestTooLarge, crate::ContextCapacitySignal::RequestBodyTooLarge)
+            | (
+                ErrorCode::ResourceFileUnavailable | ErrorCode::ContentIntegrityFailed,
+                crate::ContextCapacitySignal::InlineContentUnavailable,
+            ) => self
+                .policy
+                .context_compaction_policy_ref(attempt)
+                .await
+                .map_err(|error| AgentLoopExit::Interrupted {
+                    cause: if error.code == ErrorCode::AttemptLeaseStale {
+                        CancellationCause::LeaseLost
+                    } else {
+                        CancellationCause::SystemShutdown
+                    },
+                })?,
             _ => None,
         };
         let failure = crate::recoverable_overflow_failure(
@@ -207,6 +207,7 @@ impl DurableAgentLoop {
                     observation,
                     provider_failure: failure,
                     retry_after_ms,
+                    rejected_encoded_body_bytes,
                     resolution,
                 },
             )

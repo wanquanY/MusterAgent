@@ -34,6 +34,7 @@ fn dialogue_model_begin_requires_original_activity_mode_and_exact_request_conten
             sha256: Sha256::digest(&bytes),
         },
         request,
+        tools_closed: false,
     };
     let supported = [
         musteragent_runtime_snapshot::SNAPSHOT_SCHEMA_VERSION,

@@ -6,15 +6,16 @@
 
 use std::collections::BTreeSet;
 
-use musteragent_content_ref::{ContentRef, MediaType, Sha256};
-use musteragent_context::RuntimeSnapshotDecoder;
+use musteragent_content_ref::{ContentRef, MediaType};
 use musteragent_discovery::{
     DiscoveryCarryForwardEvidence, ExposureState, PriorToolExposure, ToolExposureItem,
 };
 use musteragent_identity::{CorrelationId, RunId, TenantId};
 use musteragent_runtime_content::{ContentStore, PutContent};
 use musteragent_runtime_contract::{ErrorCode, RuntimeError};
-use musteragent_runtime_snapshot::{RuntimeSnapshotContent, authorized_tool_catalog};
+use musteragent_runtime_snapshot::{
+    RuntimeSnapshotContent, SealedRunSnapshot, authorized_tool_catalog,
+};
 use musteragent_tool::ToolKey;
 use thiserror::Error;
 
@@ -139,48 +140,30 @@ impl PriorDiscoveryAccumulator {
 /// current policy. Every non-bootstrap Tool remains subject to the existing
 /// carry-forward re-authorization performed by `ProductSnapshotBuilder`.
 pub fn rebuild_prior_run_discovery(
-    decoder: &dyn RuntimeSnapshotDecoder,
     source_run_id: RunId,
-    encoded_snapshot: &[u8],
-    persisted_snapshot_hash: Sha256,
+    sealed: &SealedRunSnapshot,
     projected_exposures: &[ToolExposureItem],
 ) -> Result<RebuiltPriorRunDiscovery, PriorDiscoveryMaterialError> {
-    if Sha256::digest(encoded_snapshot) != persisted_snapshot_hash {
-        return Err(PriorDiscoveryMaterialError::InvalidSnapshotContentHash);
-    }
-    let snapshot = decoder
-        .decode_runtime_snapshot(encoded_snapshot)
-        .map_err(|_| PriorDiscoveryMaterialError::InvalidSnapshot)?;
-    snapshot
-        .validate_sealed()
-        .map_err(|_| PriorDiscoveryMaterialError::InvalidSnapshot)?;
+    let snapshot = sealed.content();
     let catalog = authorized_tool_catalog(&snapshot.tools, &snapshot.capabilities)
         .map_err(|_| PriorDiscoveryMaterialError::InvalidCatalogBinding)?;
-    rebuild_resolved(source_run_id, &snapshot, &catalog, projected_exposures)
+    rebuild_resolved(source_run_id, snapshot, &catalog, projected_exposures)
 }
 
 /// The same original exposure reconstruction, resolving only immutable public
 /// metadata for indexed snapshots; schemas are not needed to carry identities.
+/// The source Run's Snapshot comes from its store's single accessor, so it is
+/// already hash-verified and sealed-validated.
 pub async fn rebuild_prior_run_discovery_with_applications(
-    decoder: &dyn RuntimeSnapshotDecoder,
     source_run_id: RunId,
-    encoded_snapshot: &[u8],
-    persisted_snapshot_hash: Sha256,
+    sealed: &SealedRunSnapshot,
     projected_exposures: &[ToolExposureItem],
     source: Option<
         &dyn musteragent_runtime_snapshot::application_catalog::ApplicationCatalogMaterialSource,
     >,
 ) -> Result<RebuiltPriorRunDiscovery, PriorDiscoveryMaterialError> {
-    if Sha256::digest(encoded_snapshot) != persisted_snapshot_hash {
-        return Err(PriorDiscoveryMaterialError::InvalidSnapshotContentHash);
-    }
-    let snapshot = decoder
-        .decode_runtime_snapshot(encoded_snapshot)
-        .map_err(|_| PriorDiscoveryMaterialError::InvalidSnapshot)?;
-    snapshot
-        .validate_sealed()
-        .map_err(|_| PriorDiscoveryMaterialError::InvalidSnapshot)?;
-    let catalog = musteragent_runtime_snapshot::application_catalog::resolve_tool_catalog(&snapshot, source).await.map_err(|error| match error {
+    let snapshot = sealed.content();
+    let catalog = musteragent_runtime_snapshot::application_catalog::resolve_tool_catalog(snapshot, source).await.map_err(|error| match error {
         musteragent_runtime_snapshot::application_catalog::ApplicationCatalogMaterialError::Unavailable => PriorDiscoveryMaterialError::SourceUnavailable,
         _ => PriorDiscoveryMaterialError::InvalidCatalogBinding,
     })?;
@@ -189,7 +172,7 @@ pub async fn rebuild_prior_run_discovery_with_applications(
         .map_err(|_| PriorDiscoveryMaterialError::InvalidCatalogBinding)?;
     rebuild_resolved(
         source_run_id,
-        &snapshot,
+        snapshot,
         &catalog.catalog,
         projected_exposures,
     )

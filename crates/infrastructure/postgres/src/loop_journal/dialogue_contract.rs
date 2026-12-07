@@ -1,7 +1,6 @@
 //! Contract authority comes from the admitted immutable Snapshot, never the
 //! candidate JSON or the currently active release.
 use super::*;
-use musteragent_context::RuntimeSnapshotDecoder;
 use musteragent_execution_context::{PublicDeliveryContract, RunOutputContract};
 
 pub(super) async fn load(
@@ -22,7 +21,7 @@ pub(super) async fn load_output(
         return Err(PostgresAgentLoopJournalError::InvalidModelBatch);
     }
     let row = sqlx::query(
-        "SELECT snapshot.encoded_snapshot,snapshot.content_hash FROM runtime.runs run
+        "SELECT snapshot.runtime_snapshot_id,snapshot.content_hash,snapshot.body_sha256 FROM runtime.runs run
          JOIN capability.runtime_snapshots snapshot ON snapshot.runtime_snapshot_id=run.runtime_snapshot_id
            AND snapshot.tenant_id=run.tenant_id AND snapshot.run_id=run.run_id
            AND snapshot.conversation_id=run.conversation_id
@@ -35,14 +34,21 @@ pub(super) async fn load_output(
     ).bind(state.tenant_id.into_uuid()).bind(state.checkpoint.run_id.into_uuid())
         .bind(state.conversation_id.into_uuid()).fetch_optional(&mut *conn).await?
         .ok_or(PostgresAgentLoopJournalError::CorruptState)?;
-    let encoded: Vec<u8> = row.try_get("encoded_snapshot")?;
-    if row.try_get::<Vec<u8>, _>("content_hash")? != Sha256::digest(&encoded).into_bytes() {
-        return Err(PostgresAgentLoopJournalError::CorruptState);
-    }
-    let snapshot = musteragent_persistence_codec::ProtobufSnapshotCodec
-        .decode_runtime_snapshot(&encoded)
-        .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?;
-    let mut pins = snapshot
+    let reference =
+        crate::sealed_snapshot_ref(state.tenant_id, &row, crate::SnapshotColumns::PLAIN)
+            .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?;
+    let sealed = crate::load_sealed_snapshot(
+        conn,
+        &musteragent_persistence_codec::ProtobufSnapshotCodec,
+        reference,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::SnapshotStoreError::Database(error) => error.into(),
+        _ => PostgresAgentLoopJournalError::CorruptState,
+    })?;
+    let mut pins = sealed
+        .content()
         .prompt
         .sections
         .iter()

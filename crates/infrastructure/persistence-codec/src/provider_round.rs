@@ -1,7 +1,4 @@
 //! Verify the modern failure command against the original content-addressed snapshot.
-use crate::ProtobufSnapshotCodec;
-use musteragent_content_ref::Sha256;
-use musteragent_context::RuntimeSnapshotDecoder;
 use musteragent_loop::{ModelFailureCommit, ModelFailureResolution};
 use musteragent_runtime_snapshot::{RecoveryPolicySnapshot, RunExecutionPolicySnapshot};
 
@@ -34,16 +31,13 @@ impl ProviderRoundFence {
         })
     }
 
-    pub fn permits(self, bytes: &[u8], expected_hash: &[u8], active: u32) -> bool {
-        if Sha256::digest(bytes).into_bytes().as_slice() != expected_hash {
-            return false;
-        }
-        let Ok(snapshot) = ProtobufSnapshotCodec.decode_runtime_snapshot(bytes) else {
-            return false;
-        };
-        if snapshot.validate_sealed().is_err() {
-            return false;
-        }
+    /// Whether the Run's sealed Snapshot (already hash-verified and
+    /// sealed-validated by its store) admits this provider-round transition.
+    pub fn permits(
+        self,
+        snapshot: &musteragent_runtime_snapshot::RuntimeSnapshotContent,
+        active: u32,
+    ) -> bool {
         let Ok(last) = u32::try_from(snapshot.model.fallback_candidates.len()) else {
             return false;
         };

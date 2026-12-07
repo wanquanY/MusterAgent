@@ -187,3 +187,74 @@ fn large_tool_completion_events() -> Vec<ModelStreamEvent> {
     ]);
     events
 }
+
+/// The PostgreSQL content store keeps content up to
+/// `INLINE_CONTENT_MAX_BYTES` inline, where object-tier faults cannot occur.
+/// The first response's completion intent (private reasoning cut off at the
+/// output limit) is larger, so its staging, reads and crypto erasure use the
+/// object tier; the continuation's final answer completes the Run.
+pub(super) struct ObjectTierIntentProvider {
+    pub(super) calls: AtomicUsize,
+    staging_fault: Option<Arc<DeleteGateBlobStore>>,
+}
+
+impl ObjectTierIntentProvider {
+    pub(super) fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            staging_fault: None,
+        }
+    }
+
+    /// The object tier refuses puts once the first response streams.
+    pub(super) fn with_staging_fault(gate: Arc<DeleteGateBlobStore>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            staging_fault: Some(gate),
+        }
+    }
+}
+
+/// Binds the plaintext size above which a Run's intent is in the object tier.
+pub(super) fn object_tier_plaintext_bytes() -> i64 {
+    i64::try_from(musteragent_postgres::INLINE_CONTENT_MAX_BYTES).expect("inline boundary")
+}
+
+impl ModelProvider for ObjectTierIntentProvider {
+    fn stream(&self, _request: CanonicalModelRequest) -> ModelEventStream<'_> {
+        let events = match self.calls.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                if let Some(gate) = &self.staging_fault {
+                    gate.put_unavailable.store(true, Ordering::SeqCst);
+                }
+                object_tier_reasoning_events()
+            }
+            1 => final_no_usage_events(),
+            _ => panic!("unexpected Provider redispatch"),
+        };
+        Box::pin(tokio_stream::iter(events.into_iter().map(Ok)))
+    }
+}
+
+fn object_tier_reasoning_events() -> Vec<ModelStreamEvent> {
+    let reasoning = "r".repeat(musteragent_postgres::INLINE_CONTENT_MAX_BYTES + 64 * 1_024);
+    vec![
+        ModelStreamEvent::ResponseStarted {
+            response_ref: provider_ref("object-tier-fault-confirmation"),
+            response_model_key: response_model_key(),
+        },
+        ModelStreamEvent::ReasoningDelta {
+            output_index: 0,
+            delta: ModelText::new(reasoning).expect("reasoning"),
+        },
+        ModelStreamEvent::Usage(ModelUsage {
+            input_tokens_uncached: 9,
+            output_tokens: 3,
+            total_tokens: Some(12),
+            ..ModelUsage::default()
+        }),
+        ModelStreamEvent::ResponseCompleted {
+            stop_reason: StopReason::MaxOutputTokens,
+        },
+    ]
+}

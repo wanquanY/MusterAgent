@@ -33,13 +33,15 @@ pub(super) async fn operation(
         terminal: row.try_get("terminal")?,
     })
 }
+/// Validate an admission against its source operation and return that
+/// operation (its Tool key decides what the record holds).
 pub(super) async fn validate(
     journal: &PostgresFencedExecutionLivenessJournal,
     tx: &mut sqlx::PgConnection,
     state: &CommitLaneState,
     owner: &AttemptContext,
     admission: &ExecutionAdmission,
-) -> Result<(), StoreError> {
+) -> Result<Operation, StoreError> {
     let binding = admission.binding;
     let source = operation(tx, binding).await?;
     if matches!(binding.scope, ExecutionScope::RunHandoff { .. }) != source.terminal {
@@ -51,11 +53,14 @@ pub(super) async fn validate(
         ExecutionScope::Invocation(_) => match source.kind {
             ExecutionOperationKind::Tool => {
                 let key = source.tool_key.as_deref().ok_or(StoreError::Invalid)?;
-                if let Some(private) = private_tool(journal, tx, state, owner, key).await? {
+                let identity = snapshot_identity(tx, state, owner).await?;
+                if let Some(private) = private_tool(journal, tx, &identity, key).await? {
                     private.liveness.as_ref().clone()
                 } else {
-                    let (snapshot, hash) = snapshot(journal, tx, state, owner).await?;
-                    let tool = match snapshot
+                    let sealed = sealed(journal, tx, &identity).await?;
+                    let hash = identity.hash();
+                    let tool = match sealed
+                        .content()
                         .tools
                         .iter()
                         .find(|tool| tool.manifest.key.as_str() == key)
@@ -109,7 +114,7 @@ pub(super) async fn validate(
     {
         return Err(StoreError::Invalid);
     }
-    Ok(())
+    Ok(source)
 }
 
 pub(super) fn validate_initial(
@@ -125,56 +130,110 @@ pub(super) fn validate_initial(
     Ok(())
 }
 
-pub(super) async fn snapshot_bytes(
+/// The Run's Snapshot as its fenced row names it. Private Snapshot contracts
+/// (Dream maintenance) keep their own codec; an interactive Snapshot is decoded
+/// at most once per process by the Snapshot store.
+pub(super) struct RunSnapshotIdentity {
+    pub schema: String,
+    pub reference: musteragent_runtime_snapshot::SealedSnapshotRef,
+    pub evaluation_run: bool,
+}
+
+impl RunSnapshotIdentity {
+    pub(super) const fn hash(&self) -> Sha256 {
+        self.reference.content_hash
+    }
+
+    fn is_private(&self) -> bool {
+        musteragent_persistence_codec::is_private_runtime_snapshot_schema(&self.schema)
+    }
+}
+
+pub(super) async fn snapshot_identity(
     tx: &mut sqlx::PgConnection,
     state: &CommitLaneState,
     owner: &AttemptContext,
-) -> Result<(String, Vec<u8>, Sha256), StoreError> {
-    let row=sqlx::query("SELECT snapshot.schema_version,snapshot.encoded_snapshot,snapshot.content_hash FROM runtime.runs run JOIN capability.runtime_snapshots snapshot ON snapshot.runtime_snapshot_id=run.runtime_snapshot_id AND snapshot.tenant_id=run.tenant_id AND snapshot.run_id=run.run_id WHERE run.tenant_id=$1 AND run.run_id=$2")
-        .bind(state.tenant_id.into_uuid()).bind(owner.run_id.into_uuid()).fetch_one(&mut *tx).await?;
-    let bytes: Vec<u8> = row.try_get("encoded_snapshot")?;
-    let hash = Sha256::digest(&bytes);
-    if row.try_get::<Vec<u8>, _>("content_hash")? != hash.into_bytes() {
-        return Err(StoreError::Corrupt);
-    }
-    Ok((row.try_get("schema_version")?, bytes, hash))
+) -> Result<RunSnapshotIdentity, StoreError> {
+    let row = sqlx::query(
+        "SELECT snapshot.schema_version, snapshot.runtime_snapshot_id, snapshot.content_hash,
+                snapshot.body_sha256, (run.activity_kind = 6) AS evaluation_run
+         FROM runtime.runs run
+         JOIN capability.runtime_snapshots snapshot
+           ON snapshot.runtime_snapshot_id = run.runtime_snapshot_id
+          AND snapshot.tenant_id = run.tenant_id AND snapshot.run_id = run.run_id
+         WHERE run.tenant_id = $1 AND run.run_id = $2",
+    )
+    .bind(state.tenant_id.into_uuid())
+    .bind(owner.run_id.into_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(RunSnapshotIdentity {
+        schema: row.try_get("schema_version")?,
+        reference: crate::sealed_snapshot_ref(state.tenant_id, &row, crate::SnapshotColumns::PLAIN)
+            .map_err(store_error)?,
+        evaluation_run: row.try_get("evaluation_run")?,
+    })
 }
+
+async fn private_bytes(
+    tx: &mut sqlx::PgConnection,
+    identity: &RunSnapshotIdentity,
+) -> Result<Vec<u8>, StoreError> {
+    crate::load_snapshot_bytes(tx, identity.reference)
+        .await
+        .map_err(store_error)
+}
+
+pub(super) async fn sealed(
+    journal: &PostgresFencedExecutionLivenessJournal,
+    tx: &mut sqlx::PgConnection,
+    identity: &RunSnapshotIdentity,
+) -> Result<Arc<musteragent_runtime_snapshot::SealedRunSnapshot>, StoreError> {
+    if identity.is_private() {
+        return Err(StoreError::Invalid);
+    }
+    crate::load_sealed_snapshot(tx, journal.snapshots.as_ref(), identity.reference)
+        .await
+        .map_err(store_error)
+}
+
+fn store_error(error: crate::SnapshotStoreError) -> StoreError {
+    match error {
+        crate::SnapshotStoreError::Database(error) => error.into(),
+        _ => StoreError::Corrupt,
+    }
+}
+
 pub(super) async fn run_profile(
     journal: &PostgresFencedExecutionLivenessJournal,
     tx: &mut sqlx::PgConnection,
     state: &CommitLaneState,
     owner: &AttemptContext,
 ) -> Result<(musteragent_runtime_snapshot::RunLivenessPolicyV1, Sha256), StoreError> {
-    let (schema, bytes, hash) = snapshot_bytes(tx, state, owner).await?;
-    let policy = if let Some(policy) =
-        musteragent_persistence_codec::decode_private_run_execution_policy(&schema, &bytes)
+    let identity = snapshot_identity(tx, state, owner).await?;
+    let policy = if identity.is_private() {
+        let bytes = private_bytes(tx, &identity).await?;
+        musteragent_persistence_codec::decode_private_run_execution_policy(&identity.schema, &bytes)
             .map_err(|_| StoreError::Corrupt)?
-    {
-        policy
+            .ok_or(StoreError::Corrupt)?
     } else {
-        let snapshot = journal
-            .snapshots
-            .decode_runtime_snapshot(&bytes)
-            .map_err(|_| StoreError::Corrupt)?;
-        snapshot
+        let sealed = sealed(journal, tx, &identity).await?;
+        sealed
+            .content()
             .validate_liveness_schema()
             .map_err(|_| StoreError::Invalid)?;
-        snapshot.execution_policy
+        sealed.content().execution_policy
     };
-    Ok((policy.liveness.ok_or(StoreError::Invalid)?, hash))
+    Ok((policy.liveness.ok_or(StoreError::Invalid)?, identity.hash()))
 }
 pub(super) async fn snapshot(
     journal: &PostgresFencedExecutionLivenessJournal,
     tx: &mut sqlx::PgConnection,
     state: &CommitLaneState,
     owner: &AttemptContext,
-) -> Result<(musteragent_runtime_snapshot::RuntimeSnapshotContent, Sha256), StoreError> {
-    let (_, bytes, hash) = snapshot_bytes(tx, state, owner).await?;
-    let snapshot = journal
-        .snapshots
-        .decode_runtime_snapshot(&bytes)
-        .map_err(|_| StoreError::Corrupt)?;
-    Ok((snapshot, hash))
+) -> Result<(Arc<musteragent_runtime_snapshot::SealedRunSnapshot>, Sha256), StoreError> {
+    let identity = snapshot_identity(tx, state, owner).await?;
+    Ok((sealed(journal, tx, &identity).await?, identity.hash()))
 }
 
 /// Resolve the original Tool intent against the frozen Snapshot, before any
@@ -191,9 +250,10 @@ pub(super) async fn tool_intent(
     let InvocationExecutionTiming::ActivityV1(_) = &invocation.timing else {
         return Err(StoreError::Invalid);
     };
-    let (_, _, snapshot_hash) = snapshot_bytes(tx, state, owner).await?;
+    let identity = snapshot_identity(tx, state, owner).await?;
+    let snapshot_hash = identity.hash();
     let policy = if let Some(private) =
-        private_tool(journal, tx, state, owner, invocation.tool_key.as_str()).await?
+        private_tool(journal, tx, &identity, invocation.tool_key.as_str()).await?
     {
         if private.provider_id != invocation.capability_provider_id
             || private.retry != retry_contract
@@ -204,7 +264,9 @@ pub(super) async fn tool_intent(
         }
         private.liveness
     } else {
-        let (snapshot, hash) = snapshot(journal, tx, state, owner).await?;
+        let sealed = sealed(journal, tx, &identity).await?;
+        let hash = identity.hash();
+        let snapshot = sealed.content();
         snapshot
             .validate_liveness_schema()
             .map_err(|_| StoreError::Invalid)?;
@@ -279,26 +341,44 @@ fn bind_tool(
 pub(super) async fn private_tool(
     journal: &PostgresFencedExecutionLivenessJournal,
     tx: &mut sqlx::PgConnection,
-    state: &CommitLaneState,
-    owner: &AttemptContext,
+    identity: &RunSnapshotIdentity,
     key: &str,
 ) -> Result<Option<musteragent_runtime_snapshot::PrivateToolPolicy>, StoreError> {
-    let (schema, bytes, _) = snapshot_bytes(tx, state, owner).await?;
-    let evaluation_run: bool = sqlx::query_scalar(
-        "SELECT activity_kind=6 FROM runtime.runs WHERE tenant_id=$1 AND run_id=$2",
-    )
-    .bind(state.tenant_id.into_uuid())
-    .bind(owner.run_id.into_uuid())
-    .fetch_one(&mut *tx)
-    .await?;
-    musteragent_persistence_codec::decode_private_tool_policy(
-        &schema,
-        &bytes,
-        key,
-        evaluation_run,
-        journal.snapshots.as_ref(),
-    )
-    .map_err(|_| StoreError::Invalid)
+    if identity.is_private() {
+        let bytes = private_bytes(tx, identity).await?;
+        return musteragent_persistence_codec::decode_private_tool_policy(
+            &identity.schema,
+            &bytes,
+            key,
+            identity.evaluation_run,
+            journal.snapshots.as_ref(),
+        )
+        .map_err(|_| StoreError::Invalid);
+    }
+    let sealed = sealed(journal, tx, identity).await?;
+    sealed
+        .content()
+        .validate_liveness_schema()
+        .map_err(|_| StoreError::Invalid)?;
+    if sealed.content().execution_policy.liveness.is_none() {
+        return Err(StoreError::Invalid);
+    }
+    // Standing Goal evaluation runs authorize their protocol tools via the
+    // locked Run role (`activity_kind = 6`).
+    if identity.evaluation_run {
+        Ok(
+            musteragent_runtime_snapshot::PrivateToolPolicy::evaluation(key).map(|policy| {
+                policy.with_minimum_window(
+                    sealed
+                        .content()
+                        .execution_policy
+                        .private_tool_minimum_window,
+                )
+            }),
+        )
+    } else {
+        Ok(None)
+    }
 }
 
 /// Terminal custody uses the already-admitted immutable policy and original
@@ -318,7 +398,7 @@ pub(super) async fn retained_tool_intent(
     {
         return Err(StoreError::Invalid);
     }
-    let (_, _, hash) = snapshot_bytes(tx, state, owner).await?;
+    let hash = snapshot_identity(tx, state, owner).await?.hash();
     let admission = bind_tool(
         state,
         owner,
