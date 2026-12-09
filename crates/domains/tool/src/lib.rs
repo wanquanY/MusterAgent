@@ -39,7 +39,7 @@ pub use catalog::{
     product_release_metadata, product_skill_source, require_product_release_admission,
     task_result_protocol, verified_task_results_for_release,
 };
-pub use events::ToolEvent;
+pub use events::{ToolEvent, ToolTerminalFact};
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;

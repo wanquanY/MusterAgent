@@ -255,11 +255,35 @@ impl ExecutionPolicySource for PostgresExecutionPolicySource {
         default_mode: ToolExecutionMode,
     ) -> ApplicationFuture<'_, Result<ToolExecutionPolicyDecision, LoopPortError>> {
         let attempt = attempt.clone();
-        let reference = execution.sealed_snapshot;
-        let wire_name = wire_name.clone();
+        let mut execution = *execution;
+        execution.snapshot.default_tool_execution_mode = default_mode;
+        let wire_names = [wire_name.clone()];
         Box::pin(async move {
+            let mut decisions = self
+                .tool_batch_policy(&attempt, &execution, &wire_names)
+                .await?;
+            if decisions.len() != 1 {
+                return Err(invariant());
+            }
+            Ok(decisions.remove(0))
+        })
+    }
+
+    fn tool_batch_policy<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        execution: &'a PinnedRunExecutionPolicy,
+        wire_names: &'a [WireName],
+    ) -> ApplicationFuture<'a, Result<Vec<ToolExecutionPolicyDecision>, LoopPortError>> {
+        let reference = execution.sealed_snapshot;
+        let default_mode = execution.snapshot.default_tool_execution_mode;
+        Box::pin(async move {
+            if wire_names.is_empty() {
+                return Ok(Vec::new());
+            }
             // The Snapshot this Attempt's policy was loaded with, from the
-            // store's process memory: no Run read per Tool call.
+            // store's process memory: one resolution for the whole batch
+            // instead of reading the Run per Tool call.
             let sealed = crate::runtime_snapshot_store::sealed_snapshot(
                 &self.pool,
                 self.snapshots.as_ref(),
@@ -277,41 +301,49 @@ impl ExecutionPolicySource for PostgresExecutionPolicySource {
                 .content()
                 .validate_resolved_tool_catalog(&resolved.catalog)
                 .map_err(|_| invariant())?;
-            let Some(descriptor) = resolved.catalog.get_by_wire_name(wire_name.as_str()) else {
-                return Ok(ToolExecutionPolicyDecision::Unavailable);
-            };
-            let concurrency = match sealed
-                .content()
-                .tools
-                .iter()
-                .find(|t| t.manifest.key == descriptor.tool_ref)
-            {
-                Some(tool) => tool.concurrency_class,
-                None if matches!(
-                    descriptor.schema,
-                    musteragent_discovery::ToolSchemaMaterial::Indexed(_)
-                ) =>
-                {
-                    ConcurrencyClass::SequentialInteraction
-                }
-                None => return Err(invariant()),
-            };
-            if self
+            let exposure = self
                 .exposure_state(sealed.tenant_id(), attempt.run_id, sealed.content())
-                .await?
-                .is_some_and(|state| state.ordinal_for(&descriptor.tool_ref).is_none())
-            {
-                return Ok(ToolExecutionPolicyDecision::Unavailable);
+                .await?;
+            let mut decisions = Vec::with_capacity(wire_names.len());
+            for wire_name in wire_names {
+                let Some(descriptor) = resolved.catalog.get_by_wire_name(wire_name.as_str()) else {
+                    decisions.push(ToolExecutionPolicyDecision::Unavailable);
+                    continue;
+                };
+                let concurrency = match sealed
+                    .content()
+                    .tools
+                    .iter()
+                    .find(|t| t.manifest.key == descriptor.tool_ref)
+                {
+                    Some(tool) => tool.concurrency_class,
+                    None if matches!(
+                        descriptor.schema,
+                        musteragent_discovery::ToolSchemaMaterial::Indexed(_)
+                    ) =>
+                    {
+                        ConcurrencyClass::SequentialInteraction
+                    }
+                    None => return Err(invariant()),
+                };
+                if exposure
+                    .as_ref()
+                    .is_some_and(|state| state.ordinal_for(&descriptor.tool_ref).is_none())
+                {
+                    decisions.push(ToolExecutionPolicyDecision::Unavailable);
+                    continue;
+                }
+                let execution_mode = match (default_mode, concurrency) {
+                    (ToolExecutionMode::Sequential, _) => ToolExecutionMode::Sequential,
+                    (
+                        ToolExecutionMode::Parallel,
+                        ConcurrencyClass::SequentialWrite | ConcurrencyClass::SequentialInteraction,
+                    ) => ToolExecutionMode::Sequential,
+                    (ToolExecutionMode::Parallel, _) => ToolExecutionMode::Parallel,
+                };
+                decisions.push(ToolExecutionPolicyDecision::Allowed(execution_mode));
             }
-            let execution_mode = match (default_mode, concurrency) {
-                (ToolExecutionMode::Sequential, _) => ToolExecutionMode::Sequential,
-                (
-                    ToolExecutionMode::Parallel,
-                    ConcurrencyClass::SequentialWrite | ConcurrencyClass::SequentialInteraction,
-                ) => ToolExecutionMode::Sequential,
-                (ToolExecutionMode::Parallel, _) => ToolExecutionMode::Parallel,
-            };
-            Ok(ToolExecutionPolicyDecision::Allowed(execution_mode))
+            Ok(decisions)
         })
     }
 }

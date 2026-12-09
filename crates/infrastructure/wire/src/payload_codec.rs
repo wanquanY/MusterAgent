@@ -540,6 +540,7 @@ closed_enum!(error_code, wire::ErrorCode, ErrorCode, {
     ModelRouteUnavailable => ErrorCode::ModelRouteUnavailable,
     ModelResponseInvalid => ErrorCode::ModelResponseInvalid,
     PublicDeliveryMissing => ErrorCode::PublicDeliveryMissing,
+    AgentNoProgress => ErrorCode::AgentNoProgress,
     ModelRequestRejected => ErrorCode::ModelRequestRejected,
     CapabilityUnavailable => ErrorCode::CapabilityUnavailable,
     RunNotFound => ErrorCode::RunNotFound,

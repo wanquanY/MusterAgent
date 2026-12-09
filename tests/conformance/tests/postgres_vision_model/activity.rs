@@ -1,7 +1,7 @@
 use super::*;
 use musteragent_execution_liveness::{
-    Closure, ExecutionRecord, ExecutionStopConfirmation, ExecutionStopControl, ExecutionStopError,
-    FencedExecutionLivenessJournal, Phase, StopReason as ExecutionStopReason,
+    Closure, ExecutionRecord, ExecutionStopConfirmation, ExecutionStopControl,
+    FencedExecutionLivenessJournal, Phase, StopReason as ExecutionStopReason, StopResult,
 };
 use musteragent_execution_liveness_io::{HomeExecutionActivityFactory, SystemLivenessHomeClock};
 use musteragent_postgres::PostgresFencedExecutionLivenessJournal;
@@ -48,21 +48,15 @@ impl ExecutionStopControl for Control {
     fn binding(&self) -> ExecutionBinding {
         self.binding
     }
-    fn stop(
-        &self,
-        _: ExecutionStopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
+    fn stop(&self, _: ExecutionStopReason) -> ApplicationFuture<'_, StopResult> {
         Box::pin(async move {
             self.cancelled.store(true, Ordering::SeqCst);
             if !self.dispatched.load(Ordering::SeqCst) || self.terminal.load(Ordering::SeqCst) {
-                Ok(ExecutionStopConfirmation {
+                StopResult::Confirmed(ExecutionStopConfirmation {
                     binding: self.binding,
                 })
             } else {
-                Err(ExecutionStopError {
-                    code: ErrorCode::DependencyUnavailable,
-                    rejection: None,
-                })
+                StopResult::Quiesced
             }
         })
     }

@@ -72,6 +72,29 @@ pub trait ExecutionPolicySource: Send + Sync {
     ) -> ApplicationFuture<'_, Result<ToolExecutionPolicyDecision, LoopPortError>> {
         Box::pin(async move { Ok(ToolExecutionPolicyDecision::Allowed(default_mode)) })
     }
+
+    /// Decides every Tool call of one model completion at once, in call order,
+    /// from the Snapshot the policy was loaded with (`execution.sealed_snapshot`):
+    /// one decision per name, computed for the whole batch instead of reading
+    /// the Run per call.
+    fn tool_batch_policy<'a>(
+        &'a self,
+        attempt: &'a AttemptContext,
+        execution: &'a PinnedRunExecutionPolicy,
+        wire_names: &'a [WireName],
+    ) -> ApplicationFuture<'a, Result<Vec<ToolExecutionPolicyDecision>, LoopPortError>> {
+        let default_mode = execution.snapshot.default_tool_execution_mode;
+        Box::pin(async move {
+            let mut decisions = Vec::with_capacity(wire_names.len());
+            for wire_name in wire_names {
+                decisions.push(
+                    self.tool_execution_policy(attempt, execution, wire_name, default_mode)
+                        .await?,
+                );
+            }
+            Ok(decisions)
+        })
+    }
 }
 
 /// Immutable facts available to every step-level policy hook.
@@ -305,11 +328,13 @@ pub trait LoopPolicy: Send + Sync {
         Box::pin(async { Err(musteragent_context::ContextPlanError::invariant()) })
     }
 
-    fn before_tool(
-        &self,
-        call: &PlannedToolCall,
-        context: &StepContext,
-    ) -> ApplicationFuture<'_, Result<ToolGate, LoopPortError>>;
+    /// Gates every Tool call of one model completion once, before any of
+    /// them starts: one gate per call, in call order.
+    fn before_tools<'a>(
+        &'a self,
+        calls: &'a [PlannedToolCall],
+        context: &'a StepContext,
+    ) -> ApplicationFuture<'a, Result<Vec<ToolGate>, LoopPortError>>;
 
     fn preview_tool_arguments(
         &self,
@@ -507,22 +532,23 @@ impl LoopPolicy for DefaultLoopPolicy {
             .prepare_model_iteration_with_profile(input, profile)
     }
 
-    fn before_tool(
-        &self,
-        call: &PlannedToolCall,
-        context: &StepContext,
-    ) -> ApplicationFuture<'_, Result<ToolGate, LoopPortError>> {
-        let attempt = context.attempt.clone();
-        let execution = context.execution;
-        let wire_name = call.name.clone();
-        let default_mode = context.execution.snapshot.default_tool_execution_mode;
+    fn before_tools<'a>(
+        &'a self,
+        calls: &'a [PlannedToolCall],
+        context: &'a StepContext,
+    ) -> ApplicationFuture<'a, Result<Vec<ToolGate>, LoopPortError>> {
         Box::pin(async move {
-            Ok(
-                match self
-                    .execution
-                    .tool_execution_policy(&attempt, &execution, &wire_name, default_mode)
-                    .await?
-                {
+            let names = calls.iter().map(|call| call.name.clone()).collect::<Vec<_>>();
+            let decisions = self
+                .execution
+                .tool_batch_policy(&context.attempt, &context.execution, &names)
+                .await?;
+            if decisions.len() != calls.len() {
+                return Err(invariant_violation());
+            }
+            Ok(decisions
+                .into_iter()
+                .map(|decision| match decision {
                     ToolExecutionPolicyDecision::Allowed(execution_mode) => {
                         ToolGate::Allow { execution_mode }
                     }
@@ -530,8 +556,8 @@ impl LoopPolicy for DefaultLoopPolicy {
                         code: ErrorCode::CapabilityUnavailable,
                         retryable: false,
                     },
-                },
-            )
+                })
+                .collect())
         })
     }
 

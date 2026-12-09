@@ -3,12 +3,9 @@
 //! response is evidence of remote completion after dispatch.
 use super::*;
 use musteragent_execution_liveness::{
-    ExecutionStopConfirmation, ExecutionStopControl, ExecutionStopError,
-    StopReason as ExecutionStopReason,
+    ExecutionStopConfirmation, ExecutionStopControl, StopReason as ExecutionStopReason, StopResult,
 };
-use musteragent_runtime_contract::{
-    ApplicationFuture, ErrorCode, execution_liveness::ExecutionBinding,
-};
+use musteragent_runtime_contract::{ApplicationFuture, execution_liveness::ExecutionBinding};
 use musteragent_runtime_model::{
     ModelCallObservationHandle, ModelExecution, validate_model_execution_binding,
 };
@@ -198,10 +195,7 @@ impl ExecutionStopControl for ModelControl {
     fn binding(&self) -> ExecutionBinding {
         self.binding
     }
-    fn stop(
-        &self,
-        _: ExecutionStopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
+    fn stop(&self, _: ExecutionStopReason) -> ApplicationFuture<'_, StopResult> {
         Box::pin(async move {
             self.cancelled.cancel();
             loop {
@@ -209,15 +203,17 @@ impl ExecutionStopControl for ModelControl {
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 {
-                    let state = self.state.lock().map_err(|_| unconfirmed())?;
+                    let Ok(state) = self.state.lock() else {
+                        return StopResult::Quiesced;
+                    };
                     if !state.busy {
                         return match state.dispatch {
                             Dispatch::NotDispatched | Dispatch::TerminalObserved => {
-                                Ok(ExecutionStopConfirmation {
+                                StopResult::Confirmed(ExecutionStopConfirmation {
                                     binding: self.binding,
                                 })
                             }
-                            Dispatch::InFlight => Err(unconfirmed()),
+                            Dispatch::InFlight => StopResult::Quiesced,
                         };
                     }
                 }
@@ -244,10 +240,4 @@ fn cancelled() -> ProviderError {
         false,
         None,
     )
-}
-fn unconfirmed() -> ExecutionStopError {
-    ExecutionStopError {
-        code: ErrorCode::DependencyUnavailable,
-        rejection: None,
-    }
 }

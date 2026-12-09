@@ -53,11 +53,12 @@ impl DurableToolExecutor {
                     let terminal = ToolTerminalOutcome::Succeeded(result);
                     let completed = self
                         .journal
-                        .complete(
+                        .complete_with_meta(
                             attempt,
                             durable.invocation.invocation_id,
                             terminal.clone(),
                             self.clock.now(),
+                            ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                         )
                         .await
                         .map_err(port_from_tool)?;
@@ -71,11 +72,12 @@ impl DurableToolExecutor {
                     let terminal = ToolTerminalOutcome::succeeded(result, authorized_content);
                     let completed = self
                         .journal
-                        .complete(
+                        .complete_with_meta(
                             attempt,
                             durable.invocation.invocation_id,
                             terminal.clone(),
                             self.clock.now(),
+                            ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                         )
                         .await
                         .map_err(port_from_tool)?;
@@ -95,11 +97,12 @@ impl DurableToolExecutor {
                     };
                     let completed = self
                         .journal
-                        .complete(
+                        .complete_with_meta(
                             attempt,
                             durable.invocation.invocation_id,
                             terminal.clone(),
                             self.clock.now(),
+                            ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                         )
                         .await
                         .map_err(port_from_tool)?;
@@ -142,11 +145,15 @@ impl DurableToolExecutor {
                     };
                     let indeterminate = self
                         .journal
-                        .complete(
+                        .complete_with_meta(
                             attempt,
                             durable.invocation.invocation_id,
                             terminal,
                             self.clock.now(),
+                            ToolTerminalMeta::indeterminate(
+                                ToolEndedBy::ToolOwner,
+                                ToolUnknownCause::ProviderUnknown,
+                            ),
                         )
                         .await
                         .map_err(port_from_tool)?;

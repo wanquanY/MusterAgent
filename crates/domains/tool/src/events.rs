@@ -4,7 +4,8 @@ use musteragent_identity::{
 };
 use musteragent_policy::Effect;
 use musteragent_runtime_contract::{
-    CancelReason, ErrorInfo, OpaqueExternalRef, RetryDisposition, SafeDisplayText,
+    CancelReason, ErrorCode, ErrorInfo, OpaqueExternalRef, RetryDisposition, SafeDisplayText,
+    ToolDurableOutcomeTelemetry, ToolEndedBy, ToolUnknownCause,
 };
 
 use crate::ToolKey;
@@ -70,4 +71,237 @@ pub enum ToolEvent {
         invocation_id: InvocationId,
         reason: CancelReason,
     },
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum ToolTerminalPayload {
+    Succeeded {
+        invocation_id: InvocationId,
+        result_ref: ContentRef,
+        result_hash: Sha256,
+        provider_request_ref: Option<OpaqueExternalRef>,
+        authorized_content: Vec<ContentRef>,
+    },
+    Failed {
+        invocation_id: InvocationId,
+        error: ErrorInfo,
+        retry_disposition: RetryDisposition,
+        diagnostic_result_ref: Option<ContentRef>,
+        diagnostic_result_hash: Option<Sha256>,
+    },
+    Indeterminate {
+        invocation_id: InvocationId,
+        reason: SafeDisplayText,
+        reconciliation_ref: OpaqueExternalRef,
+        observed_error: Option<ErrorInfo>,
+        diagnostic_result_ref: Option<ContentRef>,
+        diagnostic_result_hash: Option<Sha256>,
+    },
+    Cancelled {
+        invocation_id: InvocationId,
+        reason: CancelReason,
+    },
+}
+
+/// Sealed durable Tool terminal fact pairing the Ledger `ToolEvent` payload
+/// with closed telemetry attribution (`ended_by` and `unknown_cause`).
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ToolTerminalFact {
+    payload: ToolTerminalPayload,
+    ended_by: ToolEndedBy,
+    unknown_cause: Option<ToolUnknownCause>,
+}
+
+impl ToolTerminalFact {
+    #[must_use]
+    pub fn succeeded(
+        invocation_id: InvocationId,
+        result_ref: ContentRef,
+        result_hash: Sha256,
+        provider_request_ref: Option<OpaqueExternalRef>,
+        authorized_content: Vec<ContentRef>,
+        ended_by: ToolEndedBy,
+    ) -> Self {
+        Self {
+            payload: ToolTerminalPayload::Succeeded {
+                invocation_id,
+                result_ref,
+                result_hash,
+                provider_request_ref,
+                authorized_content,
+            },
+            ended_by,
+            unknown_cause: None,
+        }
+    }
+
+    #[must_use]
+    pub fn failed(
+        invocation_id: InvocationId,
+        error: ErrorInfo,
+        retry_disposition: RetryDisposition,
+        diagnostic_result_ref: Option<ContentRef>,
+        diagnostic_result_hash: Option<Sha256>,
+        ended_by: ToolEndedBy,
+    ) -> Self {
+        Self {
+            payload: ToolTerminalPayload::Failed {
+                invocation_id,
+                error,
+                retry_disposition,
+                diagnostic_result_ref,
+                diagnostic_result_hash,
+            },
+            ended_by,
+            unknown_cause: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn indeterminate(
+        invocation_id: InvocationId,
+        reason: SafeDisplayText,
+        reconciliation_ref: OpaqueExternalRef,
+        observed_error: Option<ErrorInfo>,
+        diagnostic_result_ref: Option<ContentRef>,
+        diagnostic_result_hash: Option<Sha256>,
+        ended_by: ToolEndedBy,
+        unknown_cause: ToolUnknownCause,
+    ) -> Self {
+        Self {
+            payload: ToolTerminalPayload::Indeterminate {
+                invocation_id,
+                reason,
+                reconciliation_ref,
+                observed_error,
+                diagnostic_result_ref,
+                diagnostic_result_hash,
+            },
+            ended_by,
+            unknown_cause: Some(unknown_cause),
+        }
+    }
+
+    #[must_use]
+    pub fn cancelled(
+        invocation_id: InvocationId,
+        reason: CancelReason,
+        ended_by: ToolEndedBy,
+    ) -> Self {
+        Self {
+            payload: ToolTerminalPayload::Cancelled {
+                invocation_id,
+                reason,
+            },
+            ended_by,
+            unknown_cause: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn invocation_id(&self) -> InvocationId {
+        match &self.payload {
+            ToolTerminalPayload::Succeeded { invocation_id, .. }
+            | ToolTerminalPayload::Failed { invocation_id, .. }
+            | ToolTerminalPayload::Indeterminate { invocation_id, .. }
+            | ToolTerminalPayload::Cancelled { invocation_id, .. } => *invocation_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn ended_by(&self) -> ToolEndedBy {
+        self.ended_by
+    }
+
+    #[must_use]
+    pub const fn unknown_cause(&self) -> Option<ToolUnknownCause> {
+        self.unknown_cause
+    }
+
+    #[must_use]
+    pub const fn durable_telemetry(&self) -> ToolDurableOutcomeTelemetry {
+        match &self.payload {
+            ToolTerminalPayload::Succeeded { .. } => ToolDurableOutcomeTelemetry::Succeeded,
+            ToolTerminalPayload::Failed { error, .. } => {
+                ToolDurableOutcomeTelemetry::Failed(error.code)
+            }
+            ToolTerminalPayload::Indeterminate { observed_error, .. } => {
+                ToolDurableOutcomeTelemetry::Indeterminate(match observed_error {
+                    Some(error) => Some(error.code),
+                    None => None,
+                })
+            }
+            ToolTerminalPayload::Cancelled { .. } => ToolDurableOutcomeTelemetry::Cancelled,
+        }
+    }
+
+    #[must_use]
+    pub const fn outcome_str(&self) -> &'static str {
+        self.durable_telemetry().outcome_str()
+    }
+
+    #[must_use]
+    pub const fn error_code(&self) -> Option<ErrorCode> {
+        self.durable_telemetry().error_code()
+    }
+
+    #[must_use]
+    pub const fn is_indeterminate(&self) -> bool {
+        matches!(self.payload, ToolTerminalPayload::Indeterminate { .. })
+    }
+
+    #[must_use]
+    pub fn into_tool_event(self) -> ToolEvent {
+        match self.payload {
+            ToolTerminalPayload::Succeeded {
+                invocation_id,
+                result_ref,
+                result_hash,
+                provider_request_ref,
+                authorized_content,
+            } => ToolEvent::InvocationSucceeded {
+                invocation_id,
+                result_ref,
+                result_hash,
+                provider_request_ref,
+                authorized_content,
+            },
+            ToolTerminalPayload::Failed {
+                invocation_id,
+                error,
+                retry_disposition,
+                diagnostic_result_ref,
+                diagnostic_result_hash,
+            } => ToolEvent::InvocationFailed {
+                invocation_id,
+                error,
+                retry_disposition,
+                diagnostic_result_ref,
+                diagnostic_result_hash,
+            },
+            ToolTerminalPayload::Indeterminate {
+                invocation_id,
+                reason,
+                reconciliation_ref,
+                observed_error,
+                diagnostic_result_ref,
+                diagnostic_result_hash,
+            } => ToolEvent::InvocationIndeterminate {
+                invocation_id,
+                reason,
+                reconciliation_ref,
+                observed_error,
+                diagnostic_result_ref,
+                diagnostic_result_hash,
+            },
+            ToolTerminalPayload::Cancelled {
+                invocation_id,
+                reason,
+            } => ToolEvent::InvocationCancelled {
+                invocation_id,
+                reason,
+            },
+        }
+    }
 }

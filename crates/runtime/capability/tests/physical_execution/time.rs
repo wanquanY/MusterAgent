@@ -1,7 +1,9 @@
 use super::*;
 use futures_util::FutureExt;
 use musteragent_capability::{CapabilityLocation, IdempotencyContract};
-use musteragent_execution_liveness::{ExecutionActivitySink, LivenessError, StopReason};
+use musteragent_execution_liveness::{
+    ExecutionActivitySink, LivenessError, StopReason, StopResult,
+};
 use musteragent_policy::{ApprovalRequirement, DataClassification, Effect, EgressPolicy};
 use musteragent_runtime_capability::{BuiltinTimeCapability, CapabilityExecution, RuntimeClock};
 use musteragent_runtime_content::{ContentStore, ContentStoreError, PutContent};
@@ -145,7 +147,8 @@ pub(super) fn stop_before_poll_permanently_prevents_time_io() {
             .stop(StopReason::UserCancelled)
             .now_or_never()
             .expect("never dispatched")
-            .is_ok()
+            .confirmation()
+            .is_some()
     );
     assert!(matches!(
         operation.execute(sink.clone()).now_or_never(),
@@ -168,11 +171,11 @@ pub(super) fn dropping_active_time_work_cannot_confirm_physical_stop() {
     let mut stopped = control.stop(StopReason::UserCancelled);
     assert!(stopped.as_mut().now_or_never().is_none());
     drop(work);
-    assert!(
+    assert_eq!(
         stopped
             .now_or_never()
-            .expect("abandoned ownership reported")
-            .is_err()
+            .expect("abandoned ownership reported"),
+        StopResult::Pending
     );
     assert_eq!(sink.ended.load(Ordering::SeqCst), 0);
 }
@@ -192,7 +195,8 @@ pub(super) fn time_stop_waits_for_the_original_content_operation_to_finish() {
         stopped
             .now_or_never()
             .expect("content drain proven")
-            .is_ok()
+            .confirmation()
+            .is_some()
     );
     assert_eq!(store.reads.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -223,7 +227,13 @@ pub(super) fn acceptance_commit_orders_local_io_and_cancellation() {
                 work.now_or_never(),
                 Some(CapabilityOutcome::Failed { .. })
             ));
-            assert!(stopped.now_or_never().expect("bounded stop").is_ok());
+            assert!(
+                stopped
+                    .now_or_never()
+                    .expect("bounded stop")
+                    .confirmation()
+                    .is_some()
+            );
             assert_eq!(store.reads.load(Ordering::SeqCst), 0);
             assert_eq!(store.puts.load(Ordering::SeqCst), 0);
         } else {

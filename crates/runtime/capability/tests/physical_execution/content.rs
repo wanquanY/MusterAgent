@@ -147,7 +147,13 @@ fn cancelled_content_operation_never_starts_a_later_read() {
     let mut stopping = stop.stop(StopReason::UserCancelled);
     assert!(stopping.as_mut().now_or_never().is_none());
     assert_eq!(execution.now_or_never(), Some(true));
-    assert!(stopping.now_or_never().unwrap().is_ok());
+    assert!(
+        stopping
+            .now_or_never()
+            .unwrap()
+            .confirmation()
+            .is_some()
+    );
     assert_eq!(original.reads.load(Ordering::SeqCst), 0);
     assert_eq!(sink.progress(), 0);
 }

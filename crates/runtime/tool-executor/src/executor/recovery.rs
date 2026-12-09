@@ -100,15 +100,23 @@ impl DurableToolExecutor {
             return Ok(None);
         };
         // Original outcome and recovery closure share the Tool journal transaction.
+        let meta = match &outcome {
+            ToolTerminalOutcome::Indeterminate { .. } => ToolTerminalMeta::indeterminate(
+                ToolEndedBy::Takeover,
+                ToolUnknownCause::ProviderUnknown,
+            ),
+            _ => ToolTerminalMeta::new(ToolEndedBy::Takeover),
+        };
         let completed = match super::activity::control_request(
             window,
             Box::pin(async {
                 self.journal
-                    .complete(
+                    .complete_with_meta(
                         attempt,
                         durable.invocation.invocation_id,
                         outcome.clone(),
                         self.clock.now(),
+                        meta,
                     )
                     .await
                     .map_err(port_from_tool)

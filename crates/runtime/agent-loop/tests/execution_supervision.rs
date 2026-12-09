@@ -103,7 +103,9 @@ async fn reactor_execution_failure_requires_stop_proof_without_manufacturing_com
         let expected = match behavior {
             ControlBehavior::Confirm => Closure::StopConfirmed(StopReason::ExecutionFailed),
             ControlBehavior::Unresponsive => Closure::StopUnconfirmed(StopReason::ExecutionFailed),
-            ControlBehavior::WrongConfirmation => unreachable!("fixture cases"),
+            ControlBehavior::WrongConfirmation
+            | ControlBehavior::Quiesced
+            | ControlBehavior::Pending => unreachable!("fixture cases"),
         };
         assert!(
             matches!(result, ExecutionSupervisionOutcome::Stopped { closure, .. } if closure == expected)
@@ -266,6 +268,98 @@ async fn reactor_silent_startup_and_idle_are_distinct_and_unresponsive_cleanup_i
         assert_eq!(
             fixture.journal.phase(),
             Phase::Closed(Closure::StopUnconfirmed(expected))
+        );
+    }
+}
+
+/// A pending owner with a composition's cleanup set: the stop returns its
+/// closure at once and the record stays Stopping, holding its resource through
+/// the Run's acknowledgement; the set closes it when the window ends, once the
+/// Run is terminal, and is joined at shutdown.
+#[tokio::test(start_paused = true)]
+async fn a_pending_stop_returns_at_once_and_its_window_closes_after_the_terminal() {
+    let fixture = fixture(ControlBehavior::Pending);
+    fixture.sink.accepted().expect("accepted");
+    let window = fixture
+        .journal
+        .record
+        .lock()
+        .unwrap()
+        .policy()
+        .cleanup_window();
+    let tasks = musteragent_loop::CleanupTasks::new();
+    let started = tokio::time::Instant::now();
+    let outcome = fixture
+        .reactor
+        .with_cleanup_tasks(Some(tasks.clone()))
+        .run(pending::<ExecutionBoundary<()>>(), async {
+            ControlStop::UserCancelled
+        })
+        .await
+        .expect("finite supervised stop");
+    assert!(started.elapsed() < window, "{:?}", started.elapsed());
+    let ExecutionSupervisionOutcome::Stopped { closure, record } = outcome else {
+        panic!("a stopped outcome");
+    };
+    assert_eq!(
+        closure,
+        Closure::StopUnconfirmed(StopReason::UserCancelled),
+        "the closure the window will commit"
+    );
+    assert!(!record.is_closed(), "the record is still Stopping");
+    assert!(matches!(fixture.journal.phase(), Phase::Stopping { .. }));
+    // The Run's acknowledgement commits now; the window has not ended.
+    fixture.journal.run_terminal.store(true, Ordering::SeqCst);
+    advance(u64::try_from(window.as_millis()).expect("window") / 2).await;
+    assert!(matches!(fixture.journal.phase(), Phase::Stopping { .. }));
+    advance(u64::try_from(window.as_millis()).expect("window")).await;
+    assert_eq!(
+        fixture.journal.phase(),
+        Phase::Closed(Closure::StopUnconfirmed(StopReason::UserCancelled))
+    );
+    tasks.join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiesced_stop_closes_unconfirmed_without_the_cleanup_window() {
+    for (behavior, waits) in [
+        (ControlBehavior::Quiesced, false),
+        (ControlBehavior::Pending, true),
+    ] {
+        let fixture = fixture(behavior);
+        fixture.sink.accepted().expect("accepted");
+        let window = fixture
+            .journal
+            .record
+            .lock()
+            .unwrap()
+            .policy()
+            .cleanup_window();
+        let started = tokio::time::Instant::now();
+        let outcome = fixture
+            .reactor
+            .run(pending::<ExecutionBoundary<()>>(), async {
+                ControlStop::UserCancelled
+            })
+            .await
+            .expect("finite supervised stop");
+        assert!(matches!(
+            outcome,
+            ExecutionSupervisionOutcome::Stopped {
+                closure: Closure::StopUnconfirmed(StopReason::UserCancelled),
+                ..
+            }
+        ));
+        // No confirmation is fabricated either way; only the wait differs.
+        assert_eq!(
+            fixture.journal.phase(),
+            Phase::Closed(Closure::StopUnconfirmed(StopReason::UserCancelled))
+        );
+        assert_eq!(
+            started.elapsed() >= window,
+            waits,
+            "{:?}",
+            started.elapsed()
         );
     }
 }

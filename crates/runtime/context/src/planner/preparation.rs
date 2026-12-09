@@ -346,7 +346,8 @@ impl DurableContextPlanner {
         // budget; only the target route's ordinary token policy may compact it.
         let uncompressed_tool_history =
             observe_context_plan_stage(run_id, "provider_history_projection", || {
-                material_reuse.history(&material, &logical_entries, active_route, false)
+                let visible = repeat_elision::visible(&logical_entries, &tools, run_id);
+                material_reuse.history(&material, &visible, active_route, false)
             })?;
         let uncompressed_provider_input = uncompressed_tool_history.messages.clone();
         let plan_sizer = self.request_sizer.new_plan_session();
@@ -755,9 +756,10 @@ impl DurableContextPlanner {
         };
         let provider_tool_history =
             observe_context_plan_stage(run_id, "retained_provider_history_projection", || {
+                let visible = repeat_elision::visible(&retained, &tools, run_id);
                 material_reuse.history(
                     &material,
-                    &retained,
+                    &visible,
                     active_route,
                     uncompressed_tool_history.has_portable_history()
                         && (!compacted.is_empty() || recompress_checkpoint),

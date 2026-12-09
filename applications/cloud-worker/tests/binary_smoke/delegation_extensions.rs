@@ -263,14 +263,10 @@ async fn real_extension_spawner_uses_hidden_definition_and_dispatches_both_lifec
         Arc::new(PostgresExtensionJournal::new(smoke.pool.clone())),
         RuntimePorts {
             content: smoke.content.clone(),
-            history: Arc::new(PostgresExtensionToolHistory::new(
-                smoke.pool.clone(),
-                smoke.content.clone(),
-            )),
+            history: Arc::new(PostgresExtensionToolHistory::new(smoke.pool.clone())),
             state_root: smoke.dir.join("extension-state"),
             subagents: Some(restricted),
         },
-        Default::default(),
     )?;
     let failures = host.lifecycle(&context, LifecycleEvent::AgentStart).await?;
     assert!(failures.is_empty(), "{failures:?}");

@@ -863,6 +863,15 @@ impl PostgresAgentLoopJournal {
         let liveness = if reconciliation.is_some() {
             // The original scope stays StopUnconfirmed after local output seals.
             None
+        } else if matches!(plan.transition, InflightCloseTransition::CancelRun) {
+            self.stage_model_stop_acknowledgement_liveness(
+                &mut transaction,
+                &state,
+                attempt,
+                invocation_id,
+                &mut append,
+            )
+            .await?
         } else {
             self.stage_model_terminal_liveness(
                 &mut transaction,

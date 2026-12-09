@@ -36,41 +36,43 @@ enum ActiveToolTerminal {
 }
 
 impl ActiveToolTerminal {
-    fn event(&self) -> DomainEvent {
-        DomainEvent::Tool(match self {
+    fn fact(&self, is_stop: bool) -> musteragent_tool::ToolTerminalFact {
+        let (ended_by, unknown_cause) =
+            musteragent_runtime_contract::run_finish_active_tool_attribution(is_stop);
+        match self {
             Self::Cancelled {
                 invocation_id,
                 reason,
                 ..
-            } => musteragent_tool::ToolEvent::InvocationCancelled {
-                invocation_id: *invocation_id,
-                reason: *reason,
-            },
+            } => musteragent_tool::ToolTerminalFact::cancelled(*invocation_id, *reason, ended_by),
             Self::Failed {
                 invocation_id,
                 error,
                 ..
-            } => musteragent_tool::ToolEvent::InvocationFailed {
-                invocation_id: *invocation_id,
-                error: error.clone(),
-                retry_disposition: RetryDisposition::DoNotRetry,
-                diagnostic_result_ref: None,
-                diagnostic_result_hash: None,
-            },
+            } => musteragent_tool::ToolTerminalFact::failed(
+                *invocation_id,
+                error.clone(),
+                RetryDisposition::DoNotRetry,
+                None,
+                None,
+                ended_by,
+            ),
             Self::Indeterminate {
                 invocation_id,
                 reason,
                 reconciliation_ref,
                 ..
-            } => musteragent_tool::ToolEvent::InvocationIndeterminate {
-                invocation_id: *invocation_id,
-                reason: reason.clone(),
-                reconciliation_ref: reconciliation_ref.clone(),
-                observed_error: None,
-                diagnostic_result_ref: None,
-                diagnostic_result_hash: None,
-            },
-        })
+            } => musteragent_tool::ToolTerminalFact::indeterminate(
+                *invocation_id,
+                reason.clone(),
+                reconciliation_ref.clone(),
+                None,
+                None,
+                None,
+                ended_by,
+                unknown_cause,
+            ),
+        }
     }
 
     fn invocation_id(&self) -> InvocationId {
@@ -233,9 +235,13 @@ impl PostgresAgentLoopJournal {
             self.active_tool_terminals(&mut transaction, &state, mutation, error.as_ref())
                 .await?
         };
+        let is_stop = matches!(
+            mutation,
+            TerminalMutation::Cancelled | TerminalMutation::InterruptedCoordination
+        );
         let mut events = active_tool_terminals
             .iter()
-            .map(ActiveToolTerminal::event)
+            .map(|terminal| DomainEvent::Tool(terminal.fact(is_stop).into_tool_event()))
             .collect::<Vec<_>>();
         if let LoopPhase::ModelInFlight { invocation_id } = state.checkpoint.phase {
             events.push(DomainEvent::Model(match mutation {
@@ -359,15 +365,29 @@ impl PostgresAgentLoopJournal {
         )?;
         let model_liveness =
             if let LoopPhase::ModelInFlight { invocation_id } = state.checkpoint.phase {
-                self.stage_model_terminal_liveness(
-                    &mut transaction,
-                    &state,
-                    attempt,
-                    invocation_id,
-                    true,
-                    &mut append,
-                )
-                .await?
+                if matches!(
+                    mutation,
+                    TerminalMutation::Cancelled | TerminalMutation::InterruptedCoordination
+                ) {
+                    self.stage_model_stop_acknowledgement_liveness(
+                        &mut transaction,
+                        &state,
+                        attempt,
+                        invocation_id,
+                        &mut append,
+                    )
+                    .await?
+                } else {
+                    self.stage_model_terminal_liveness(
+                        &mut transaction,
+                        &state,
+                        attempt,
+                        invocation_id,
+                        true,
+                        &mut append,
+                    )
+                    .await?
+                }
             } else {
                 None
             };
@@ -593,7 +613,7 @@ impl PostgresAgentLoopJournal {
             .await?;
         let mut events = active_tool_terminals
             .iter()
-            .map(ActiveToolTerminal::event)
+            .map(|terminal| DomainEvent::Tool(terminal.fact(false).into_tool_event()))
             .collect::<Vec<_>>();
         events.push(DomainEvent::Run(RunEvent::AttemptAbandoned {
             attempt_number: attempt.attempt_number,

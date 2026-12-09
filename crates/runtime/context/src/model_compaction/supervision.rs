@@ -3,7 +3,7 @@
 use super::*;
 use musteragent_execution_liveness::{
     Closure, ControlStop, ExecutionRecord, ExecutionStopConfirmation, ExecutionStopControl,
-    ExecutionStopError, StopReason as ControlReason,
+    StopReason as ControlReason, StopResult,
 };
 use musteragent_execution_supervision::{
     ExecutionBoundary, ExecutionSupervision, ExecutionSupervisionError, ExecutionSupervisionOutcome,
@@ -169,10 +169,7 @@ impl ExecutionStopControl for NeverDispatched {
     fn binding(&self) -> ExecutionBinding {
         self.0
     }
-    fn stop(
-        &self,
-        _: ControlReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
-        Box::pin(async { Ok(ExecutionStopConfirmation { binding: self.0 }) })
+    fn stop(&self, _: ControlReason) -> ApplicationFuture<'_, StopResult> {
+        Box::pin(async { StopResult::Confirmed(ExecutionStopConfirmation { binding: self.0 }) })
     }
 }

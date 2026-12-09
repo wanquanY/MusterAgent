@@ -42,6 +42,9 @@ pub struct Journal {
     pub record: Mutex<ExecutionRecord>,
     pub fail: AtomicBool,
     pub stall: AtomicBool,
+    /// The Run's terminal committed and no lease is left: a record it left
+    /// Stopping may close (`close_after_terminal`).
+    pub run_terminal: AtomicBool,
     clock: Arc<Clock>,
 }
 fn error(code: ErrorCode, rejection: Option<LivenessError>) -> LivenessJournalError {
@@ -116,6 +119,30 @@ impl FencedExecutionLivenessJournal for Journal {
             Ok(next)
         })
     }
+    fn close_after_terminal<'a>(
+        &'a self,
+        current: &'a ExecutionRecord,
+        cleanup: TerminalCleanup,
+    ) -> ApplicationFuture<'a, Result<Option<ExecutionRecord>, LivenessJournalError>> {
+        Box::pin(async move {
+            self.available().await?;
+            if !self.run_terminal.load(Ordering::SeqCst) {
+                return Err(error(ErrorCode::AttemptLeaseStale, None));
+            }
+            let mut record = self.record.lock().expect("record");
+            if *record != *current {
+                return Err(error(ErrorCode::IdempotencyConflict, None));
+            }
+            let Some(next) = current
+                .close_after_terminal(cleanup, self.clock.sample().map_err(rejected)?)
+                .map_err(rejected)?
+            else {
+                return Ok(None);
+            };
+            *record = next.next.clone();
+            Ok(Some(next.next))
+        })
+    }
     fn observe<'a>(
         &'a self,
         _: &'a AttemptContext,
@@ -148,6 +175,8 @@ impl FencedExecutionLivenessJournal for Journal {
 #[derive(Clone, Copy)]
 pub enum ControlBehavior {
     Confirm,
+    Quiesced,
+    Pending,
     Unresponsive,
     WrongConfirmation,
 }
@@ -161,25 +190,24 @@ impl ExecutionStopControl for Control {
     fn binding(&self) -> ExecutionBinding {
         self.binding
     }
-    fn stop(
-        &self,
-        reason: StopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
+    fn stop(&self, reason: StopReason) -> ApplicationFuture<'_, StopResult> {
         Box::pin(async move {
             self.calls
                 .lock()
                 .expect("calls")
                 .push((reason, self.journal.phase()));
             match self.behavior {
-                ControlBehavior::Confirm => Ok(ExecutionStopConfirmation {
+                ControlBehavior::Confirm => StopResult::Confirmed(ExecutionStopConfirmation {
                     binding: self.binding,
                 }),
+                ControlBehavior::Quiesced => StopResult::Quiesced,
+                ControlBehavior::Pending => StopResult::Pending,
                 ControlBehavior::Unresponsive => std::future::pending().await,
                 ControlBehavior::WrongConfirmation => {
                     let mut binding = self.binding;
                     binding.producer_generation =
                         std::num::NonZeroU64::new(2).expect("wrong generation");
-                    Ok(ExecutionStopConfirmation { binding })
+                    StopResult::Confirmed(ExecutionStopConfirmation { binding })
                 }
             }
         })
@@ -210,6 +238,7 @@ pub fn fixture(behavior: ControlBehavior) -> Fixture {
         record: Mutex::new(record.clone()),
         fail: AtomicBool::new(false),
         stall: AtomicBool::new(false),
+        run_terminal: AtomicBool::new(false),
         clock: clock.clone(),
     });
     let control = Arc::new(Control {

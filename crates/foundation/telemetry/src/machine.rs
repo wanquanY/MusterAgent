@@ -10,7 +10,8 @@ use crate::{
     AttemptTelemetryContext, CommandOperation, CommandTelemetryContext, CommandTerminalOutcome,
     DataEdgeOperation, DataEdgeTelemetryContext, DbCommitKind, DbTransactionPhase,
     DbTransactionResult, ErrorClass, InvocationOperation, InvocationTelemetryContext,
-    TelemetryEventKind, TelemetryOperation, TelemetryOutcome, WaitReasonClass,
+    ProjectedToolTerminalContext, TelemetryEventKind, TelemetryOperation, TelemetryOutcome,
+    WaitReasonClass,
 };
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -19,6 +20,7 @@ pub enum MachineEventIdentity {
     Command(CommandTelemetryContext),
     Attempt(AttemptTelemetryContext),
     Invocation(InvocationTelemetryContext),
+    ProjectedToolTerminal(ProjectedToolTerminalContext),
     DataEdge(DataEdgeTelemetryContext),
     DbCommit(DbCommitTelemetryContext),
 }
@@ -139,14 +141,21 @@ impl TypedMachineEvent {
     }
 
     #[must_use]
-    fn tool_observation_failed(context: InvocationTelemetryContext, error: ErrorCode) -> Self {
-        Self::new(
-            TelemetryEventKind::ToolObservationFailed,
-            TelemetryOperation::ToolObservation,
-            TelemetryOutcome::Error,
-            Some(error),
-            MachineEventIdentity::Invocation(context),
-        )
+    fn projected_tool_terminal(
+        context: ProjectedToolTerminalContext,
+        outcome: TelemetryOutcome,
+        error: Option<ErrorCode>,
+    ) -> Self {
+        let observation_id = context.observation_id;
+        let mut event = Self::new(
+            TelemetryEventKind::ToolInvocationCompleted,
+            TelemetryOperation::Tool,
+            outcome,
+            error,
+            MachineEventIdentity::ProjectedToolTerminal(context),
+        );
+        event.observation_id = Some(observation_id);
+        event
     }
 
     #[must_use]
@@ -418,6 +427,11 @@ impl MachineTelemetry {
     pub fn db_commit(&self) -> DbCommitTelemetry {
         DbCommitTelemetry::new(&self.backend)
     }
+
+    #[must_use]
+    pub fn projection(&self) -> ProjectionTelemetry {
+        ProjectionTelemetry::new(&self.backend)
+    }
 }
 
 macro_rules! producer_handle {
@@ -449,6 +463,7 @@ producer_handle!(AttemptTelemetry);
 producer_handle!(InvocationTelemetry);
 producer_handle!(DataEdgeTelemetry);
 producer_handle!(DbCommitTelemetry);
+producer_handle!(ProjectionTelemetry);
 
 impl RuntimeTelemetry {
     #[must_use]
@@ -550,15 +565,19 @@ impl InvocationTelemetry {
                 error,
             ));
     }
+}
 
-    pub fn observe_tool_observation_failure(
+impl ProjectionTelemetry {
+    pub fn observe_projected_tool_terminal(
         &self,
-        context: &InvocationTelemetryContext,
-        error: ErrorCode,
+        context: &ProjectedToolTerminalContext,
+        outcome: TelemetryOutcome,
+        error: Option<ErrorCode>,
     ) {
         self.backend
-            .emit(TypedMachineEvent::tool_observation_failed(
+            .emit(TypedMachineEvent::projected_tool_terminal(
                 context.clone(),
+                outcome,
                 error,
             ));
     }

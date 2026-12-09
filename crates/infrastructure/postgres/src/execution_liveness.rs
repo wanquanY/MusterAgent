@@ -18,6 +18,7 @@ use musteragent_runtime_contract::{ApplicationFuture, ErrorCode};
 use sqlx::Row as _;
 use std::{num::NonZeroU16, sync::Arc};
 mod admission;
+mod after_terminal;
 mod auxiliary;
 mod material;
 pub(crate) use auxiliary::auxiliary_stop_confirmed;
@@ -221,6 +222,17 @@ impl FencedExecutionLivenessJournal for PostgresFencedExecutionLivenessJournal {
     ) -> ApplicationFuture<'a, Result<RecordTransition, LivenessJournalError>> {
         Box::pin(async move {
             self.mutate_inner(owner, scope, expected_revision, mutation)
+                .await
+                .map_err(StoreError::port)
+        })
+    }
+    fn close_after_terminal<'a>(
+        &'a self,
+        record: &'a ExecutionRecord,
+        cleanup: musteragent_execution_liveness::TerminalCleanup,
+    ) -> ApplicationFuture<'a, Result<Option<ExecutionRecord>, LivenessJournalError>> {
+        Box::pin(async move {
+            self.close_after_terminal_inner(record, cleanup)
                 .await
                 .map_err(StoreError::port)
         })

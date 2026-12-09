@@ -72,7 +72,7 @@ pub(super) fn holds_stopping(record: &ExecutionRecord, holds: bool) -> bool {
 pub(super) fn stopping(record: &ExecutionRecord) -> bool {
     holds_stopping(record, true)
 }
-fn kind(record: &ExecutionRecord) -> i16 {
+pub(super) fn kind(record: &ExecutionRecord) -> i16 {
     match record {
         ExecutionRecord::Checkpoint(_) => 1,
         ExecutionRecord::Recovering(_) => 2,

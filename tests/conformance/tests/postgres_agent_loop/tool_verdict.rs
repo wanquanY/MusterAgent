@@ -296,3 +296,200 @@ async fn failed_tool(
     .expect("failed Tool fact");
     transaction.commit().await.expect("commit Tool fixture");
 }
+
+#[tokio::test]
+async fn five_repeated_unchanged_tool_steps_close_tools_with_agent_no_progress() {
+    let postgres = IsolatedPostgres::start_with_pgvector()
+        .await
+        .expect("start PostgreSQL");
+    let pool = postgres.pool().await.expect("connect PostgreSQL");
+    migrate(&pool).await.expect("migrate");
+    let keys = keyring();
+    let content: Arc<dyn ContentStore> = Arc::new(PostgresContentStore::new(
+        pool.clone(),
+        Arc::new(MemoryBlobs::in_memory()),
+        keys.clone(),
+    ));
+    let journal = audited_loop_journal(
+        &pool,
+        content.clone(),
+        Arc::new(ProtobufLedgerPayloadCodec),
+        keys,
+        running_loop::recovery_keyring(),
+    );
+    let (fixture, attempt) = seed_running_loop(&pool).await;
+    let request_hash = Sha256::digest(b"warehouse job status poll");
+    let running_hash = Sha256::digest(b"status: running");
+    let updated_hash = Sha256::digest(b"status: step-2");
+
+    // 1 initial + 4 repeats = 4 unchanged steps (< 5), then step 6 changes result
+    // (resetting unchanged count to 0), then 5 repeats (steps 7..=11) hit 5 unchanged steps.
+    for round in 1..=11_u32 {
+        let iteration = stored_iteration(&content, fixture, &attempt, round).await;
+        let begun = journal
+            .begin_model_outcome(
+                &attempt,
+                &iteration,
+                ProviderRecoveryCapability::NonResumable,
+            )
+            .await
+            .expect("begin model");
+        assert!(begun.checkpoint().is_some(), "round {round}: {begun:?}");
+        journal
+            .mark_model_dispatched(&attempt, iteration.invocation_id)
+            .await
+            .expect("mark dispatched");
+        let call_id = ToolCallId::new(format!("poll-{round}")).expect("call id");
+        let name = WireName::new("jobs_status").expect("wire name");
+        journal
+            .append_model_events(
+                &attempt,
+                ModelEventBatch {
+                    invocation_id: iteration.invocation_id,
+                    iteration: round,
+                    batch_index: 0,
+                    events: vec![
+                        ModelStreamEvent::ResponseStarted {
+                            response_ref: provider_ref(&format!("poll-resp-{round}")),
+                            response_model_key: response_model_key(),
+                        },
+                        ModelStreamEvent::ToolCallStarted {
+                            output_index: 0,
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            provider_item_ref: None,
+                            provider_replay: None,
+                        },
+                        ModelStreamEvent::ToolCallCompleted {
+                            output_index: 0,
+                            call_id: call_id.clone(),
+                            arguments: JsonValue::Object(BTreeMap::new()),
+                        },
+                        ModelStreamEvent::ResponseCompleted {
+                            stop_reason: StopReason::ToolCalls,
+                        },
+                    ],
+                },
+            )
+            .await
+            .expect("output batch");
+        musteragent_conformance::fixtures::model_journal::finish_model(
+            &journal,
+            &attempt,
+            ModelCompletionCommit {
+                invocation_id: iteration.invocation_id,
+                kind: ModelCompletionKind::ToolCalls,
+                tool_calls: vec![PlannedToolCall {
+                    argument_diagnostic: None,
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    arguments: JsonValue::Object(BTreeMap::new()),
+                    provider_replay: None,
+                    planning_failure: None,
+                }],
+                reasoning_replay: None,
+                usage: None,
+                provider_response_ref: provider_ref(&format!("poll-resp-{round}")),
+                response_model_key: response_model_key(),
+                continuation_ref: None,
+            },
+        )
+        .await
+        .expect("finish model");
+        let result_hash = if round >= 6 { updated_hash } else { running_hash };
+        succeeded_tool(&pool, fixture, &attempt, &call_id, request_hash, result_hash).await;
+        journal
+            .commit_tool_result(
+                &attempt,
+                ToolResultCommit {
+                    call_id: call_id.clone(),
+                    message: CanonicalMessage {
+                        role: CanonicalRole::Tool,
+                        content: vec![CanonicalContentPart::Text(
+                            ModelText::new("warehouse job running").expect("result"),
+                        )],
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(call_id),
+                        tool_name: Some(name),
+                        reasoning: None,
+                    },
+                },
+            )
+            .await
+            .expect("commit Tool result");
+        let expected = (round == 11).then_some(ErrorCode::AgentNoProgress);
+        assert_eq!(
+            journal
+                .open_tool_recovery_stop(&attempt)
+                .await
+                .expect("open stop"),
+            expected,
+            "round {round}"
+        );
+    }
+
+    let next = stored_iteration(&content, fixture, &attempt, 12).await;
+    let closed = journal
+        .begin_model_outcome(&attempt, &next, ProviderRecoveryCapability::NonResumable)
+        .await
+        .expect("no-progress fuse closes Tools");
+    assert!(
+        matches!(
+            closed,
+            musteragent_loop::ModelBegin::ToolsClosed {
+                code: ErrorCode::AgentNoProgress
+            }
+        ),
+        "{closed:?}"
+    );
+}
+
+async fn succeeded_tool(
+    pool: &sqlx::PgPool,
+    fixture: running_loop::Fixture,
+    attempt: &AttemptContext,
+    call: &ToolCallId,
+    request_hash: Sha256,
+    result_hash: Sha256,
+) {
+    let invocation_id = uuid::Uuid::now_v7();
+    let result_content_id = uuid::Uuid::now_v7();
+    let mut transaction = pool.begin().await.expect("begin Tool fixture");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *transaction)
+        .await
+        .expect("fixture role");
+    sqlx::query(
+        "INSERT INTO tool.tool_invocations (
+             invocation_id, tenant_id, conversation_id, run_id, requested_by_attempt_id,
+             execution_attempt_id, tool_call_id, tool_ref, capability_provider_id, status,
+             effect, approval_policy, retry_contract, idempotency_key, request_content_id,
+             result_content_id, deadline_ms, started_at_ms, finished_at_ms, request_hash)
+         VALUES ($1, $2, $3, $4, $5, $5, $6, 'jobs.status@1', gen_random_uuid(), 4,
+                 1, 1, 1, 'tool:' || $6 || ':' || gen_random_uuid(), gen_random_uuid(),
+                 $7, 4102444800000, 1, 2, $8)",
+    )
+    .bind(invocation_id)
+    .bind(fixture.tenant_id.into_uuid())
+    .bind(fixture.conversation_id.into_uuid())
+    .bind(fixture.run_id.into_uuid())
+    .bind(attempt.attempt_id.into_uuid())
+    .bind(call.as_str())
+    .bind(result_content_id)
+    .bind(request_hash.into_bytes().to_vec())
+    .execute(&mut *transaction)
+    .await
+    .expect("succeeded Tool fact");
+    sqlx::query(
+        "INSERT INTO tool.tool_results (
+             invocation_id, result_content_id, result_hash, committed_at_ms)
+         VALUES ($1, $2, $3, 2)",
+    )
+    .bind(invocation_id)
+    .bind(result_content_id)
+    .bind(result_hash.into_bytes().to_vec())
+    .execute(&mut *transaction)
+    .await
+    .expect("succeeded Tool result hash");
+    transaction.commit().await.expect("commit Tool fixture");
+}

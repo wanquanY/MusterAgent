@@ -27,6 +27,7 @@ mod observation;
 mod output_continuation;
 mod planning_budget;
 mod preparation;
+mod repeat_elision;
 mod route_presentation;
 pub use route_presentation::present_file_read_parts_for_route;
 mod terminal_tool_guidance;

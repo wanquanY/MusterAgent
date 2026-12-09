@@ -469,7 +469,6 @@ impl Fixture {
     pub fn new(
         registry: ExtensionRegistry,
         scripts: Vec<Vec<ModelStreamEvent>>,
-        config: LoopDetectionConfig,
         input: &str,
     ) -> Self {
         let mut context = context();
@@ -477,12 +476,11 @@ impl Fixture {
             id: "input-1".into(),
             text: text(input),
         });
-        Self::with_ports(registry, scripts, config, input, context, None)
+        Self::with_ports(registry, scripts, input, context, None)
     }
     pub fn with_ports(
         registry: ExtensionRegistry,
         scripts: Vec<Vec<ModelStreamEvent>>,
-        config: LoopDetectionConfig,
         input: &str,
         context: ExtensionContext,
         spawner: Option<Arc<dyn SubagentSpawner>>,
@@ -517,7 +515,6 @@ impl Fixture {
                 state_root,
                 subagents: spawner,
             },
-            config,
         )
         .expect("valid fixture and successful tested operation");
         let executor = tools.executor(host.clone());
@@ -568,5 +565,16 @@ impl Fixture {
             .read(&self.context)
             .await
             .expect("valid fixture and successful tested operation")
+    }
+}
+
+pub fn history_call(id: &str, name: &str, args: serde_json::Value) -> PlannedToolCall {
+    PlannedToolCall {
+        call_id: ToolCallId::new(id).expect("id"),
+        name: wire(name),
+        arguments: json(args),
+        provider_replay: None,
+        planning_failure: None,
+        argument_diagnostic: None,
     }
 }

@@ -2,7 +2,7 @@
 //! reactor. Each adapter must confirm its own physical completion explicitly.
 use musteragent_execution_liveness::{
     ExecutionActivitySink, ExecutionOperation, ExecutionStopConfirmation, ExecutionStopControl,
-    ExecutionStopError, ExecutionStopSignal, LivenessError, StopReason,
+    ExecutionStopSignal, LivenessError, StopReason, StopResult,
 };
 use musteragent_runtime_contract::execution_liveness::{ActivitySource, ExecutionBinding};
 use musteragent_runtime_contract::{ApplicationFuture, ErrorCode};
@@ -25,6 +25,9 @@ struct State {
     phase: Phase,
     stopping: bool,
     unconfirmed_dependency: bool,
+    /// The adapter dropped a remote call's transport: its remote state can
+    /// never be learned (`OperationContext::remote_unknowable`).
+    remote_unknowable: bool,
     progress: u64,
 }
 struct Control {
@@ -84,17 +87,16 @@ impl ExecutionStopControl for Control {
     fn binding(&self) -> ExecutionBinding {
         self.binding
     }
-    fn stop(
-        &self,
-        _: StopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
+    fn stop(&self, _: StopReason) -> ApplicationFuture<'_, StopResult> {
         Box::pin(async move {
             loop {
                 let changed = self.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 {
-                    let mut state = self.state.lock().map_err(|_| unconfirmed())?;
+                    let Ok(mut state) = self.state.lock() else {
+                        return StopResult::Pending;
+                    };
                     let newly_stopping = !state.stopping;
                     state.stopping = true;
                     if state.phase == Phase::Prepared {
@@ -105,11 +107,20 @@ impl ExecutionStopControl for Control {
                     }
                     match state.phase {
                         Phase::Ended => {
-                            return Ok(ExecutionStopConfirmation {
+                            return StopResult::Confirmed(ExecutionStopConfirmation {
                                 binding: self.binding,
                             });
                         }
-                        Phase::Abandoned => return Err(unconfirmed()),
+                        // Local work ended without proof. A dropped remote
+                        // call can never report more, so the stop closes
+                        // unconfirmed at once; anything else may still hold a
+                        // process and keeps the cleanup window.
+                        Phase::Abandoned
+                            if state.remote_unknowable && !state.unconfirmed_dependency =>
+                        {
+                            return StopResult::Quiesced;
+                        }
+                        Phase::Abandoned => return StopResult::Pending,
                         _ => {}
                     }
                 }
@@ -191,6 +202,15 @@ impl OperationContext {
             confirmed: false,
         }
     }
+    /// The adapter dropped the transport of a remote call it cannot stop or
+    /// observe any further, and holds no local process for it. Its stop then
+    /// closes unconfirmed at once (`StopResult::Quiesced`) instead of after
+    /// the cleanup window. Never a proof that the remote work stopped.
+    pub fn remote_unknowable(&self) {
+        if let Ok(mut state) = self.control.state.lock() {
+            state.remote_unknowable = true;
+        }
+    }
     pub fn quiescent(&self) {
         if self.control.finish() {
             // A committed stop may already reject the late native end. The stop
@@ -221,6 +241,7 @@ impl<'a, T> CooperativeExecution<'a, T> {
                     phase: Phase::Prepared,
                     stopping: false,
                     unconfirmed_dependency: false,
+                    remote_unknowable: false,
                     progress: 0,
                 }),
                 changed: Notify::new(),
@@ -283,13 +304,6 @@ impl<'a, T: Send + 'a> ExecutionOperation<'a, T> for CooperativeExecution<'a, T>
         })
     }
 }
-fn unconfirmed() -> ExecutionStopError {
-    ExecutionStopError {
-        code: ErrorCode::DependencyUnavailable,
-        rejection: None,
-    }
-}
-
 /// Resource evidence for an owned nested invocation. Drop records uncertainty;
 /// it never manufactures native completion or cancels an independent Agent.
 pub struct OperationDependency {

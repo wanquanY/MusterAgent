@@ -54,13 +54,9 @@ impl DurableToolExecutor {
         let mut aborted = None;
         let result = self
             .observe_tool_transition(
-                attempt,
                 ObservedToolTransition {
                     telemetry,
-                    call: &call,
-                    material: &material,
-                    proposed,
-                    retry_contract: material.tool.manifest.retry_contract,
+                    invocation_id: proposed.invocation_id,
                 },
                 async {
                     match self
@@ -139,12 +135,17 @@ impl DurableToolExecutor {
                                 ErrorCode::DependencyUnavailable,
                                 "The original read result could not be recovered after observation of its worker ended. No value was returned; a new read requires current authorization.",
                             )?;
-                            let completed = self.journal.complete(
-                                attempt,
-                                durable.invocation.invocation_id,
-                                outcome.clone(),
-                                self.clock.now(),
-                            ).await.map_err(port_from_tool)?;
+                            let completed = self
+                                .journal
+                                .complete_with_meta(
+                                    attempt,
+                                    durable.invocation.invocation_id,
+                                    outcome.clone(),
+                                    self.clock.now(),
+                                    ToolTerminalMeta::new(ToolEndedBy::Takeover),
+                                )
+                                .await
+                                .map_err(port_from_tool)?;
                             self.message_for_outcome(call, material, &completed, &outcome).await
                         }),
                     )
@@ -161,6 +162,10 @@ impl DurableToolExecutor {
                                     "The previous Worker stopped after external execution began",
                                 )
                                 .expect("static reason"),
+                                ToolTerminalMeta::indeterminate(
+                                    ToolEndedBy::Takeover,
+                                    ToolUnknownCause::TakeoverAfterStart,
+                                ),
                             ),
                         ),
                     )
@@ -533,11 +538,12 @@ impl DurableToolExecutor {
             Box::pin(async {
                 let completed = self
                     .journal
-                    .complete(
+                    .complete_with_meta(
                         attempt,
                         durable.invocation.invocation_id,
                         outcome.clone(),
                         self.clock.now(),
+                        ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                     )
                     .await
                     .map_err(port_from_tool)?;
@@ -630,6 +636,12 @@ impl DurableToolExecutor {
             failed,
             origin,
         } = stopped;
+        let windows = material
+            .tool
+            .manifest
+            .execution_policy
+            .liveness()
+            .map(|policy| policy.windows());
         let failed = failed.or_else(|| match origin {
             ToolStopOrigin::Control => None,
             ToolStopOrigin::SupervisionFailure(code) => Some(Err(port(code, false))),
@@ -641,7 +653,8 @@ impl DurableToolExecutor {
                 )
                 .expect("static reason")
             };
-            let (reason, observed_error, diagnostic_result) = match failed {
+            let ended_by = ToolEndedBy::Stop;
+            let (reason, observed_error, diagnostic_result, unknown_cause) = match failed {
                 Some(Ok(DispatchedCapabilityOutcome::Provider(
                     CapabilityOutcome::Indeterminate {
                         reason,
@@ -649,12 +662,22 @@ impl DurableToolExecutor {
                         diagnostic_result,
                         ..
                     },
-                ))) => (reason, observed_error, diagnostic_result),
+                ))) => (
+                    reason,
+                    observed_error,
+                    diagnostic_result,
+                    ToolUnknownCause::ProviderUnknown,
+                ),
                 Some(Ok(DispatchedCapabilityOutcome::Provider(CapabilityOutcome::Failed {
                     error,
                     diagnostic_result,
                     ..
-                }))) => (unknown(), Some(error), diagnostic_result),
+                }))) => (
+                    unknown(),
+                    Some(error),
+                    diagnostic_result,
+                    ToolUnknownCause::StopUnconfirmed,
+                ),
                 Some(Err(error)) => (
                     unknown(),
                     Some(musteragent_runtime_contract::ErrorInfo {
@@ -669,8 +692,9 @@ impl DurableToolExecutor {
                         diagnostic_ref: None,
                     }),
                     None,
+                    ToolUnknownCause::StopUnconfirmed,
                 ),
-                _ => (unknown(), None, None),
+                _ => (unknown(), None, None, ToolUnknownCause::StopUnconfirmed),
             };
             return Ok(
                 match self
@@ -680,6 +704,7 @@ impl DurableToolExecutor {
                         reason,
                         observed_error,
                         diagnostic_result,
+                        ToolTerminalMeta::indeterminate(ended_by, unknown_cause),
                     )
                     .await
                 {
@@ -710,6 +735,12 @@ impl DurableToolExecutor {
             }
             _ => None,
         };
+        let provider_unknown = matches!(
+            &failed,
+            Some(Ok(DispatchedCapabilityOutcome::Provider(
+                CapabilityOutcome::Indeterminate { .. }
+            )))
+        );
         let terminal = if let Some(cause) = aborted {
             ToolTerminalOutcome::Cancelled(match cause {
                 CancellationCause::ParentCancelled => CancelReason::ParentCancelled,
@@ -735,14 +766,19 @@ impl DurableToolExecutor {
                     | StopReason::BusinessDeadlineExpired
                     | StopReason::PostExitDrainExpired
             ) {
+                // The stop is the cause; what the tool itself reported while
+                // stopping stays visible as evidence (execution-liveness §12.6).
+                let summary = observation::stop_summary(reason, windows);
+                let message = format!(
+                    "{summary} It was stopped. While stopping, the tool reported: {}",
+                    error.safe_message.as_str()
+                );
                 error.code = ErrorCode::DependencyTimeout;
                 error.category = error.code.category();
                 error.retryable = false;
-                error.safe_message =
-                    match safe_text("Tool stopped after its execution activity window expired") {
-                        Ok(message) => message,
-                        Err(error) => return Ok(Err(error)),
-                    };
+                error.safe_message = SafeDisplayText::bounded(&message).unwrap_or_else(|| {
+                    SafeDisplayText::new(summary).unwrap_or(error.safe_message)
+                });
             }
             ToolTerminalOutcome::Failed {
                 error,
@@ -820,25 +856,61 @@ impl DurableToolExecutor {
                         .and_then(|outcome| outcome.as_ref().err())
                         .map(|error| error.code),
                 ),
-                if matches!(origin, ToolStopOrigin::SupervisionFailure(_)) {
-                    "Tool observation failed and its original operation has stopped"
+                &if matches!(origin, ToolStopOrigin::SupervisionFailure(_)) {
+                    "Observing the tool failed, so it was stopped. It only reads, so nothing needs undoing.".to_owned()
                 } else if timeout {
-                    "Tool stopped after its execution activity window expired"
+                    format!(
+                        "{} It was stopped. It only reads, so nothing needs undoing.",
+                        observation::stop_summary(reason, windows)
+                    )
                 } else {
-                    "Tool execution failed and its original operation has stopped"
+                    let cause = failed
+                        .as_ref()
+                        .and_then(|outcome| outcome.as_ref().err())
+                        .map_or(String::new(), |error| format!(" ({})", error.code.as_str()));
+                    format!(
+                        "The tool failed{cause} and was stopped. It only reads, so nothing needs undoing."
+                    )
                 },
             ) {
                 Ok(value) => value,
                 Err(error) => return Ok(Err(error)),
             }
         };
+        let is_timeout = matches!(
+            reason,
+            StopReason::RequestTimedOut
+                | StopReason::StartupExpired
+                | StopReason::IdleExpired
+                | StopReason::BusinessDeadlineExpired
+                | StopReason::PostExitDrainExpired
+        );
+        let ended_by = if aborted.is_some() {
+            ToolEndedBy::Stop
+        } else if is_timeout {
+            ToolEndedBy::LivenessTimeout
+        } else {
+            ToolEndedBy::Stop
+        };
+        let terminal_meta = match &terminal {
+            ToolTerminalOutcome::Indeterminate { .. } => {
+                let unknown_cause = if provider_unknown {
+                    ToolUnknownCause::ProviderUnknown
+                } else {
+                    ToolUnknownCause::StopNonIdempotent
+                };
+                ToolTerminalMeta::indeterminate(ended_by, unknown_cause)
+            }
+            _ => ToolTerminalMeta::new(ended_by),
+        };
         let completed = match self
             .journal
-            .complete(
+            .complete_with_meta(
                 attempt,
                 durable.invocation.invocation_id,
                 terminal.clone(),
                 self.clock.now(),
+                terminal_meta,
             )
             .await
         {

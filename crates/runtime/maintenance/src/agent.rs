@@ -240,24 +240,27 @@ impl LoopPolicy for DreamAgentLoopPolicy {
         })
     }
 
-    fn before_tool(
-        &self,
-        call: &PlannedToolCall,
-        _context: &StepContext,
-    ) -> ApplicationFuture<'_, Result<ToolGate, LoopPortError>> {
-        let allowed = call.name.as_str() == DREAM_SUBMISSION_WIRE_NAME;
-        Box::pin(async move {
-            Ok(if allowed {
-                ToolGate::Allow {
-                    execution_mode: ToolExecutionMode::Sequential,
-                }
-            } else {
-                ToolGate::Block {
-                    code: ErrorCode::CapabilityUnavailable,
-                    retryable: false,
+    fn before_tools<'a>(
+        &'a self,
+        calls: &'a [PlannedToolCall],
+        _context: &'a StepContext,
+    ) -> ApplicationFuture<'a, Result<Vec<ToolGate>, LoopPortError>> {
+        let gates = calls
+            .iter()
+            .map(|call| {
+                if call.name.as_str() == DREAM_SUBMISSION_WIRE_NAME {
+                    ToolGate::Allow {
+                        execution_mode: ToolExecutionMode::Sequential,
+                    }
+                } else {
+                    ToolGate::Block {
+                        code: ErrorCode::CapabilityUnavailable,
+                        retryable: false,
+                    }
                 }
             })
-        })
+            .collect();
+        Box::pin(async move { Ok(gates) })
     }
 
     fn execute_activity_tool<'a>(

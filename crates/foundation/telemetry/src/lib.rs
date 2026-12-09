@@ -19,12 +19,13 @@ pub use events::TelemetryEventKind;
 pub use identity::{
     AttemptTelemetryContext, CommandOperation, CommandTelemetryContext, CommandTerminalOutcome,
     DataEdgeOperation, DataEdgeTelemetryContext, InvocationOperation, InvocationTelemetryContext,
-    LearningFailureStage, RunTelemetryContext, TelemetryOperation, TelemetryOutcome,
+    LearningFailureStage, ProjectedToolTerminalContext, RunTelemetryContext, TelemetryOperation,
+    TelemetryOutcome,
 };
 pub use machine::{
     AttemptTelemetry, CommandTelemetry, DataEdgeTelemetry, DbCommitTelemetry,
-    DbCommitTelemetryContext, InvocationTelemetry, RuntimeSpan, RuntimeSpanBackend,
-    RuntimeTelemetry,
+    DbCommitTelemetryContext, InvocationTelemetry, ProjectionTelemetry, RuntimeSpan,
+    RuntimeSpanBackend, RuntimeTelemetry,
 };
 pub use metrics::{
     DbCommitKind, DbTransactionPhase, DbTransactionResult, ErrorClass, MetricOperation,

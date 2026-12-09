@@ -1,7 +1,7 @@
 use super::*;
 use futures_util::FutureExt;
 use musteragent_execution_liveness::{
-    ExecutionActivitySink, ExecutionOperation, LivenessError, StopReason,
+    ExecutionActivitySink, ExecutionOperation, LivenessError, StopReason, StopResult,
 };
 use musteragent_runtime_capability::CooperativeExecution;
 use musteragent_runtime_contract::execution_liveness::ActivitySource;
@@ -97,7 +97,8 @@ fn process_exit_leaves_copy_and_final_commit_live_without_replaying_progress() {
             .stop(StopReason::ExecutionFailed)
             .now_or_never()
             .unwrap()
-            .is_ok()
+            .confirmation()
+            .is_some()
     );
 }
 
@@ -125,12 +126,12 @@ fn child_end_does_not_confirm_an_unsettled_dependency() {
     let control = operation.stop_control();
     assert_eq!(operation.execute(sink.clone()).now_or_never(), Some(true));
     assert!(!sink.ended.load(Ordering::SeqCst));
-    assert!(
+    assert_eq!(
         control
             .stop(StopReason::ExecutionFailed)
             .now_or_never()
-            .unwrap()
-            .is_err()
+            .unwrap(),
+        StopResult::Pending
     );
 }
 
@@ -170,6 +171,12 @@ fn a_committed_stop_rejects_late_child_progress_and_end() {
     tokio::pin!(stopping);
     assert!(stopping.as_mut().now_or_never().is_none());
     assert_eq!(execution.as_mut().now_or_never(), Some(true));
-    assert!(stopping.now_or_never().unwrap().is_ok());
+    assert!(
+        stopping
+            .now_or_never()
+            .unwrap()
+            .confirmation()
+            .is_some()
+    );
     assert_eq!(sink.cursor.load(Ordering::SeqCst), 1);
 }

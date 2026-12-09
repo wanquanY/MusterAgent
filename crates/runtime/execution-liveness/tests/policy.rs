@@ -444,7 +444,37 @@ fn cancellation_authority_loss_and_cleanup_are_never_renewed_by_output() {
             confirmed.phase(),
             Phase::Closed(Closure::StopConfirmed(expected))
         );
+        // A quiesced owner closes the same unconfirmed stop before the window.
+        let quiesced = rig.apply(&stopped.next, 41, Event::StopUnconfirmable);
+        assert_eq!(quiesced.action, Action::RecordUnconfirmedStop(expected));
+        assert_eq!(
+            quiesced.next.phase(),
+            Phase::Closed(Closure::StopUnconfirmed(expected))
+        );
     }
+}
+
+#[test]
+fn an_unconfirmable_stop_needs_a_committed_stop_and_never_confirms() {
+    let rig = Rig::new();
+    let running = rig.running();
+    assert_eq!(
+        running.reduce(rig.command(&running, 40, Event::StopUnconfirmable)),
+        Err(LivenessError::InvalidPhase)
+    );
+    let stopped = rig
+        .apply(&running, 40, Event::Stop(ControlStop::UserCancelled))
+        .next;
+    let closed = rig.apply(&stopped, 40, Event::StopUnconfirmable).next;
+    assert_eq!(
+        closed.phase(),
+        Phase::Closed(Closure::StopUnconfirmed(StopReason::UserCancelled))
+    );
+    assert_eq!(closed.next_due(), None);
+    assert_eq!(
+        closed.reduce(rig.command(&closed, 41, Event::StopConfirmed)),
+        Err(LivenessError::ScopeClosed)
+    );
 }
 
 #[test]

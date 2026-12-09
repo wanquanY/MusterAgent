@@ -165,19 +165,56 @@ fn atomic_commit_rejects_a_dispatch_result_that_differs_from_the_journal() {
     );
 }
 
-#[test]
-fn durable_success_keeps_materialization_failure_observable() {
+#[tokio::test]
+async fn durable_outcome_telemetry_and_materialization_errors_use_one_path() {
+    let message = Box::new(CanonicalMessage {
+        role: CanonicalRole::Tool,
+        content: vec![CanonicalContentPart::Text(
+            ModelText::new("warehouse catalog ok").expect("text"),
+        )],
+        tool_calls: Vec::new(),
+        tool_call_id: Some(ToolCallId::new("call-1").expect("call id")),
+        tool_name: Some(WireName::new("warehouse_catalog").expect("wire")),
+        reasoning: None,
+    });
     assert_eq!(
-        tool_telemetry_observation(ToolObservationReceipt::Durable {
-            receipt: DurableToolReceipt::Succeeded,
-            materialization_error: Some(ErrorCode::InternalInvariantViolated),
-        }),
-        ToolTelemetryObservation {
-            outcome: TelemetryOutcome::Success,
-            error: None,
-            materialization_error: Some(ErrorCode::InternalInvariantViolated),
-        }
+        durable_tool_outcome_telemetry(&Ok(ToolExecutionOutcome::Completed {
+            message: message.clone(),
+            terminal: DurableToolCompletion::Succeeded,
+        })),
+        ToolDurableOutcomeTelemetry::Succeeded
     );
+    assert_eq!(
+        durable_tool_outcome_telemetry(&Ok(ToolExecutionOutcome::Completed {
+            message: message.clone(),
+            terminal: DurableToolCompletion::Failed {
+                code: ErrorCode::PolicyDenied,
+            },
+        })),
+        ToolDurableOutcomeTelemetry::Failed(ErrorCode::PolicyDenied)
+    );
+    assert_eq!(
+        durable_tool_outcome_telemetry(&Ok(ToolExecutionOutcome::Completed {
+            message: message.clone(),
+            terminal: DurableToolCompletion::Cancelled,
+        })),
+        ToolDurableOutcomeTelemetry::Cancelled
+    );
+    assert_eq!(
+        durable_tool_outcome_telemetry(&Ok(ToolExecutionOutcome::Completed {
+            message,
+            terminal: DurableToolCompletion::Indeterminate,
+        })),
+        ToolDurableOutcomeTelemetry::Indeterminate(None)
+    );
+    let captured = MATERIALIZATION_ERROR
+        .scope(std::cell::Cell::new(None), async {
+            record_materialization_error(ErrorCode::ContentIntegrityFailed);
+            record_materialization_error(ErrorCode::InternalInvariantViolated);
+            MATERIALIZATION_ERROR.with(std::cell::Cell::get)
+        })
+        .await;
+    assert_eq!(captured, Some(ErrorCode::ContentIntegrityFailed));
 }
 
 fn committed_result(bytes: &[u8]) -> CapabilityResult {

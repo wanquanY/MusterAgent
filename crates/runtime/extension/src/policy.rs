@@ -1,4 +1,4 @@
-//! LoopPolicy decorator: owns ordered intervention facts, views and loop detection.
+//! LoopPolicy decorator: owns ordered intervention facts and views.
 use crate::*;
 use musteragent_context::{ContextPlanError, ContextPlanInput, ContextPlanProfile, ModelIteration};
 use musteragent_identity::{InteractionId, ToolCallId, VersionedKey};
@@ -76,9 +76,6 @@ impl ExtensionLoopPolicy {
         }
         Ok(())
     }
-    async fn stopped(&self) -> Result<bool, ExtensionError> {
-        Ok(self.host.journal.select(&self.context, FactQuery::LoopState).await?.iter().any(|f| matches!(&f.fact, ExtensionFact::LoopDetected { detection } if detection.level != LoopLevel::Warning)))
-    }
     async fn prepare(&self, mut call: PlannedToolCall) -> Result<PlannedToolCall, ExtensionError> {
         let facts = self.call_facts(&call).await?;
         if facts
@@ -86,9 +83,6 @@ impl ExtensionLoopPolicy {
             .any(|f| matches!(&f.fact, ExtensionFact::ToolDenied { .. }))
         {
             return Err(ExtensionError::Unavailable("tool_denied".into()));
-        }
-        if self.stopped().await? {
-            return Err(ExtensionError::Unavailable("tool_loop_stopped".into()));
         }
         if self
             .host
@@ -184,96 +178,7 @@ impl ExtensionLoopPolicy {
         if denied {
             return Err(ExtensionError::Unavailable("tool_denied".into()));
         }
-        self.detect(Some(&call), true).await?;
         Ok(call)
-    }
-    async fn detect(
-        &self,
-        current: Option<&PlannedToolCall>,
-        enforce: bool,
-    ) -> Result<(), ExtensionError> {
-        let mut history = self
-            .host
-            .ports
-            .history
-            .recent(
-                &self.context,
-                current.map(|c| c.call_id.as_str()),
-                self.host.detection.history,
-                &self.host.detection.poll_tools,
-            )
-            .await?;
-        let facts = self
-            .host
-            .journal
-            .select(
-                &self.context,
-                FactQuery::Calls(
-                    history
-                        .iter()
-                        .map(|entry| entry.call.call_id.clone())
-                        .collect(),
-                ),
-            )
-            .await?;
-        // Only the final replacement is needed for each historical invocation.
-        let mut replacements = std::collections::BTreeMap::new();
-        for fact in facts {
-            if let ExtensionFact::ArgumentsRewritten {
-                call_id,
-                after,
-                content,
-                ..
-            } = fact.fact
-            {
-                replacements.insert(call_id, (after, content));
-            }
-        }
-        for entry in &mut history {
-            if let Some((after, content)) = replacements.get(&entry.call.call_id) {
-                entry.call.arguments = content
-                    .read(self.host.ports.content.as_ref(), &self.context, after)
-                    .await?;
-            }
-        }
-        if let Some(call) = current {
-            if let Some(entry) = history
-                .iter_mut()
-                .find(|entry| entry.call.call_id == call.call_id.as_str())
-            {
-                entry.call.arguments = canonical_arguments(&call.arguments);
-            } else {
-                history.push(ToolHistoryEntry {
-                    call: ToolSample {
-                        call_id: call.call_id.as_str().into(),
-                        tool: call.name.as_str().into(),
-                        arguments: canonical_arguments(&call.arguments),
-                    },
-                    result: None,
-                });
-            }
-        }
-        let mut stopped = false;
-        for detection in self.host.detection.detect(&history) {
-            stopped |= detection.level != LoopLevel::Warning;
-            let key = format!(
-                "loop:{}:{:?}:{:?}:{}",
-                detection.call_id, detection.pattern, detection.level, detection.count
-            );
-            self.host
-                .journal
-                .append(
-                    &self.context,
-                    &key,
-                    ExtensionFact::LoopDetected { detection },
-                )
-                .await?;
-        }
-        if enforce && stopped {
-            Err(ExtensionError::Unavailable("tool_loop_stopped".into()))
-        } else {
-            Ok(())
-        }
     }
     async fn observed(
         &self,
@@ -294,8 +199,7 @@ impl ExtensionLoopPolicy {
                 )
                 .await?;
         }
-        // Only committed kernel results participate in no-progress detection.
-        self.detect(None, false).await
+        Ok(())
     }
 }
 macro_rules! forward {
@@ -332,13 +236,7 @@ impl LoopPolicy for ExtensionLoopPolicy {
         let context = context.clone();
         Box::pin(async move {
             self.check(&context.attempt)?;
-            let base = self.inner.gate(&context).await?;
-            if self.stopped().await.map_err(port_error)? {
-                return Ok(GateVerdict::TerminalFailure {
-                    code: ErrorCode::PolicyDenied,
-                });
-            }
-            Ok(base)
+            self.inner.gate(&context).await
         })
     }
     fn transform_context(
@@ -481,18 +379,17 @@ impl LoopPolicy for ExtensionLoopPolicy {
             self.inner
                 .tool_result_committed(&call, &outcome, &context)
                 .await?;
-            self.observed(&call, &outcome).await.map_err(port_error)?;
-            if self.stopped().await.map_err(port_error)? {
-                Err(port_error(ExtensionError::Unavailable(
-                    "tool_loop_stopped".into(),
-                )))
-            } else {
-                Ok(())
-            }
+            self.observed(&call, &outcome).await.map_err(port_error)
         })
     }
     forward!(context_compaction_policy_ref(attempt:&AttemptContext)->Result<Option<VersionedKey>,LoopPortError>);
-    forward!(before_tool(call:&PlannedToolCall,context:&StepContext)->Result<ToolGate,LoopPortError>);
+    fn before_tools<'a>(
+        &'a self,
+        calls: &'a [PlannedToolCall],
+        context: &'a StepContext,
+    ) -> ApplicationFuture<'a, Result<Vec<ToolGate>, LoopPortError>> {
+        self.inner.before_tools(calls, context)
+    }
     forward!(request_tool_approval(attempt:&AttemptContext,request:musteragent_approval::ApprovalRequest)->Result<InteractionId,LoopPortError>);
     forward!(should_stop(turn:TurnSummary,context:&StepContext)->Result<bool,LoopPortError>);
     forward!(prepare_next_turn(turn:TurnSummary,context:&StepContext)->Result<NextTurnDecision,LoopPortError>);

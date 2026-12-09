@@ -118,7 +118,6 @@ async fn lifecycle_services_and_subagents_run_in_registration_order() {
     let fixture = Fixture::with_ports(
         registry,
         vec![assistant()],
-        Default::default(),
         "Hello",
         context(),
         Some(spawner.clone()),
@@ -209,7 +208,7 @@ async fn service_start_failure_rolls_back_and_stop_failure_is_visible() {
             )
             .expect("valid fixture and successful tested operation");
     }
-    let fixture = Fixture::new(registry, vec![assistant()], Default::default(), "Hello");
+    let fixture = Fixture::new(registry, vec![assistant()], "Hello");
     assert!(matches!(
         fixture.host.start_services(&fixture.context).await,
         Err(ExtensionError::Hook(_))
@@ -247,7 +246,7 @@ async fn service_start_failure_rolls_back_and_stop_failure_is_visible() {
             )
             .expect("valid fixture and successful tested operation");
     }
-    let fixture = Fixture::new(registry, vec![assistant()], Default::default(), "Hello");
+    let fixture = Fixture::new(registry, vec![assistant()], "Hello");
     fixture
         .host
         .start_services(&fixture.context)
@@ -365,7 +364,6 @@ async fn fault(hook: Hook, panic: bool, continues: bool) {
             tool_events("one", "probe", serde_json::json!({})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     let report = fixture.run().await;
@@ -508,7 +506,7 @@ async fn cancellation_still_notifies_agent_end() {
             serde_json::json!({}),
         )
         .expect("valid fixture and successful tested operation");
-    let fixture = Fixture::new(registry, vec![], Default::default(), "Hello");
+    let fixture = Fixture::new(registry, vec![], "Hello");
     let supervisor = InvocationSupervisor::new();
     supervisor.cancel();
     let report = fixture
@@ -561,7 +559,6 @@ async fn committed_outbox_subscription_is_ordered_scoped_and_does_not_recurse() 
             tool_events("one", "probe", serde_json::json!({})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     fixture.run().await;
@@ -633,7 +630,7 @@ async fn session_terminal_errors_are_recorded_and_later_observers_still_run() {
                 serde_json::json!({}),
             )
             .expect("valid fixture and successful tested operation");
-        let fixture = Fixture::new(registry, vec![assistant()], Default::default(), "Hello");
+        let fixture = Fixture::new(registry, vec![assistant()], "Hello");
         fixture.run().await;
         let event = match hook {
             Hook::SessionEnd => LifecycleEvent::SessionEnd,
@@ -686,7 +683,6 @@ async fn service_cleanup_continues_during_audit_outage_and_start_rolls_back() {
     let fixture = Fixture::new(
         ExtensionRegistry::default(),
         vec![assistant()],
-        Default::default(),
         "Hello",
     );
     let log = Arc::new(Mutex::new(vec![]));
@@ -728,7 +724,6 @@ async fn service_cleanup_continues_during_audit_outage_and_start_rolls_back() {
             state_root: fixture.context.workspace_dir.clone(),
             subagents: None,
         },
-        Default::default(),
     )
     .expect("host");
     host.start_services(&fixture.context).await.expect("start");

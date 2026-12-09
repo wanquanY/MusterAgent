@@ -41,15 +41,15 @@ use musteragent_policy::{ApprovalRequirement, Decision, RequiredContext};
 use musteragent_run::AttemptContext;
 use musteragent_runtime_capability::{
     ApprovalRequest, AuthorizationReceipt, AuthorizationReceiptQuery, CapabilityInvocation,
-    CapabilityOutcome, CapabilityResult, DurableToolInvocation, DurableToolObservation,
-    FencedToolInvocationJournal, InteractionResolution, InvocationAuthorization, RuntimeClock,
-    ToolExecutionMaterial, ToolExecutionMaterialSource, ToolExecutionPortError, ToolExecutionStart,
-    ToolStartMode, ToolTerminalOutcome, active_pinned_model, authorize_invocation,
-    pinned_model_supports_vision,
+    CapabilityOutcome, CapabilityResult, DurableToolInvocation, FencedToolInvocationJournal,
+    InteractionResolution, InvocationAuthorization, RuntimeClock, ToolExecutionMaterial,
+    ToolExecutionMaterialSource, ToolExecutionStart, ToolStartMode, ToolTerminalOutcome,
+    active_pinned_model, authorize_invocation, pinned_model_supports_vision,
 };
 use musteragent_runtime_content::{ContentStore, ContentStoreError, PutContent, verify_content};
 use musteragent_runtime_contract::{
-    ApplicationFuture, CancelReason, ErrorCode, OpaqueExternalRef, TraceContext,
+    ApplicationFuture, CancelReason, ErrorCode, OpaqueExternalRef, ToolDurableOutcomeTelemetry,
+    ToolEndedBy, ToolTerminalMeta, ToolUnknownCause, TraceContext,
 };
 use musteragent_runtime_interaction::StructuredInteractionRequest;
 use musteragent_runtime_interaction::approval_prompt::{
@@ -79,12 +79,21 @@ struct ApprovalRequestPolicy {
     session_reusable: bool,
 }
 
+tokio::task_local! {
+    static MATERIALIZATION_ERROR: std::cell::Cell<Option<ErrorCode>>;
+}
+
+pub(super) fn record_materialization_error(code: ErrorCode) {
+    let _ = MATERIALIZATION_ERROR.try_with(|slot| {
+        if slot.get().is_none() {
+            slot.set(Some(code));
+        }
+    });
+}
+
 struct ObservedToolTransition<'a> {
     telemetry: Option<&'a AttemptTelemetryContext>,
-    call: &'a PlannedToolCall,
-    material: &'a ToolExecutionMaterial,
-    proposed: ToolInvocation,
-    retry_contract: ToolRetryContract,
+    invocation_id: InvocationId,
 }
 
 /// Supplies the active distributed trace rather than fabricating trace IDs in
@@ -341,7 +350,6 @@ impl DurableToolExecutor {
 
     async fn observe_tool_transition<F>(
         &self,
-        attempt: &AttemptContext,
         transition: ObservedToolTransition<'_>,
         future: F,
     ) -> Result<ToolExecutionOutcome, LoopPortError>
@@ -350,12 +358,8 @@ impl DurableToolExecutor {
     {
         let ObservedToolTransition {
             telemetry,
-            call,
-            material,
-            proposed,
-            retry_contract,
+            invocation_id,
         } = transition;
-        let invocation_id = proposed.invocation_id;
         let operation = InvocationOperation::Tool;
         let context = telemetry.map(|telemetry| InvocationTelemetryContext {
             attempt: telemetry.clone(),
@@ -365,68 +369,34 @@ impl DurableToolExecutor {
             (self.invocation_span)(operation, context)
         });
         let started_at = Instant::now();
-        let (mut result, durable) = span
-            .instrument(async {
+        let (result, materialization_error) = span
+            .instrument(MATERIALIZATION_ERROR.scope(std::cell::Cell::new(None), async {
                 let result = future.await;
                 self.wait_at_post_execution_barrier().await;
-                let observation = self
-                    .journal
-                    .load_observation(attempt, proposed, retry_contract);
-                let durable =
-                    if let Some(policy) = material.tool.manifest.execution_policy.liveness() {
-                        tokio::time::timeout(policy.windows().observation_request, observation)
-                            .await
-                            .unwrap_or(Err(ToolExecutionPortError {
-                                code: ErrorCode::DependencyUnavailable,
-                                retryable: true,
-                            }))
-                    } else {
-                        Err(ToolExecutionPortError {
-                            code: ErrorCode::RuntimeSnapshotInvalid,
-                            retryable: false,
-                        })
-                    };
-                (result, durable)
-            })
+                let mat_err = MATERIALIZATION_ERROR.with(std::cell::Cell::get);
+                (result, mat_err)
+            }))
             .await;
 
-        // A QueryBeforeRetry authority may atomically commit the terminal Tool
-        // result while the physical/reconciliation future is still returning
-        // its pre-commit waiting observation. Normalize to the durable terminal
-        // outcome before both telemetry and the Agent Loop observe the result.
-        // This keeps one authoritative completion state and ensures a failure
-        // to materialize that terminal result is reported as such rather than
-        // being hidden behind a successful durable receipt.
-        if matches!(
-            &result,
-            Ok(ToolExecutionOutcome::ReconciliationWaiting { .. })
-        ) && let Ok(observation) = &durable
-        {
-            let durable = observation.durable().clone();
-            if let Some(outcome) = durable.recorded_outcome.clone()
-                && !matches!(outcome, ToolTerminalOutcome::Indeterminate { .. })
-            {
-                result = self
-                    .message_for_outcome(call, material, &durable, &outcome)
-                    .await;
-            }
-        }
         // A prepared prompt is not a terminal Tool observation. The Loop has
         // not requested an Interaction or suspended this Attempt yet.
         if matches!(&result, Ok(ToolExecutionOutcome::ApprovalRequired { .. })) {
+            span.record_outcome(TelemetryOutcome::Waiting);
             return result;
         }
-        let telemetry_observation = durable_tool_telemetry_observation(&result, durable.as_ref());
-        let transition_record_id = durable
-            .as_ref()
-            .ok()
-            .map(|receipt| receipt.transition_record_id());
-        if let Some(transition_record_id) = transition_record_id {
-            span.record_observation_id(transition_record_id);
-        }
-        let telemetry_outcome = telemetry_observation.outcome;
-        span.record_outcome(telemetry_outcome);
-        if let Some(error) = telemetry_observation.error {
+        let durable_telemetry = durable_tool_outcome_telemetry(&result);
+        let span_outcome = match durable_telemetry {
+            ToolDurableOutcomeTelemetry::Succeeded => TelemetryOutcome::Success,
+            ToolDurableOutcomeTelemetry::Failed(_) => TelemetryOutcome::Error,
+            ToolDurableOutcomeTelemetry::Cancelled => TelemetryOutcome::Cancelled,
+            ToolDurableOutcomeTelemetry::Indeterminate(_) => {
+                TelemetryOutcome::ExternalOutcomeUnknown
+            }
+            ToolDurableOutcomeTelemetry::Waiting => TelemetryOutcome::Waiting,
+        };
+        let span_error = durable_telemetry.error_code();
+        span.record_outcome(span_outcome);
+        if let Some(error) = span_error {
             span.record_error(ErrorClass::from_error_code(error));
         }
         if let Some(context) = context.as_ref() {
@@ -434,10 +404,10 @@ impl DurableToolExecutor {
                 (self.invocation_completion)(
                     operation,
                     context,
-                    telemetry_outcome,
-                    telemetry_observation.error,
-                    telemetry_observation.materialization_error,
-                    transition_record_id,
+                    span_outcome,
+                    span_error,
+                    materialization_error,
+                    None,
                     started_at.elapsed(),
                 );
             });
@@ -474,8 +444,9 @@ impl DurableToolExecutor {
         attempt: &AttemptContext,
         durable: DurableToolInvocation,
         reason: SafeDisplayText,
+        meta: ToolTerminalMeta,
     ) -> Result<DurableToolInvocation, LoopPortError> {
-        self.seal_unknown_with_evidence(attempt, durable, reason, None, None)
+        self.seal_unknown_with_evidence(attempt, durable, reason, None, None, meta)
             .await
     }
 
@@ -486,6 +457,7 @@ impl DurableToolExecutor {
         reason: SafeDisplayText,
         observed_error: Option<musteragent_runtime_contract::ErrorInfo>,
         diagnostic_result: Option<CapabilityResult>,
+        meta: ToolTerminalMeta,
     ) -> Result<DurableToolInvocation, LoopPortError> {
         let reconciliation_ref = durable
             .prebound_reconciliation_ref
@@ -499,11 +471,12 @@ impl DurableToolExecutor {
             diagnostic_result,
         };
         self.journal
-            .complete(
+            .complete_with_meta(
                 attempt,
                 durable.invocation.invocation_id,
                 outcome,
                 self.clock.now(),
+                meta,
             )
             .await
             .map_err(port_from_tool)
@@ -868,29 +841,25 @@ impl ToolExecutor for DurableToolExecutor {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-struct ToolTelemetryObservation {
-    outcome: TelemetryOutcome,
-    error: Option<ErrorCode>,
-    materialization_error: Option<ErrorCode>,
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-enum DurableToolReceipt {
-    Succeeded,
-    Failed { code: ErrorCode },
-    Cancelled,
-    Waiting,
-    Indeterminate,
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-enum ToolObservationReceipt {
-    Durable {
-        receipt: DurableToolReceipt,
-        materialization_error: Option<ErrorCode>,
-    },
-    ExecutionError(ErrorCode),
+pub(super) fn durable_tool_outcome_telemetry(
+    result: &Result<ToolExecutionOutcome, LoopPortError>,
+) -> ToolDurableOutcomeTelemetry {
+    match result {
+        Ok(ToolExecutionOutcome::Completed { terminal, .. }) => match terminal {
+            DurableToolCompletion::Succeeded => ToolDurableOutcomeTelemetry::Succeeded,
+            DurableToolCompletion::Failed { code } => ToolDurableOutcomeTelemetry::Failed(*code),
+            DurableToolCompletion::Cancelled => ToolDurableOutcomeTelemetry::Cancelled,
+            DurableToolCompletion::Indeterminate => ToolDurableOutcomeTelemetry::Indeterminate(None),
+        },
+        Ok(
+            ToolExecutionOutcome::Waiting { .. }
+            | ToolExecutionOutcome::ApprovalRequired { .. }
+            | ToolExecutionOutcome::ReconciliationWaiting { .. }
+            | ToolExecutionOutcome::DelegationWaiting { .. }
+            | ToolExecutionOutcome::DelegationGroupWaiting { .. },
+        ) => ToolDurableOutcomeTelemetry::Waiting,
+        Err(error) => ToolDurableOutcomeTelemetry::Failed(error.code),
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -909,10 +878,8 @@ mod observation;
 mod readiness;
 mod rejection;
 mod support;
-mod telemetry;
 use support::*;
 pub use support::{interaction_id, metering_outbox_id, nested_invocation_id};
-use telemetry::*;
 
 mod dispatch_authorization;
 pub use dispatch_authorization::ToolDispatchAuthorizer;

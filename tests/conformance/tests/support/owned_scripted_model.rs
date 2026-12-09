@@ -1,12 +1,9 @@
 //! Owned execution for scripted providers. The script is dispatched only after
 //! the Home marker; cancellation cannot manufacture remote completion proof.
 use musteragent_execution_liveness::{
-    ExecutionStopConfirmation, ExecutionStopControl, ExecutionStopError,
-    StopReason as ExecutionStopReason,
+    ExecutionStopConfirmation, ExecutionStopControl, StopReason as ExecutionStopReason, StopResult,
 };
-use musteragent_runtime_contract::{
-    ApplicationFuture, ErrorCode, execution_liveness::ExecutionBinding,
-};
+use musteragent_runtime_contract::{ApplicationFuture, execution_liveness::ExecutionBinding};
 use musteragent_runtime_model::{
     CanonicalModelRequest, ModelEventStream, ModelExecution, ModelProvider, ModelStreamEvent,
     ProviderError,
@@ -32,21 +29,15 @@ impl ExecutionStopControl for Control {
     fn binding(&self) -> ExecutionBinding {
         self.binding
     }
-    fn stop(
-        &self,
-        _: ExecutionStopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
+    fn stop(&self, _: ExecutionStopReason) -> ApplicationFuture<'_, StopResult> {
         self.cancelled.store(true, Ordering::SeqCst);
         Box::pin(async move {
             if !self.dispatched.load(Ordering::SeqCst) || self.terminal.load(Ordering::SeqCst) {
-                Ok(ExecutionStopConfirmation {
+                StopResult::Confirmed(ExecutionStopConfirmation {
                     binding: self.binding,
                 })
             } else {
-                Err(ExecutionStopError {
-                    code: ErrorCode::DependencyUnavailable,
-                    rejection: None,
-                })
+                StopResult::Quiesced
             }
         })
     }

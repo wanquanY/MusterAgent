@@ -1,12 +1,14 @@
 //! Drives the shared reducer inside an existing tracked invocation task. This
-//! crate creates no task, scheduler, lease, public status, or replacement Run.
+//! crate creates no scheduler, lease, public status, or replacement Run, and
+//! no task of its own: the one cleanup that outlives its reactor (a pending
+//! owner's window) runs on the composition's [`CleanupTasks`].
 #![forbid(unsafe_code)]
 use futures_util::FutureExt;
 use musteragent_execution_liveness::{
     Closure, ControlStop, Event, ExecutionActivitySource, ExecutionRecord,
     ExecutionStopConfirmation, ExecutionStopControl, FencedExecutionLivenessJournal, LivenessError,
     LivenessHomeClock, LivenessJournalError, LocalInstant, Phase, RecordMutation, RecordTransition,
-    StopReason,
+    StopReason, StopResult,
 };
 use musteragent_run::AttemptContext;
 use musteragent_runtime_contract::ErrorCode;
@@ -14,6 +16,8 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 mod boundary;
 mod cleanup;
+mod cleanup_tasks;
+pub use cleanup_tasks::{CleanupTasks, DueCleanup, DueCleanupError, close_due_after_terminal};
 mod emergency;
 mod home;
 mod host_fence;
@@ -34,6 +38,10 @@ pub enum ExecutionSupervisionOutcome<T> {
     /// The original owner's future returned. T retains its original business
     /// result/receipt semantics; this wrapper does not manufacture success.
     Boundary(T),
+    /// The stop committed and `closure` is how the record closes. `record`
+    /// is still Stopping when a pending owner's window was handed to the
+    /// composition's [`CleanupTasks`]: it then closes as `closure` when that
+    /// window ends, after the Run's terminal.
     Stopped {
         closure: Closure,
         record: ExecutionRecord,
@@ -105,6 +113,9 @@ pub struct ExecutionReactor {
     source: Box<dyn ExecutionActivitySource>,
     control: Arc<dyn ExecutionStopControl>,
     host_fence: Option<Arc<dyn HostExecutionFence>>,
+    /// Where a pending owner's cleanup window runs on; without a set the
+    /// reactor waits that window itself.
+    cleanup_tasks: Option<CleanupTasks>,
 }
 impl ExecutionReactor {
     /// The record must come from the original dispatch transaction or fenced
@@ -137,11 +148,20 @@ impl ExecutionReactor {
             source,
             control,
             host_fence: None,
+            cleanup_tasks: None,
         })
     }
 
     pub(crate) fn with_host_fence(mut self, fence: Option<Arc<dyn HostExecutionFence>>) -> Self {
         self.host_fence = fence;
+        self
+    }
+
+    /// Hands a pending owner's cleanup window to `tasks` instead of waiting
+    /// it ([`CleanupTasks`]).
+    #[must_use]
+    pub fn with_cleanup_tasks(mut self, tasks: Option<CleanupTasks>) -> Self {
+        self.cleanup_tasks = tasks;
         self
     }
 

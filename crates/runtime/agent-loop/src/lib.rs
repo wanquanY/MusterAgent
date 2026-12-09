@@ -13,8 +13,9 @@ mod engine_support;
 mod execution_context;
 pub use compaction_command::AgentCompactionCommand;
 pub use musteragent_execution_supervision::{
-    ExecutionBoundary, ExecutionReactor, ExecutionSupervision, ExecutionSupervisionError,
-    ExecutionSupervisionFailure, ExecutionSupervisionOutcome, close_unobserved_execution,
+    CleanupTasks, DueCleanup, DueCleanupError, ExecutionBoundary, ExecutionReactor,
+    ExecutionSupervision, ExecutionSupervisionError, ExecutionSupervisionFailure,
+    ExecutionSupervisionOutcome, close_due_after_terminal, close_unobserved_execution,
 };
 mod journal_command;
 pub use execution_context::{AgentContextCommand, AgentContextReply};
@@ -26,6 +27,7 @@ mod recovery_budget;
 mod retry_schedule;
 mod state;
 mod supervisor;
+mod tool_progress;
 mod tool_recovery;
 
 pub use context_recovery::{
@@ -66,6 +68,9 @@ pub use state::{
 pub use supervisor::{
     CancellationCause, InvocationAborted, InvocationSupervisor, LeaseConfirmation,
     RuntimeTaskSupervisor, RuntimeTaskSupervisorError,
+};
+pub use tool_progress::{
+    PROGRESS_WINDOW_CALLS, ToolObservation, ToolProgressHistory, UNCHANGED_STEP_LIMIT,
 };
 pub use tool_recovery::{
     REPEATED_TOOL_FAILURE_LIMIT, ToolRecoveryHistory, ToolRecoveryOutcome, ToolRecoveryStop,

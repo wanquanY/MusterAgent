@@ -53,6 +53,10 @@ pub enum ErrorCode {
     /// The provider stopped without a qualified native public delivery after
     /// the admission-sealed recovery budget. No response body was parsed.
     PublicDeliveryMissing,
+    /// The Agent repeated the same Tool call with the same arguments and got
+    /// the same result several times in a row, with no new input between:
+    /// the Run pauses for the person instead of spending more model calls.
+    AgentNoProgress,
     ModelRequestRejected,
     ToolNotExposed,
     CapabilityUnavailable,
@@ -120,6 +124,7 @@ impl ErrorCode {
             Self::ModelRouteUnavailable => "model_route_unavailable",
             Self::ModelResponseInvalid => "model_response_invalid",
             Self::PublicDeliveryMissing => "public_delivery_missing",
+            Self::AgentNoProgress => "agent_no_progress",
             Self::ModelRequestRejected => "model_request_rejected",
             Self::ToolNotExposed => "tool_not_exposed",
             Self::CapabilityUnavailable => "capability_unavailable",
@@ -181,6 +186,7 @@ impl ErrorCode {
             Self::ModelRouteUnavailable,
             Self::ModelResponseInvalid,
             Self::PublicDeliveryMissing,
+            Self::AgentNoProgress,
             Self::ModelRequestRejected,
             Self::ToolNotExposed,
             Self::CapabilityUnavailable,
@@ -263,9 +269,10 @@ impl ErrorCode {
             | Self::ResourceNodeNotFound
             | Self::ResourceParentNotFound
             | Self::MemoryNotFound => ErrorCategory::NotFound,
-            Self::PolicyDenied | Self::ModelNotEntitled | Self::NativePermissionReduced => {
-                ErrorCategory::Policy
-            }
+            Self::PolicyDenied
+            | Self::ModelNotEntitled
+            | Self::NativePermissionReduced
+            | Self::AgentNoProgress => ErrorCategory::Policy,
             Self::QuotaExceeded | Self::CreditsExhausted | Self::ModelPaymentRequired => {
                 ErrorCategory::Quota
             }
@@ -308,6 +315,7 @@ mod tests {
             ErrorCode::ModelRouteUnavailable,
             ErrorCode::ModelResponseInvalid,
             ErrorCode::PublicDeliveryMissing,
+            ErrorCode::AgentNoProgress,
             ErrorCode::ModelRequestRejected,
             ErrorCode::ToolNotExposed,
             ErrorCode::CapabilityUnavailable,

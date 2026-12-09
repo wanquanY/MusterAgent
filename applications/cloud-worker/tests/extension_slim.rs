@@ -5,7 +5,7 @@ use musteragent_identity::*;
 use musteragent_loop::*;
 use musteragent_postgres::*;
 use musteragent_run::AttemptContext;
-use musteragent_runtime_content::{ContentStore, PutContent, RecordingContentStore};
+use musteragent_runtime_content::{ContentStore, PutContent};
 use musteragent_runtime_contract::{ApplicationFuture, ErrorCode};
 use musteragent_runtime_model::*;
 use musteragent_testkit::IsolatedPostgres;
@@ -74,11 +74,11 @@ impl LoopPolicy for RecordingPolicy {
     fn gate(&self, _: &StepContext) -> ApplicationFuture<'_, Result<GateVerdict, LoopPortError>> {
         unavailable()
     }
-    fn before_tool(
-        &self,
-        _: &PlannedToolCall,
-        _: &StepContext,
-    ) -> ApplicationFuture<'_, Result<ToolGate, LoopPortError>> {
+    fn before_tools<'a>(
+        &'a self,
+        _: &'a [PlannedToolCall],
+        _: &'a StepContext,
+    ) -> ApplicationFuture<'a, Result<Vec<ToolGate>, LoopPortError>> {
         unavailable()
     }
     fn after_tool(
@@ -177,7 +177,6 @@ fn host(
     pool: &sqlx::PgPool,
     content: Arc<dyn ContentStore>,
     registry: ExtensionRegistry,
-    detection: LoopDetectionConfig,
 ) -> Arc<ExtensionHost> {
     ExtensionHost::new(
         registry,
@@ -185,13 +184,9 @@ fn host(
         RuntimePorts {
             state_root: PathBuf::from("/tmp/extension-slim"),
             subagents: None,
-            history: Arc::new(PostgresExtensionToolHistory::new(
-                pool.clone(),
-                content.clone(),
-            )),
+            history: Arc::new(PostgresExtensionToolHistory::new(pool.clone())),
             content,
         },
-        detection,
     )
     .expect("host")
 }
@@ -248,7 +243,6 @@ async fn postgres_untouched_rewrite_deny_restart_and_indexed_reads() {
             &pool,
             content.clone(),
             registry(0, false, visits.clone()),
-            Default::default(),
         ),
         scope.clone(),
     )
@@ -324,7 +318,6 @@ async fn postgres_untouched_rewrite_deny_restart_and_indexed_reads() {
                 &pool,
                 content.clone(),
                 registry(1, deny, visits.clone()),
-                Default::default(),
             ),
             scope.clone(),
         )
@@ -388,7 +381,6 @@ async fn postgres_untouched_rewrite_deny_restart_and_indexed_reads() {
                 &pool,
                 fresh_content,
                 registry(3, deny, visits.clone()),
-                Default::default(),
             ),
             scope.clone(),
         )
@@ -457,157 +449,5 @@ async fn postgres_untouched_rewrite_deny_restart_and_indexed_reads() {
         }
         assert!(inspected && encoded.contains("Index"), "{encoded}");
         assert_eq!(plan[0]["Plan"]["Actual Rows"], 1);
-    }
-}
-
-async fn seed_history(
-    pool: &sqlx::PgPool,
-    content: &dyn ContentStore,
-    scope: &ExtensionContext,
-    pattern: LoopPattern,
-) {
-    let request = content
-        .put(PutContent {
-            tenant_id: scope.run.tenant_id,
-            media_type: MediaType::new("application/json").expect("type"),
-            bytes: b"{}".to_vec(),
-        })
-        .await
-        .expect("request");
-    let invocation = InvocationId::generate();
-    sqlx::query("INSERT INTO runtime.model_invocations(invocation_id,tenant_id,conversation_id,run_id,attempt_id,purpose,route_role,status,model_route_ref,credential_grant_ref,idempotency_key,request_content_id,request_hash,started_at_ms,started_conversation_seq) VALUES($1,$2,$3,$4,$5,1,0,2,'fixture.route@1','fixture-grant',$6,$7,$8,1000,1)")
-        .bind(invocation.into_uuid()).bind(scope.run.tenant_id.into_uuid()).bind(scope.run.conversation_id.into_uuid()).bind(scope.run.run_id.into_uuid()).bind(scope.attempt.attempt_id.into_uuid()).bind(format!("fixture:{invocation}")).bind(request.content_id.into_uuid()).bind(request.sha256.into_bytes().as_slice()).execute(pool).await.expect("model record");
-    for i in 0..4 {
-        let name = if pattern == LoopPattern::KnownPollNoProgress {
-            "poll"
-        } else if pattern == LoopPattern::PingPong && i % 2 == 1 {
-            "other"
-        } else {
-            "probe"
-        };
-        // Results deliberately contain different call IDs; history compares only
-        // the original canonical content, as the real loop does.
-        let result = content.put(PutContent { tenant_id: scope.run.tenant_id, media_type: MediaType::new("application/vnd.musteragent.legacy.tool-result+json").expect("type"), bytes: serde_json::to_vec(&serde_json::json!({"tool_call_id":format!("c-{i}"),"content":[{"type":"text","text":"pending"}]})).expect("bytes") }).await.expect("result");
-        sqlx::query("INSERT INTO runtime.pending_tool_calls(run_id,invocation_id,tool_call_id,wire_name,arguments_json,ordinal,completed_at_ms,result_content_id,result_content_hash,result_content_bytes) VALUES($1,$2,$3,$4,'{}'::jsonb,$5,1000,$6,$7,$8)")
-            .bind(scope.run.run_id.into_uuid()).bind(invocation.into_uuid()).bind(format!("c-{i}")).bind(name).bind(i).bind(result.content_id.into_uuid()).bind(result.sha256.into_bytes().as_slice()).bind(result.byte_length as i64).execute(pool).await.expect("original tool record");
-    }
-}
-#[tokio::test]
-async fn postgres_fresh_history_owner_recovers_three_patterns_without_shadow_facts() {
-    let pg = IsolatedPostgres::start_with_pgvector()
-        .await
-        .expect("isolated pg");
-    let pool = pg.pool().await.expect("pool");
-    musteragent_conformance::migrate(&pool)
-        .await
-        .expect("migrate");
-    let content: Arc<dyn ContentStore> = Arc::new(PostgresContentStore::new(
-        pool.clone(),
-        Arc::new(musteragent_conformance::MemoryBlobs::default()),
-        running_loop::keyring(),
-    ));
-    for pattern in [
-        LoopPattern::GenericRepeat,
-        LoopPattern::PingPong,
-        LoopPattern::KnownPollNoProgress,
-    ] {
-        let (fixture, scope) = scope(&pool).await;
-        seed_history(&pool, content.as_ref(), &scope, pattern).await;
-        let mut config = LoopDetectionConfig {
-            generic_repeat: LoopThresholds {
-                warning: None,
-                critical: None,
-                circuit_breaker: None,
-            },
-            known_poll_no_progress: LoopThresholds {
-                warning: None,
-                critical: None,
-                circuit_breaker: None,
-            },
-            ping_pong: LoopThresholds {
-                warning: None,
-                critical: None,
-                circuit_breaker: None,
-            },
-            ..Default::default()
-        };
-        let thresholds = LoopThresholds {
-            warning: None,
-            critical: Some(4),
-            circuit_breaker: None,
-        };
-        match pattern {
-            LoopPattern::GenericRepeat => config.generic_repeat = thresholds,
-            LoopPattern::PingPong => config.ping_pong = thresholds,
-            LoopPattern::KnownPollNoProgress => {
-                config.known_poll_no_progress = thresholds;
-                config.poll_tools.insert("poll".into());
-            }
-        }
-        let recorded = Arc::new(RecordingContentStore::new(content.clone()));
-        let history = PostgresExtensionToolHistory::new(pool.clone(), recorded.clone());
-        let result_tools = config.poll_tools.clone();
-        let entries = history
-            .recent(&scope, Some("c-3"), 4, &result_tools)
-            .await
-            .expect("history");
-        assert_eq!(entries.len(), 4);
-        assert_eq!(
-            recorded.references().expect("read evidence").len(),
-            if pattern == LoopPattern::KnownPollNoProgress {
-                4
-            } else {
-                0
-            },
-            "argument-only detection must perform zero result content reads"
-        );
-        sqlx::query("INSERT INTO runtime.pending_tool_calls(run_id,invocation_id,tool_call_id,wire_name,arguments_json,ordinal) SELECT run_id,invocation_id,'future','probe','{}'::jsonb,10 FROM runtime.pending_tool_calls WHERE run_id=$1 LIMIT 1").bind(scope.run.run_id.into_uuid()).execute(&pool).await.expect("unprepared future call");
-        let admitted = history
-            .recent(&scope, None, 30, &result_tools)
-            .await
-            .expect("exclude future");
-        assert_eq!(admitted.len(), 4);
-        assert!(admitted.iter().all(|e| e.call.call_id != "future"));
-        assert_eq!(config.detect(&entries)[0].pattern, pattern);
-        assert_eq!(counts(&pool, &scope).await, (0, 0));
-        let inner = Arc::new(RecordingPolicy::default());
-        let policy = ExtensionLoopPolicy::new(
-            inner.clone(),
-            host(&pool, content.clone(), ExtensionRegistry::default(), config),
-            scope.clone(),
-        )
-        .expect("fresh policy");
-        assert!(
-            policy
-                .execute_tool(
-                    &scope.attempt,
-                    &running_loop::attempt_telemetry(fixture, &scope.attempt),
-                    call("c-3", &entries[3].call.tool)
-                )
-                .await
-                .is_err()
-        );
-        assert!(inner.0.lock().expect("executions").is_empty());
-        assert_eq!(counts(&pool, &scope).await, (1, 1));
-        let mut other_attempt = scope.clone();
-        other_attempt.attempt.attempt_id = AttemptId::generate();
-        assert!(
-            history
-                .recent(&other_attempt, None, 4, &result_tools)
-                .await
-                .expect("isolation")
-                .is_empty()
-        );
-        let bounded = history
-            .recent(&scope, Some("c-2"), 2, &result_tools)
-            .await
-            .expect("bounded history");
-        assert_eq!(
-            bounded
-                .iter()
-                .map(|e| e.call.call_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["c-1", "c-2"]
-        );
     }
 }

@@ -127,11 +127,12 @@ impl DurableToolExecutor {
                         )?;
                         let completed = self
                             .journal
-                            .complete(
+                            .complete_with_meta(
                                 attempt,
                                 durable.invocation.invocation_id,
                                 outcome.clone(),
                                 self.clock.now(),
+                                ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                             )
                             .await
                             .map_err(port_from_tool)?;

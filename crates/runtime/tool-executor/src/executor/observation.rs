@@ -38,36 +38,73 @@ impl ObservationFailure {
             Self::Execution(_) => ErrorCode::DependencyUnavailable,
         }
     }
-    fn message(self) -> &'static str {
-        match self {
+    /// What the supervisor observed, with the window that expired and its
+    /// length (execution-liveness §12.6). `windows` is the call's sealed
+    /// liveness policy; without it the window length is not stated.
+    pub(super) fn message(
+        self,
+        windows: Option<
+            musteragent_runtime_contract::execution_liveness::ExecutionLivenessWindows,
+        >,
+    ) -> String {
+        let stop = match self {
             Self::StoppedOutcomeUnknown(_) => {
-                "Tool execution ended but its result could not be confirmed"
+                "It was stopped; whether it changed anything before stopping is unknown."
             }
+            _ => "Whether it is still running or changed anything is unknown.",
+        };
+        let reason = match self {
             Self::Query(ErrorCode::DependencyTimeout) => {
-                "Tool status query timed out; the external result could not be confirmed"
+                return "Checking the tool's result timed out, so its external result could not be confirmed.".to_owned();
             }
-            Self::Query(_) => {
-                "Tool status query failed; the external result could not be confirmed"
+            Self::Query(code) => {
+                return format!(
+                    "Checking the tool's result failed ({}), so its external result could not be confirmed.",
+                    code.as_str()
+                );
             }
-            Self::Execution(StopReason::RequestTimedOut) => {
-                "Tool dependency request timed out; physical stop could not be confirmed"
-            }
-            Self::Execution(StopReason::StartupExpired) => {
-                "Tool startup timed out; physical stop could not be confirmed"
-            }
-            Self::Execution(StopReason::IdleExpired) => {
-                "Tool became unresponsive; physical stop could not be confirmed"
-            }
-            Self::Execution(StopReason::BusinessDeadlineExpired) => {
-                "Tool business deadline expired; physical stop could not be confirmed"
-            }
-            Self::Execution(StopReason::PostExitDrainExpired) => {
-                "Tool result cleanup timed out; physical stop could not be confirmed"
-            }
-            Self::Execution(_) => {
-                "Tool execution stopped being observed; its external outcome could not be confirmed"
-            }
+            Self::Execution(reason) | Self::StoppedOutcomeUnknown(reason) => reason,
+        };
+        format!("{} {stop}", stop_summary(reason, windows))
+    }
+}
+
+/// What a supervision stop observed, with the expired window and its length
+/// from the call's sealed policy (execution-liveness §12.6).
+pub(super) fn stop_summary(
+    reason: StopReason,
+    windows: Option<musteragent_runtime_contract::execution_liveness::ExecutionLivenessWindows>,
+) -> String {
+    let within = |pick: fn(
+        &musteragent_runtime_contract::execution_liveness::ExecutionLivenessWindows,
+    ) -> std::time::Duration| {
+        windows.map_or(String::new(), |windows| {
+            format!(" within {} s", pick(&windows).as_secs().max(1))
+        })
+    };
+    let silence = windows.map_or(String::new(), |windows| {
+        format!(" for {} s", windows.idle.as_secs().max(1))
+    });
+    match reason {
+        StopReason::StartupExpired => format!(
+            "The tool did not confirm it had started{} (startup window).",
+            within(|w| w.startup)
+        ),
+        StopReason::IdleExpired => format!(
+            "The tool stopped showing activity: no output or progress{silence} (idle window)."
+        ),
+        StopReason::BusinessDeadlineExpired => {
+            "The tool reached the deadline set for this task.".to_owned()
         }
+        StopReason::PostExitDrainExpired => format!(
+            "The tool finished, but handing over its result did not complete{} (result delivery window).",
+            within(|w| w.post_exit_drain)
+        ),
+        StopReason::RequestTimedOut => format!(
+            "A request the tool made did not get a response{}.",
+            within(|w| w.observation_request)
+        ),
+        _ => "The tool stopped being observed before its result was confirmed.".to_owned(),
     }
 }
 
@@ -84,7 +121,7 @@ fn failed_feedback(error: &musteragent_runtime_contract::ErrorInfo) -> serde_jso
     if !error.retryable {
         feedback["error"]["next_step"] = serde_json::Value::String(
             "Do not repeat this identical call. Use the message to change the arguments, \
-             or address the reported cause before continuing."
+             or change the environment first (for example create what is missing), then continue."
                 .to_owned(),
         );
     }
@@ -99,16 +136,17 @@ fn unknown_error_feedback(
     reason: &SafeDisplayText,
     observed: Option<&musteragent_runtime_contract::ErrorInfo>,
     failure: Option<ObservationFailure>,
+    windows: Option<musteragent_runtime_contract::execution_liveness::ExecutionLivenessWindows>,
 ) -> serde_json::Value {
     let (code, message) =
         if let Some(failure) = failure.filter(|failure| failure.is_execution_window_expiration()) {
-            (failure.code().as_str(), failure.message())
+            (failure.code().as_str(), failure.message(windows))
         } else if let Some(error) = observed {
-            (error.code.as_str(), error.safe_message.as_str())
+            (error.code.as_str(), error.safe_message.as_str().to_owned())
         } else {
             (
                 failure.map_or("tool_outcome_unknown", |failure| failure.code().as_str()),
-                reason.as_str(),
+                reason.as_str().to_owned(),
             )
         };
     serde_json::json!({ "code": code, "message": message, "retryable": false })
@@ -197,9 +235,32 @@ impl DurableToolExecutor {
         outcome: &ToolTerminalOutcome,
         failure: Option<ObservationFailure>,
     ) -> Result<ToolExecutionOutcome, LoopPortError> {
+        let result = self
+            .message_for_outcome_with_failure_inner(call, material, durable, outcome, failure)
+            .await;
+        if let Err(error) = &result {
+            record_materialization_error(error.code);
+        }
+        result
+    }
+
+    async fn message_for_outcome_with_failure_inner(
+        &self,
+        call: &PlannedToolCall,
+        material: &ToolExecutionMaterial,
+        durable: &DurableToolInvocation,
+        outcome: &ToolTerminalOutcome,
+        failure: Option<ObservationFailure>,
+    ) -> Result<ToolExecutionOutcome, LoopPortError> {
         if durable.recorded_outcome.as_ref() != Some(outcome) {
             return Err(port(ErrorCode::InternalInvariantViolated, false));
         }
+        let windows = material
+            .tool
+            .manifest
+            .execution_policy
+            .liveness()
+            .map(|policy| policy.windows());
         let authorized = match outcome {
             ToolTerminalOutcome::SucceededWithAuthorizedContent {
                 authorized_content, ..
@@ -244,7 +305,7 @@ impl DurableToolExecutor {
                 material,
                 serde_json::json!({
                     "ok": false,
-                    "error": unknown_error_feedback(reason, observed_error.as_ref(), failure),
+                    "error": unknown_error_feedback(reason, observed_error.as_ref(), failure, windows),
                     "observed_error": observed_error.as_ref().map(|error| serde_json::json!({
                         "code": error.code.as_str(),
                         "message": error.safe_message.as_str(),
@@ -254,7 +315,7 @@ impl DurableToolExecutor {
                     "tool_invocation_id": durable.invocation.invocation_id.to_string(),
                     "may_have_been_applied": durable.invocation.effect != musteragent_policy::Effect::Read,
                     "uncertainty_reason": reason.as_str(),
-                    "observation_failure": failure.map(ObservationFailure::message),
+                    "observation_failure": failure.map(|failure| failure.message(windows)),
                     "stop_confirmed": matches!(failure, Some(ObservationFailure::StoppedOutcomeUnknown(_))),
                     "guidance": "The external result could not be confirmed. Inspect the operation or its target before repeating an action that could have side effects; choose the next step using this observation."
                 }),
@@ -430,7 +491,7 @@ mod tests {
                 ObservationFailure::Execution(stop),
                 ObservationFailure::StoppedOutcomeUnknown(stop),
             ] {
-                let feedback = unknown_error_feedback(&reason, Some(&native), Some(failure));
+                let feedback = unknown_error_feedback(&reason, Some(&native), Some(failure), None);
                 assert_eq!(feedback["code"], "dependency_timeout");
                 assert_eq!(feedback["retryable"], false);
                 assert_ne!(feedback["message"], native.safe_message.as_str());
@@ -440,7 +501,7 @@ mod tests {
             ObservationFailure::Execution(StopReason::ExecutionFailed),
             ObservationFailure::Query(ErrorCode::DependencyTimeout),
         ] {
-            let feedback = unknown_error_feedback(&reason, Some(&native), Some(failure));
+            let feedback = unknown_error_feedback(&reason, Some(&native), Some(failure), None);
             assert_eq!(feedback["code"], "capability_unavailable");
             assert_eq!(feedback["message"], native.safe_message.as_str());
         }
@@ -467,5 +528,32 @@ mod tests {
             assert_eq!(error.code, ErrorCode::ContentIntegrityFailed);
             assert!(!error.retryable);
         }
+    }
+
+    #[test]
+    fn a_supervision_stop_names_the_window_and_its_length() {
+        let windows =
+            musteragent_runtime_contract::execution_liveness::ExecutionLivenessWindows::for_idle_window(
+                std::time::Duration::from_secs(60),
+            );
+        let idle = ObservationFailure::StoppedOutcomeUnknown(StopReason::IdleExpired)
+            .message(Some(windows));
+        assert_eq!(
+            idle,
+            "The tool stopped showing activity: no output or progress for 60 s (idle window). It was stopped; whether it changed anything before stopping is unknown."
+        );
+        let startup =
+            ObservationFailure::Execution(StopReason::StartupExpired).message(Some(windows));
+        assert!(
+            startup.starts_with(
+                "The tool did not confirm it had started within 60 s (startup window)."
+            )
+        );
+        assert!(startup.ends_with("Whether it is still running or changed anything is unknown."));
+        // Without the sealed policy the cause is still stated, only the length is not.
+        assert!(
+            stop_summary(StopReason::IdleExpired, None)
+                .ends_with("no output or progress (idle window).")
+        );
     }
 }

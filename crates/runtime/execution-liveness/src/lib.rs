@@ -19,16 +19,17 @@ mod record;
 mod recovery;
 mod reducer;
 mod state;
+mod terminal_cleanup;
 
 pub use checkpoint::{ActivityCursor, CheckpointParts, ExecutionCheckpoint};
 pub use clock::{ClockSample, LivenessHomeClock, LocalInstant};
-pub use control::{ExecutionStopConfirmation, ExecutionStopControl, ExecutionStopError};
+pub use control::{ExecutionStopConfirmation, ExecutionStopControl, StopResult};
 pub use evidence::{
     ActivityObservation, ExecutionAcceptance, ExecutionActivitySink, ObservationOrigin,
 };
 pub use journal::{
     DueExecutionScope, ExecutionAdmission, ExecutionLivenessDueIndex,
-    FencedExecutionLivenessJournal, LivenessJournalError, MAX_DUE_SCOPES,
+    FencedExecutionLivenessJournal, LivenessJournalError, MAX_DUE_SCOPES, TerminalCleanupDue,
 };
 pub use observations::{
     ActivitySpan, ExecutionActivityChannel, ExecutionActivityFactory, ExecutionActivitySource,
@@ -39,3 +40,4 @@ pub use record::{ExecutionRecord, RecordMutation, RecordTransition};
 pub use recovery::RecoveryTicket;
 pub use reducer::{Command, ControlStop, Event, LivenessError, Transition};
 pub use state::{Action, Closure, ExecutionLiveness, Phase, StopReason};
+pub use terminal_cleanup::TerminalCleanup;

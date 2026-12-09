@@ -830,6 +830,20 @@ pub trait FencedToolInvocationJournal: Send + Sync {
         outcome: crate::ToolTerminalOutcome,
         finished_at: UtcTimestamp,
     ) -> ApplicationFuture<'_, Result<DurableToolInvocation, ToolExecutionPortError>>;
+
+    /// Completes a Tool invocation with explicit closed telemetry attribution
+    /// (`ended_by` and `unknown_cause`). Production journals override this so
+    /// the single terminal append point records the exact cause.
+    fn complete_with_meta(
+        &self,
+        attempt: &AttemptContext,
+        invocation_id: InvocationId,
+        outcome: crate::ToolTerminalOutcome,
+        finished_at: UtcTimestamp,
+        _meta: musteragent_runtime_contract::ToolTerminalMeta,
+    ) -> ApplicationFuture<'_, Result<DurableToolInvocation, ToolExecutionPortError>> {
+        self.complete(attempt, invocation_id, outcome, finished_at)
+    }
 }
 
 impl ToolExecutionMaterial {

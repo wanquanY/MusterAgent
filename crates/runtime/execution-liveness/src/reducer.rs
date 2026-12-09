@@ -54,6 +54,10 @@ pub enum Event {
     TerminalObserved,
     /// Positive evidence that owned resources/the remote operation have stopped.
     StopConfirmed,
+    /// The owner quiesced its local work and dropped the transport; no stop
+    /// evidence can ever arrive (`StopResult::Quiesced`). Closes the stop as
+    /// `StopUnconfirmed` without waiting for the cleanup window.
+    StopUnconfirmable,
     CheckDue,
 }
 
@@ -106,6 +110,15 @@ impl ExecutionLiveness {
                 };
                 next.phase = Phase::Closed(Closure::StopConfirmed(reason));
                 Action::None
+            }
+            Event::StopUnconfirmable => {
+                let Phase::Stopping { reason, .. } = self.phase else {
+                    return Err(LivenessError::InvalidPhase);
+                };
+                // The same closure the cleanup window would reach: an
+                // unconfirmed stop stays unconfirmed, only sooner.
+                next.phase = Phase::Closed(Closure::StopUnconfirmed(reason));
+                Action::RecordUnconfirmedStop(reason)
             }
             Event::TerminalObserved => {
                 if matches!(self.phase, Phase::Stopping { .. }) {

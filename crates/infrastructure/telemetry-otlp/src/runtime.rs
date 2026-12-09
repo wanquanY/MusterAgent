@@ -6,7 +6,7 @@ use std::time::Duration;
 use musteragent_telemetry::machine::{MachineTelemetry, MachineTelemetryBackend};
 use musteragent_telemetry::{
     AttemptTelemetry, CommandTelemetry, DataEdgeTelemetry, DbCommitTelemetry, InvocationTelemetry,
-    MetricOperation, RuntimeTelemetry, TelemetryOutcome, TelemetrySignal,
+    MetricOperation, ProjectionTelemetry, RuntimeTelemetry, TelemetryOutcome, TelemetrySignal,
 };
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;
@@ -194,6 +194,11 @@ impl TelemetryRuntime {
     #[must_use]
     pub fn db_commit_telemetry(&self) -> DbCommitTelemetry {
         self.machine.db_commit()
+    }
+
+    #[must_use]
+    pub fn projection_telemetry(&self) -> ProjectionTelemetry {
+        self.machine.projection()
     }
 
     #[must_use]

@@ -33,9 +33,9 @@ fn step(f: &Fixture) -> StepContext {
 }
 #[tokio::test]
 async fn untouched_tool_has_zero_extension_appends_and_outbox_messages() {
-    let f = Fixture::new(registry(), vec![], Default::default(), "Hello");
+    let f = Fixture::new(registry(), vec![], "Hello");
     let policy = policy(&f, f.host.clone());
-    let call = super::loops::history_call("untouched", "probe", serde_json::json!({}));
+    let call = history_call("untouched", "probe", serde_json::json!({}));
     let result = policy
         .execute_tool(&f.context.attempt, &telemetry(&f.context), call.clone())
         .await
@@ -80,7 +80,6 @@ async fn memory_rewrite_replays_exact_content_without_inline_payloads() {
     let f = Fixture::new(
         register("original replacement"),
         vec![],
-        Default::default(),
         "Hello",
     );
     let request = MemoryRequest {
@@ -111,7 +110,6 @@ async fn memory_rewrite_replays_exact_content_without_inline_payloads() {
             state_root: f.context.workspace_dir.clone(),
             subagents: None,
         },
-        Default::default(),
     )
     .expect("fresh");
     let replay = fresh
@@ -139,29 +137,16 @@ impl ToolHistory for BarrierHistory {
         context: &'a ExtensionContext,
         call_id: &'a str,
     ) -> ApplicationFuture<'a, Result<bool, ExtensionError>> {
-        self.inner.requested(context, call_id)
-    }
-    fn recent<'a>(
-        &'a self,
-        context: &'a ExtensionContext,
-        through: Option<&'a str>,
-        limit: usize,
-        result_tools: &'a BTreeSet<String>,
-    ) -> ApplicationFuture<'a, Result<Vec<ToolHistoryEntry>, ExtensionError>> {
         Box::pin(async move {
-            if through.is_some() {
-                self.entered.fetch_add(1, Ordering::SeqCst);
-                self.barrier.wait().await;
-            }
-            self.inner
-                .recent(context, through, limit, result_tools)
-                .await
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            self.barrier.wait().await;
+            self.inner.requested(context, call_id).await
         })
     }
 }
 #[tokio::test]
 async fn distinct_calls_overlap_inside_prepare() {
-    let f = Fixture::new(registry(), vec![], Default::default(), "Hello");
+    let f = Fixture::new(registry(), vec![], "Hello");
     let history = Arc::new(BarrierHistory {
         inner: f.journal.clone(),
         barrier: tokio::sync::Barrier::new(2),
@@ -176,12 +161,11 @@ async fn distinct_calls_overlap_inside_prepare() {
             content: f.tools.content.clone(),
             history: history.clone(),
         },
-        Default::default(),
     )
     .expect("host");
     let policy = policy(&f, host);
-    let a = super::loops::history_call("a", "probe", serde_json::json!({"a":1}));
-    let b = super::loops::history_call("b", "probe", serde_json::json!({"b":2}));
+    let a = history_call("a", "probe", serde_json::json!({"a":1}));
+    let b = history_call("b", "probe", serde_json::json!({"b":2}));
     let telemetry = telemetry(&f.context);
     let results = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
@@ -256,11 +240,10 @@ async fn rewritten_arguments_and_denials_survive_fresh_host_and_journal() {
         let f = Fixture::new(
             rewriting(runs.clone(), false, deny),
             vec![],
-            Default::default(),
             "Hello",
         );
         let call =
-            super::loops::history_call("replay", "probe", serde_json::json!({"private":"raw"}));
+            history_call("replay", "probe", serde_json::json!({"private":"raw"}));
         let first = policy(&f, f.host.clone())
             .execute_tool(&f.context.attempt, &telemetry(&f.context), call.clone())
             .await;
@@ -283,7 +266,6 @@ async fn rewritten_arguments_and_denials_survive_fresh_host_and_journal() {
                 content: f.tools.content.clone(),
                 history: f.journal.clone(),
             },
-            Default::default(),
         )
         .expect("host");
         let replay = policy(&f, fresh_host)
@@ -341,7 +323,7 @@ impl LedgerStore for CountLedger {
 }
 #[tokio::test]
 async fn keyed_lookup_does_not_rescan_500_prior_facts() {
-    let f = Fixture::new(registry(), vec![], Default::default(), "Hello");
+    let f = Fixture::new(registry(), vec![], "Hello");
     let ledger = Arc::new(CountLedger {
         inner: f.ledger.clone(),
         loaded: AtomicUsize::new(0),
@@ -380,14 +362,13 @@ async fn keyed_lookup_does_not_rescan_500_prior_facts() {
             content: f.tools.content.clone(),
             history: f.journal.clone(),
         },
-        Default::default(),
     )
     .expect("host");
     policy(&f, host)
         .execute_tool(
             &f.context.attempt,
             &telemetry(&f.context),
-            super::loops::history_call("fresh", "probe", serde_json::json!({})),
+            history_call("fresh", "probe", serde_json::json!({})),
         )
         .await
         .expect("execute");
@@ -420,7 +401,6 @@ async fn unchanged_rewrite_context_and_headers_do_not_publish_facts() {
             tool_events("one", "probe", serde_json::json!({})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     assert!(matches!(
@@ -440,11 +420,10 @@ async fn same_call_preparations_reuse_one_rewrite() {
     let f = Fixture::new(
         rewriting(visits.clone(), false, false),
         vec![],
-        Default::default(),
         "Hello",
     );
     let policy = policy(&f, f.host.clone());
-    let call = super::loops::history_call("same", "probe", serde_json::json!({}));
+    let call = history_call("same", "probe", serde_json::json!({}));
     let telemetry = telemetry(&f.context);
     let (a, b) = tokio::join!(
         policy.execute_tool(&f.context.attempt, &telemetry, call.clone()),
@@ -455,36 +434,6 @@ async fn same_call_preparations_reuse_one_rewrite() {
     assert_eq!(visits.load(Ordering::SeqCst), 1);
     assert_eq!(f.facts().await.len(), 1);
     assert_eq!(lock(&f.tools.executions).len(), 1);
-}
-
-#[tokio::test]
-async fn future_unprepared_calls_do_not_enter_loop_history() {
-    let f = Fixture::new(registry(), vec![], Default::default(), "Hello");
-    for i in 0..30 {
-        lock(&f.journal.calls).push(super::loops::history_call(
-            &format!("planned-{i}"),
-            "probe",
-            serde_json::json!({}),
-        ));
-    }
-    let policy = policy(&f, f.host.clone());
-    let call = lock(&f.journal.calls)[0].clone();
-    let outcome = policy
-        .execute_tool(&f.context.attempt, &telemetry(&f.context), call.clone())
-        .await
-        .expect("first call");
-    policy
-        .tool_result_committed(&call, &outcome, &step(&f))
-        .await
-        .expect("unprepared siblings must not stop this call");
-    let history = f
-        .journal
-        .recent(&f.context, None, 30, &BTreeSet::new())
-        .await
-        .expect("history");
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].call.call_id, "planned-0");
-    assert!(f.facts().await.is_empty());
 }
 
 struct MutableAdmission(Arc<std::sync::atomic::AtomicBool>);
@@ -514,11 +463,11 @@ async fn duplicate_call_waits_for_original_kernel_admission_without_a_shadow_rec
             serde_json::json!({}),
         )
         .expect("register");
-    let f = Fixture::new(registry, vec![], Default::default(), "Hello");
+    let f = Fixture::new(registry, vec![], "Hello");
     let pause = Arc::new(executor::RequestPause::default());
     *lock(&f.tools.before_request) = Some(pause.clone());
     let policy = policy(&f, f.host.clone());
-    let call = super::loops::history_call("admission-gap", "probe", serde_json::json!({}));
+    let call = history_call("admission-gap", "probe", serde_json::json!({}));
     let telemetry = telemetry(&f.context);
     let original = policy.execute_tool(&f.context.attempt, &telemetry, call.clone());
     let duplicate = async {
@@ -556,8 +505,8 @@ async fn kernel_request_replays_admission_even_if_a_formerly_passive_hook_change
             .expect("register");
             r
         };
-        let f = Fixture::new(registry(), vec![], Default::default(), "Hello");
-        let call = super::loops::history_call("already-requested", "probe", serde_json::json!({}));
+        let f = Fixture::new(registry(), vec![], "Hello");
+        let call = history_call("already-requested", "probe", serde_json::json!({}));
         policy(&f, f.host.clone())
             .execute_tool(&f.context.attempt, &telemetry(&f.context), call.clone())
             .await
@@ -576,7 +525,6 @@ async fn kernel_request_replays_admission_even_if_a_formerly_passive_hook_change
                 state_root: f.context.workspace_dir.clone(),
                 subagents: None,
             },
-            Default::default(),
         )
         .expect("fresh");
         policy(&f, fresh)

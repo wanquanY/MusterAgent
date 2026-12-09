@@ -186,7 +186,6 @@ pub async fn run_worker(
                 state_root: settings.extension_state_root.clone(),
                 workspace_root: settings.extension_workspace_root.clone(),
                 subagent_agents: settings.extension_subagent_agents.clone(),
-                loop_detection: musteragent_extension::LoopDetectionConfig::default(),
             },
             observer: Some(Arc::new(CloudWorkerRunnerObserver::new(
                 telemetry.metrics(),

@@ -7,13 +7,15 @@ use super::execution_liveness_support as support;
 use super::*;
 use musteragent_conformance::fixtures::liveness_admission as admission;
 use musteragent_execution_liveness::{
-    ControlStop, Event, FencedExecutionLivenessJournal as _, RecordMutation,
+    ControlStop, Event, FencedExecutionLivenessJournal as _, RecordMutation, TerminalCleanup,
+    TerminalCleanupDue as _,
 };
 use musteragent_postgres::PostgresFencedExecutionLivenessJournal;
 use musteragent_runtime_contract::execution_liveness::{
     ExecutionScope as LivenessScope, HeldResource,
 };
 use musteragent_wire::ProtobufSnapshotCodec;
+use std::num::NonZeroU16;
 
 /// What a Tool's record holds and whether it holds it Stopping.
 async fn held(pool: &sqlx::PgPool, call: &ToolInvocation) -> Option<(Option<Vec<u8>>, bool)> {
@@ -238,5 +240,113 @@ pub(super) async fn run() {
             false
         ))
     );
-    assert_eq!(held(&pool, &next).await, Some((Some(resource), true)));
+    assert_eq!(
+        held(&pool, &next).await,
+        Some((Some(resource.clone()), true))
+    );
+    closes_after_terminal(&pool, &liveness, &clock, owner, &next, &resource).await;
+}
+
+/// A record its Run's terminal left Stopping (§7.12): no Attempt owns the
+/// Run, so only the record's own closure releases the workspace, and only
+/// once the Run is terminal with no lease left. The closure writes the row
+/// alone: the terminal Run's sequence does not move.
+async fn closes_after_terminal(
+    pool: &sqlx::PgPool,
+    liveness: &PostgresFencedExecutionLivenessJournal,
+    clock: &support::ManualHomeClock,
+    owner: &AttemptContext,
+    call: &ToolInvocation,
+    resource: &[u8],
+) {
+    let scope = LivenessScope::Invocation(call.invocation_id);
+    let stopping = liveness
+        .load(owner, scope)
+        .await
+        .expect("read")
+        .expect("record");
+    let early = liveness
+        .close_after_terminal(&stopping, TerminalCleanup::StopUnconfirmable)
+        .await
+        .expect_err("an Attempt still owns the Run");
+    assert_eq!(early.code, ErrorCode::AttemptLeaseStale);
+    assert!(
+        liveness
+            .terminal_cleanup_due(UtcTimestamp::from_unix_millis(i64::MAX), NonZeroU16::MIN)
+            .await
+            .expect("due")
+            .is_empty(),
+        "a Running Run's record is its Attempt's to close"
+    );
+    sqlx::query("DELETE FROM runtime.leases WHERE run_id = $1")
+        .bind(owner.run_id.into_uuid())
+        .execute(pool)
+        .await
+        .expect("lease released");
+    sqlx::query("UPDATE runtime.runs SET status = 7, finished_at_ms = 1 WHERE run_id = $1")
+        .bind(owner.run_id.into_uuid())
+        .execute(pool)
+        .await
+        .expect("Run cancelled");
+    let sequence = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT last_run_sequence::bigint FROM runtime.runs WHERE run_id = $1",
+        )
+        .bind(owner.run_id.into_uuid())
+        .fetch_one(pool)
+    };
+    let terminal_sequence = sequence().await.expect("sequence");
+
+    // The cleanup window is still open: nothing is written.
+    let due = liveness
+        .terminal_cleanup_due(UtcTimestamp::from_unix_millis(i64::MAX), NonZeroU16::MIN)
+        .await
+        .expect("due");
+    assert_eq!(due, vec![stopping.clone()], "the due pass finds the record");
+    assert_eq!(
+        liveness
+            .close_after_terminal(&stopping, TerminalCleanup::CleanupDue)
+            .await
+            .expect("not due yet"),
+        None
+    );
+    assert_eq!(
+        held(pool, call).await,
+        Some((Some(resource.to_vec()), true))
+    );
+
+    // Past the window, in the record's own clock epoch.
+    clock.set(support::clock(&stopping, 10_000));
+    let closed = liveness
+        .close_after_terminal(&stopping, TerminalCleanup::CleanupDue)
+        .await
+        .expect("closed")
+        .expect("the window passed");
+    assert!(closed.is_closed());
+    assert_eq!(
+        closed.binding(),
+        stopping.binding(),
+        "the record keeps its owner"
+    );
+    assert_eq!(
+        held(pool, call).await,
+        Some((Some(resource.to_vec()), false))
+    );
+    assert_eq!(
+        sequence().await.expect("sequence"),
+        terminal_sequence,
+        "a terminal Run's sequence takes no closure fact"
+    );
+    let again = liveness
+        .close_after_terminal(&stopping, TerminalCleanup::CleanupDue)
+        .await
+        .expect_err("a closed record stays closed");
+    assert_eq!(again.code, ErrorCode::IdempotencyConflict);
+    assert!(
+        liveness
+            .terminal_cleanup_due(UtcTimestamp::from_unix_millis(i64::MAX), NonZeroU16::MIN)
+            .await
+            .expect("due")
+            .is_empty()
+    );
 }

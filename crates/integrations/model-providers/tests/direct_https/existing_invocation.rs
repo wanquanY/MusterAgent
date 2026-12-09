@@ -433,7 +433,7 @@ async fn annotated_key_survives_lookup_and_only_verified_results_confirm_remote_
             .stop(musteragent_execution_liveness::StopReason::SystemShutdown)
             .await;
         assert_eq!(
-            stop.is_ok(),
+            stop.confirmation().is_some(),
             confirmed,
             "pending/missing lookup cannot prove remote stop"
         );

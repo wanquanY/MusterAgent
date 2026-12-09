@@ -178,6 +178,8 @@ enum ErrorCode {
   ERROR_CODE_BROWSER_EXECUTION_UNAVAILABLE = 56;
   // Provider or gateway rejected the serialized request body as too large.
   ERROR_CODE_REQUEST_TOO_LARGE = 57;
+  // The agent repeated unchanged tool steps and paused instead of spending more model calls.
+  ERROR_CODE_AGENT_NO_PROGRESS = 58;
 }
 
 message ErrorInfo {

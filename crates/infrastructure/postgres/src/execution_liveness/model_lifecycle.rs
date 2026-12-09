@@ -298,6 +298,43 @@ impl PostgresFencedExecutionLivenessJournal {
         invocation: InvocationId,
         allow_failed_observation: bool,
     ) -> Result<Option<LifecycleChange>, LivenessJournalError> {
+        self.prepare_model_closure(
+            tx,
+            state,
+            owner,
+            invocation,
+            allow_failed_observation,
+            false,
+        )
+        .await
+    }
+
+    /// The liveness part of a stop's acknowledgement: as a failed
+    /// observation's close, except that a record whose owner is still
+    /// pending (a cleanup window handed to the Worker's cleanup set) stays
+    /// Stopping through the acknowledgement. It holds its workspace until
+    /// that window ends, after the Run's terminal. A failure close still
+    /// refuses it: the Run goes on and the call is not closed yet.
+    pub(crate) async fn prepare_model_stop_acknowledgement(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        state: &CommitLaneState,
+        owner: &AttemptContext,
+        invocation: InvocationId,
+    ) -> Result<Option<LifecycleChange>, LivenessJournalError> {
+        self.prepare_model_closure(tx, state, owner, invocation, true, true)
+            .await
+    }
+
+    async fn prepare_model_closure(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        state: &CommitLaneState,
+        owner: &AttemptContext,
+        invocation: InvocationId,
+        allow_failed_observation: bool,
+        stop_acknowledgement: bool,
+    ) -> Result<Option<LifecycleChange>, LivenessJournalError> {
         async {
             let scope = ExecutionScope::Invocation(invocation);
             let prior = storage::load(tx, state.tenant_id, owner.run_id, scope)
@@ -331,6 +368,12 @@ impl PostgresFencedExecutionLivenessJournal {
                 return Err(StoreError::Rejected(LivenessError::ReconciliationRequired));
             }
             validate_retained_owner(prior.binding(), state, owner)?;
+            if stop_acknowledgement
+                && matches!(&prior, ExecutionRecord::Checkpoint(checkpoint)
+                    if matches!(checkpoint.state().phase(), Phase::Stopping { .. }))
+            {
+                return Ok(None);
+            }
             // A local error, EOF or Run cancellation is not proof that a
             // dispatched provider stopped. Only an original canonical terminal
             // or a never-dispatched marker can close an active model scope.

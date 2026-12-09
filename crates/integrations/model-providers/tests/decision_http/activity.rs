@@ -1,6 +1,8 @@
 use super::*;
 use musteragent_content_ref::Sha256;
-use musteragent_execution_liveness::{ExecutionActivitySink, LivenessError, StopReason};
+use musteragent_execution_liveness::{
+    ExecutionActivitySink, LivenessError, StopReason, StopResult,
+};
 use musteragent_identity::VersionedKey;
 use musteragent_runtime_contract::execution_liveness::{
     ActivityExecutionTiming, ActivitySource, ExecutionBinding, ExecutionScope,
@@ -103,6 +105,7 @@ pub(super) async fn no_hidden_lifetime() {
         control
             .stop(StopReason::UserCancelled)
             .await
+            .confirmation()
             .expect("actual native end")
             .binding,
         binding
@@ -129,7 +132,11 @@ pub(super) async fn in_flight_cancel_keeps_unknown() {
     .await
     .expect("finite cancellation");
     assert!(result.is_err());
-    assert!(stopped.is_err(), "closing HTTP does not prove remote stop");
+    assert_eq!(
+        stopped,
+        StopResult::Quiesced,
+        "closing HTTP releases the local socket without proving remote stop"
+    );
     assert_eq!(sink.ends.load(Ordering::SeqCst), 0);
     capture.await.expect("server");
 }
@@ -142,6 +149,7 @@ pub(super) async fn rejected_prepared_request_never_dispatches() {
         control
             .stop(StopReason::UserCancelled)
             .await
+            .confirmation()
             .expect("not dispatched")
             .binding,
         binding

@@ -15,6 +15,7 @@ mod recovery;
 mod retention;
 mod text;
 mod tool_arguments;
+mod tool_telemetry;
 mod trace;
 pub mod workspace_executor;
 
@@ -48,6 +49,10 @@ pub use tool_arguments::{
     MAX_TOOL_ARGUMENT_VALIDATION_ISSUES, ToolArgumentValidationIssue,
     ToolArgumentValidationIssueError, ToolArgumentValidationIssueKind,
     tool_argument_validation_issues_are_canonical,
+};
+pub use tool_telemetry::{
+    ToolDurableOutcomeTelemetry, ToolEndedBy, ToolTerminalMeta, ToolUnknownCause,
+    run_finish_active_tool_attribution,
 };
 pub use trace::{TraceContext, TraceContextError, TraceParent, TraceState};
 

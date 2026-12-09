@@ -13,6 +13,8 @@ pub enum DialogueTerminalNotice {
     InputUnavailable,
     ExecutionStopped,
     OutcomeUnconfirmed,
+    /// The Agent kept repeating one step that changed nothing; the Run paused.
+    NoProgress,
 }
 impl DialogueTerminalNotice {
     pub const fn from_final_failure(code: ErrorCode) -> Self {
@@ -38,6 +40,7 @@ impl DialogueTerminalNotice {
             ErrorCode::ContentUnavailable
             | ErrorCode::ContentIntegrityFailed
             | ErrorCode::ResourceFileUnavailable => Self::InputUnavailable,
+            ErrorCode::AgentNoProgress => Self::NoProgress,
             _ => Self::ExecutionStopped,
         }
     }
@@ -52,6 +55,9 @@ impl DialogueTerminalNotice {
             Self::InputUnavailable => "Required input is unavailable or failed integrity checks.",
             Self::ExecutionStopped => "Execution stopped before completion.",
             Self::OutcomeUnconfirmed => "An operation outcome remains unconfirmed.",
+            Self::NoProgress => {
+                "Execution paused after repeated tool calls produced no new progress."
+            }
         }
     }
 }

@@ -1,10 +1,9 @@
 use musteragent_execution_liveness::{
-    ExecutionStopConfirmation, ExecutionStopControl, ExecutionStopError,
-    StopReason as ExecutionStopReason,
+    ExecutionStopConfirmation, ExecutionStopControl, StopReason as ExecutionStopReason, StopResult,
 };
 use musteragent_model::ModelKey;
 use musteragent_runtime_contract::execution_liveness::ExecutionBinding;
-use musteragent_runtime_contract::{ApplicationFuture, ErrorCode, OpaqueExternalRef};
+use musteragent_runtime_contract::{ApplicationFuture, OpaqueExternalRef};
 use musteragent_runtime_model::{
     CanonicalModelRequest, ModelEventStream, ModelExecution, ModelProvider, ModelStreamEvent,
     ModelText, ModelUsage, ProviderError, ProviderRequestRef, StopReason,
@@ -45,21 +44,15 @@ impl ExecutionStopControl for Control {
     fn binding(&self) -> ExecutionBinding {
         self.binding
     }
-    fn stop(
-        &self,
-        _: ExecutionStopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
+    fn stop(&self, _: ExecutionStopReason) -> ApplicationFuture<'_, StopResult> {
         Box::pin(async move {
             self.cancelled.store(true, Ordering::SeqCst);
             if !self.dispatched.load(Ordering::SeqCst) || self.terminal.load(Ordering::SeqCst) {
-                Ok(ExecutionStopConfirmation {
+                StopResult::Confirmed(ExecutionStopConfirmation {
                     binding: self.binding,
                 })
             } else {
-                Err(ExecutionStopError {
-                    code: ErrorCode::DependencyUnavailable,
-                    rejection: None,
-                })
+                StopResult::Quiesced
             }
         })
     }
