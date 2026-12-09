@@ -155,8 +155,8 @@ pub use model_dream::{
 };
 pub use musteragent_telemetry::LearningFailureStage;
 pub use profile::{
-    ProfileSourceVersion, PublishedUserProfileAssembler, UserProfilePrompt, UserProfilePromptError,
-    UserProfilePromptRequest, is_fixed_profile_key,
+    ProfileSourceVersion, PublishedUserProfileAssembler, PublishedUserProfileSectionAssembler,
+    UserProfilePrompt, UserProfilePromptError, UserProfilePromptRequest, is_fixed_profile_key,
 };
 pub use publication::{
     EvolutionPublicationPreparationError, PrepareEvolutionPublication,

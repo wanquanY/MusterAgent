@@ -8,7 +8,9 @@ mod browser_provider;
 mod builtin_time;
 mod consent;
 mod input_provenance;
-pub use consent::{ToolApprovalPosture, ToolConsentAuthority};
+pub use consent::{
+    ToolApprovalPosture, ToolConsentAuthority, direct_conversation_consent_authority,
+};
 pub use input_provenance::dialogue_input_provenance;
 mod execution;
 mod original_tool_receipt;

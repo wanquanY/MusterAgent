@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 mod context_compactor;
 mod dream_output_repair;
+mod learning;
+pub use learning::{LearningSettings, LearningTickSummary, LearningWorker};
 mod provider_io;
 mod runner;
 pub use context_compactor::PersistedContextCompactor;

@@ -98,7 +98,7 @@ fn derive_as(
         // `browser_execution_unreachable`) instead of failing on every call.
         let browser_unreachable = browser_execution_unreachable(kind, source.sandbox_policy);
         content.capabilities.retain(|c| {
-            derived_capability_retained(c.location, c.key.as_str(), browser_unreachable)
+            derived_capability_retained(kind, c.location, c.key.as_str(), browser_unreachable)
         });
         content.tools.retain(|tool| {
             content
@@ -265,12 +265,15 @@ fn browser_execution_unreachable(
 
 /// Whether a derived Run keeps a capability of its source Run.
 fn derived_capability_retained(
+    kind: DerivationKind,
     location: musteragent_capability::CapabilityLocation,
     key: &str,
     browser_unreachable: bool,
 ) -> bool {
     location != musteragent_capability::CapabilityLocation::Device
         && !(browser_unreachable && musteragent_tool::requires_browser_execution(key))
+        && (!matches!(kind, DerivationKind::DelegatedChild)
+            || musteragent_runtime_snapshot::child_run_memory_tool_allowed(key))
 }
 
 #[cfg(test)]
@@ -313,40 +316,86 @@ mod tests {
 
     #[test]
     fn unreachable_browser_drops_browser_executed_capabilities_and_device_always_drops() {
-        for key in [
-            "data.python.run@11",
-            "sandbox.environment.prepare@1",
-            "sandbox.environment.inspect@2",
-            "sandbox.operation.cancel@1",
-            "application.web.build@1",
+        let scheduled = DerivationKind::Scheduled {
+            retry: musteragent_runtime_automation::schedule_policy::RetrySpec::default(),
+        };
+        for kind in [scheduled, DerivationKind::DelegatedChild] {
+            for key in [
+                "data.python.run@11",
+                "sandbox.environment.prepare@1",
+                "sandbox.environment.inspect@2",
+                "sandbox.operation.cancel@1",
+                "application.web.build@1",
+            ] {
+                assert!(
+                    !derived_capability_retained(kind, CapabilityLocation::Cloud, key, true),
+                    "{key}"
+                );
+                // A server sandbox (or a delegated child's live parent binding)
+                // can still execute them.
+                assert!(
+                    derived_capability_retained(kind, CapabilityLocation::Cloud, key, false),
+                    "{key}"
+                );
+            }
+            for browser_unreachable in [true, false] {
+                assert!(!derived_capability_retained(
+                    kind,
+                    CapabilityLocation::Device,
+                    "device.terminal.exec@3",
+                    browser_unreachable
+                ));
+                assert!(derived_capability_retained(
+                    kind,
+                    CapabilityLocation::Cloud,
+                    "web.fetch@1",
+                    browser_unreachable
+                ));
+                assert!(derived_capability_retained(
+                    kind,
+                    CapabilityLocation::Cloud,
+                    "workspace.file.read@1",
+                    browser_unreachable
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_children_retain_only_read_only_memory_tools() {
+        for read_key in [
+            "memory.get@1",
+            "memory.list@1",
+            "memory.search@1",
+            "experience.search@1",
+            "experience.inspect@1",
         ] {
             assert!(
-                !derived_capability_retained(CapabilityLocation::Cloud, key, true),
-                "{key}"
-            );
-            // A server sandbox (or a delegated child's live parent binding)
-            // can still execute them.
-            assert!(
-                derived_capability_retained(CapabilityLocation::Cloud, key, false),
-                "{key}"
+                derived_capability_retained(
+                    DerivationKind::DelegatedChild,
+                    CapabilityLocation::Cloud,
+                    read_key,
+                    false
+                ),
+                "{read_key}"
             );
         }
-        for browser_unreachable in [true, false] {
-            assert!(!derived_capability_retained(
-                CapabilityLocation::Device,
-                "device.terminal.exec@3",
-                browser_unreachable
-            ));
-            assert!(derived_capability_retained(
-                CapabilityLocation::Cloud,
-                "web.fetch@1",
-                browser_unreachable
-            ));
-            assert!(derived_capability_retained(
-                CapabilityLocation::Cloud,
-                "workspace.file.read@1",
-                browser_unreachable
-            ));
+        for write_or_unreviewed in [
+            "user_memory.remember@2",
+            "experience.propose@3",
+            "experience.publish@1",
+            "memory.get@2",
+            "memory.unknown@1",
+        ] {
+            assert!(
+                !derived_capability_retained(
+                    DerivationKind::DelegatedChild,
+                    CapabilityLocation::Cloud,
+                    write_or_unreviewed,
+                    false
+                ),
+                "{write_or_unreviewed}"
+            );
         }
     }
 }

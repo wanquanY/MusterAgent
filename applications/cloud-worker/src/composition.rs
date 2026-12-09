@@ -81,6 +81,9 @@ pub struct CloudWorkerComposition {
     schedules: PostgresScheduleDispatcher,
     delegation: PostgresCloudDelegation,
     evolution: Arc<PostgresMemoryEvolutionStore>,
+    content: Arc<dyn ContentStore>,
+    worker_id: String,
+    learning: Option<crate::LearningWorker>,
     device_lineages: Option<PostgresWorkItemDeviceLineageSweep>,
     extensions: Arc<musteragent_extension::ExtensionHost>,
     extension_workspace: std::path::PathBuf,
@@ -215,6 +218,8 @@ impl CloudWorkerComposition {
             journal.clone(),
             host.reference_keys.clone(),
         ));
+        let worker_content = host.content.clone();
+        let worker_id_str = policy.worker_id.as_str().to_owned();
         let extension_workspace = host.extensions.workspace_root.clone();
         let agent = Arc::new(crate::extensions::ExtendedWorkerExecutor {
             extensions: extensions.clone(),
@@ -292,12 +297,38 @@ impl CloudWorkerComposition {
             wake,
             schedules,
             evolution,
+            content: worker_content,
+            worker_id: worker_id_str,
+            learning: None,
             device_lineages: None,
             delegation,
             extensions,
             extension_workspace,
             image_rendition_backfill,
         })
+    }
+
+    /// Enable the optional evolution learning loops (terminal-Run extraction,
+    /// automatic Dream scheduling, and Dream induction).
+    pub fn with_learning(mut self, settings: crate::LearningSettings) -> Result<Self, BuildError> {
+        self.learning = Some(crate::LearningWorker::new(
+            self.evolution.clone(),
+            self.content.clone(),
+            self.worker_id.clone(),
+            settings,
+        )?);
+        Ok(self)
+    }
+
+    /// Enable or leave disabled the optional evolution learning loops.
+    pub fn with_optional_learning(
+        self,
+        settings: Option<crate::LearningSettings>,
+    ) -> Result<Self, BuildError> {
+        match settings {
+            Some(settings) => self.with_learning(settings),
+            None => Ok(self),
+        }
     }
 
     /// Enable background settlement using the same trusted membership owner as device pickup.
@@ -378,17 +409,28 @@ impl CloudWorkerComposition {
             generation.cancel();
             result
         };
+        let learning_loop = async {
+            if let Some(worker) = self.learning {
+                let result = worker.run(now, generation.clone()).await;
+                generation.cancel();
+                result
+            } else {
+                generation.cancelled().await;
+                Ok(())
+            }
+        };
         let rendition_backfill = async {
             if let Some((renditions, worker)) = self.image_rendition_backfill {
                 worker.run_until(renditions, generation.cancelled()).await;
             }
         };
-        let (scheduled, executed, listened, occurred, repaired, (), ()) = tokio::join!(
+        let (scheduled, executed, listened, occurred, repaired, learned, (), ()) = tokio::join!(
             scheduler,
             runner,
             listener,
             occurrences,
             dream_repair,
+            learning_loop,
             async {
                 tokio::select! { _ = generation.cancelled() => {}, _ = lineages => {} }
             },
@@ -399,6 +441,7 @@ impl CloudWorkerComposition {
         listened?;
         occurred?;
         repaired?;
+        learned?;
         Ok(())
     }
 }

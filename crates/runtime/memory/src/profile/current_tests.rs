@@ -225,3 +225,121 @@ async fn current_profile_retains_quarantine_and_does_not_read_another_principals
         "foreign scope must be excluded before content read"
     );
 }
+
+struct RecordingContent {
+    reads: std::collections::BTreeMap<ContentId, Vec<u8>>,
+    writes: Mutex<Vec<PutContent>>,
+}
+
+impl ContentStore for RecordingContent {
+    fn put(
+        &self,
+        command: PutContent,
+    ) -> ApplicationFuture<'_, Result<ContentRef, ContentStoreError>> {
+        let content_ref = ContentRef {
+            content_id: ContentId::generate(),
+            media_type: command.media_type.clone(),
+            byte_length: command.bytes.len() as u64,
+            sha256: Sha256::digest(&command.bytes),
+        };
+        self.writes.lock().unwrap().push(command);
+        Box::pin(async move { Ok(content_ref) })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _: TenantId,
+        reference: &'a ContentRef,
+    ) -> ApplicationFuture<'a, Result<Vec<u8>, ContentStoreError>> {
+        let result = self
+            .reads
+            .get(&reference.content_id)
+            .cloned()
+            .ok_or(ContentStoreError::NotFound);
+        Box::pin(async move { result })
+    }
+}
+
+#[tokio::test]
+async fn section_assembler_persists_user_profile_section_and_omits_when_empty() {
+    let request = request();
+    let fact_bytes = br#"{"fact_key":"preference.communication_style","content":"Prefer concise weather summaries."}"#.to_vec();
+    let stored_hit = hit(&request, &fact_bytes);
+    let mut reads = std::collections::BTreeMap::new();
+    reads.insert(stored_hit.version.content_ref.content_id, fact_bytes);
+
+    let memory = Arc::new(Store {
+        result: Mutex::new(Ok(vec![stored_hit])),
+        expected: request.clone(),
+    });
+    let content = Arc::new(RecordingContent {
+        reads,
+        writes: Mutex::new(Vec::new()),
+    });
+    let section_assembler =
+        PublishedUserProfileSectionAssembler::new(memory.clone(), content.clone());
+
+    let assembled = section_assembler
+        .assemble_section_with_bytes(request.clone())
+        .await
+        .unwrap()
+        .expect("profile section assembled");
+    assert_eq!(
+        assembled.section.section_key.as_str(),
+        USER_PROFILE_PROMPT_SECTION
+    );
+    assert_eq!(
+        assembled.section.content_ref.media_type.as_str(),
+        "text/plain;charset=utf-8"
+    );
+    assert_eq!(
+        assembled.section.content_ref.sha256,
+        Sha256::digest(&assembled.bytes)
+    );
+    assert!(
+        String::from_utf8_lossy(&assembled.bytes)
+            .contains("Prefer concise weather summaries.")
+    );
+    {
+        let writes = content.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].tenant_id, request.tenant_id);
+        assert_eq!(writes[0].bytes, assembled.bytes);
+    }
+
+    // Standalone host helper updates PromptAssemblySnapshot hash deterministically.
+    let base_bytes = b"safety+persona".to_vec();
+    let base_section = PromptSectionSnapshot {
+        section_key: DottedKey::new("platform.safety").unwrap(),
+        content_ref: ContentRef {
+            content_id: ContentId::generate(),
+            media_type: MediaType::new("text/plain;charset=utf-8").unwrap(),
+            byte_length: base_bytes.len() as u64,
+            sha256: Sha256::digest(&base_bytes),
+        },
+    };
+    let mut expected_concat = base_bytes.clone();
+    expected_concat.extend_from_slice(&assembled.bytes);
+    let assembly = assembled.into_prompt_assembly(vec![base_section], base_bytes);
+    assert_eq!(assembly.sections.len(), 2);
+    assert_eq!(
+        assembly.sections[1].section_key.as_str(),
+        USER_PROFILE_PROMPT_SECTION
+    );
+    assert_eq!(assembly.assembled_hash, Sha256::digest(&expected_concat));
+
+    // When no profile facts exist, returns None and performs no extra ContentStore write.
+    *memory.result.lock().unwrap() = Ok(vec![]);
+    let empty = section_assembler
+        .resolve_user_profile_section(UserProfileSectionRequest {
+            tenant_id: request.tenant_id,
+            principal_id: request.principal_id,
+            workspace_ids: request.workspace_ids,
+            agent_id: request.agent_id,
+            now: request.now,
+        })
+        .await
+        .unwrap();
+    assert!(empty.is_none());
+    assert_eq!(content.writes.lock().unwrap().len(), 1);
+}

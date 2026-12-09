@@ -85,6 +85,11 @@ pub use current_discovery::*;
 mod recovery_policy;
 mod retry_recovery;
 mod skill_discovery;
+mod user_profile;
+pub use user_profile::{
+    AssembledUserProfileSection, USER_PROFILE_PROMPT_SECTION, UserProfileSectionRequest,
+    UserProfileSectionSource,
+};
 pub use execution_policy::{
     DEFAULT_MODEL_INACTIVITY_TIMEOUT, DEFAULT_MODEL_INACTIVITY_TIMEOUT_MILLIS,
     MAX_DURABLE_MODEL_COMPLETION_BYTES, MODEL_COMPLETION_INTENT_FIXED_BYTES,

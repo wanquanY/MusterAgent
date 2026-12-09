@@ -195,7 +195,8 @@ pub async fn run_worker(
         },
         policy,
     )
-    .await?;
+    .await?
+    .with_optional_learning(settings.learning)?;
     let stop = CancellationToken::new();
     let mut sandboxes = Vec::new();
     for sandbox in settings.sandboxes {

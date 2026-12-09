@@ -8,7 +8,7 @@ pub(crate) async fn publish_explicit_user_memory_transaction(
 ) -> Result<MemoryPersistenceDisposition, PostgresMemoryEvolutionError> {
     command.validate()?;
     let authorization = &command.authorization;
-    crate::dialogue_input_provenance::require_user_invocation(
+    let task_records = crate::dialogue_input_provenance::require_user_invocation(
         transaction,
         musteragent_identity::Actor {
             tenant_id: command.record.tenant_id,
@@ -34,23 +34,20 @@ pub(crate) async fn publish_explicit_user_memory_transaction(
          JOIN runtime.runs AS run
            ON run.run_id = invocation.run_id
           AND run.tenant_id = invocation.tenant_id
-         JOIN conversation.messages AS message
-           ON message.tenant_id = run.tenant_id
-          AND message.conversation_id = run.conversation_id
-          AND message.run_id = run.run_id
-          AND message.participant_id = run.requested_by_participant_id
-          AND message.role = 1
-          AND message.committed_sequence = run.admitted_sequence
          JOIN event_store.ledger_records AS source
            ON source.record_id = $8
           AND source.tenant_id = run.tenant_id
           AND source.conversation_id = run.conversation_id
-          AND source.conversation_seq = run.admitted_sequence
-          AND source.activity_id = run.activity_id
           AND source.participant_id = run.requested_by_participant_id
-          AND source.run_id IS NULL
           AND source.record_kind = 1
           AND source.producer = 1
+         JOIN conversation.messages AS message
+           ON message.tenant_id = source.tenant_id
+          AND message.conversation_id = source.conversation_id
+          AND message.committed_sequence = source.conversation_seq
+          AND message.participant_id = run.requested_by_participant_id
+          AND message.role = 1
+          AND message.lifecycle = 1
          WHERE invocation.tenant_id = $1
            AND invocation.invocation_id = $2
            AND invocation.interaction_id = $3
@@ -91,6 +88,14 @@ pub(crate) async fn publish_explicit_user_memory_transaction(
     .fetch_optional(&mut *transaction)
     .await?
     .ok_or(PostgresMemoryEvolutionError::ApprovalNotSatisfied)?;
+    let is_run_task_origin = task_records.iter().any(|record| {
+        record.record_id == authorization.origin.record_id
+            && record.content_ref == authorization.origin.content_ref
+            && record.source_kind.is_user_input_authority()
+    });
+    if !is_run_task_origin {
+        return Err(PostgresMemoryEvolutionError::ApprovalNotSatisfied);
+    }
     let approved_by: Uuid = row.try_get("responded_by")?;
     let approved_at_ms: i64 = row.try_get("responded_at_ms")?;
     if approved_by != command.actor_principal_id.into_uuid()

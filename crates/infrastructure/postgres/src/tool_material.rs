@@ -1,11 +1,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use musteragent_activity::{ActivityEvent, ActivityKind};
-use musteragent_artifact::ArtifactEvent;
-use musteragent_content_ref::Sha256;
+use musteragent_activity::ActivityKind;
 use musteragent_context::RuntimeSnapshotDecoder;
-use musteragent_conversation::{ConversationEvent, MessageRole};
 use musteragent_discovery::{AuthorizedToolCatalog, DiscoveryEvent, ExposureState};
 use musteragent_event_envelope::{ExecutionScope, RuntimeHome};
 use musteragent_execution_grant::EncodedExecutionGrantProof;
@@ -18,24 +15,21 @@ use musteragent_policy::{ApprovalRequirement, RequiredContext};
 use musteragent_projection::LedgerPayloadDecoder;
 use musteragent_run::{AttemptContext, RunContext};
 use musteragent_runtime_capability::{
-    InvocationAuthorization, InvocationPolicyBasis, TaskProvenanceRecord, TaskProvenanceSourceKind,
-    ToolApprovalPosture, ToolConsentAuthority, ToolExecutionMaterial, ToolExecutionMaterialSource,
-    ToolExecutionPortError,
+    InvocationAuthorization, InvocationPolicyBasis, TaskProvenanceRecord, ToolApprovalPosture,
+    ToolExecutionMaterial, ToolExecutionMaterialSource, ToolExecutionPortError,
+    direct_conversation_consent_authority,
 };
 use musteragent_runtime_contract::{ApplicationFuture, ErrorCode};
 
-mod initial_activity;
 mod original_receipt;
 use musteragent_tool::{ToolEvent, WireName};
 use sqlx::{PgPool, Row};
 
-use crate::run_ledger::{RunLedgerReadError, load_run_domain_events};
+use crate::run_task_records::{RunTaskRecordsError, load_run_task_provenance};
 
 struct ToolMaterialScope {
     tenant_id: TenantId,
     run_id: RunId,
-    activity_id: ActivityId,
-    conversation_id: ConversationId,
 }
 
 #[derive(Clone)]
@@ -112,8 +106,6 @@ impl PostgresToolExecutionMaterialSource {
                 ToolMaterialScope {
                     tenant_id: source.run_context.tenant_id,
                     run_id: source.run_context.run_id,
-                    activity_id: source.run_context.activity_id,
-                    conversation_id: source.run_context.conversation_id,
                 },
                 &authorized_tools,
                 &initial_exposed,
@@ -246,16 +238,23 @@ impl PostgresToolExecutionMaterialSource {
                 agent_policy_hash: snapshot.policy.policy_hash,
                 permission_mode: snapshot.policy.permission_mode,
             });
+        let consent_authority = if let Some(input) = source.dialogue_input.as_ref() {
+            input.kind.dialogue_consent_authority()
+        } else {
+            direct_conversation_consent_authority(
+                source.run_context.activity_kind,
+                source.run_context.delegation_id.is_some(),
+                source.actor,
+                source.requested_by_principal,
+                policy_basis
+                    .as_ref()
+                    .map_or(&[], |basis| basis.source_records.as_slice()),
+            )
+        };
         let approval = ToolApprovalPosture::resolve(
             &tool.manifest,
             snapshot.policy.permission_mode,
-            if let Some(input) = source.dialogue_input.as_ref() {
-                input.kind.dialogue_consent_authority()
-            } else if source.run_context.activity_kind == musteragent_activity::ActivityKind::Chat {
-                ToolConsentAuthority::InteractiveChat
-            } else {
-                ToolConsentAuthority::ExecutionSurface
-            },
+            consent_authority,
         );
         Ok(ToolExecutionMaterial {
             application_capabilities: if snapshot.application_catalogs.is_empty() {
@@ -319,6 +318,8 @@ impl PostgresToolExecutionMaterialSource {
                       THEN dialogue_session.agent_id ELSE NULL END AS owned_agent_id,
                     CASE WHEN conversation.purpose <> 'standard'
                       THEN dialogue_user.principal_ref ELSE participant.principal_ref END AS principal_ref,
+                    CASE WHEN participant.kind = 1
+                      THEN participant.principal_ref ELSE NULL END AS requested_by_principal_ref,
                     plan.request_base_bytes AS plan_request_base_bytes,
                     plan.effective_max_body_bytes AS plan_effective_max_body_bytes
              FROM runtime.runs AS run
@@ -434,6 +435,10 @@ impl PostgresToolExecutionMaterialSource {
         let principal_id: PrincipalId = id(row
             .try_get::<Option<uuid::Uuid>, _>("principal_ref")?
             .ok_or(MaterialError::Corrupt)?)?;
+        let requested_by_principal = row
+            .try_get::<Option<uuid::Uuid>, _>("requested_by_principal_ref")?
+            .map(id)
+            .transpose()?;
         let owned_agent_id = row
             .try_get::<Option<uuid::Uuid>, _>("owned_agent_id")?
             .map(AgentId::from_uuid)
@@ -491,6 +496,7 @@ impl PostgresToolExecutionMaterialSource {
         Ok(RunMaterialSource {
             owned_agent_id,
             dialogue_input,
+            requested_by_principal,
             run_context,
             actor,
             snapshot,
@@ -518,27 +524,23 @@ impl PostgresToolExecutionMaterialSource {
         ToolMaterialScope {
             tenant_id,
             run_id,
-            activity_id,
-            conversation_id,
         }: ToolMaterialScope,
         catalog: &AuthorizedToolCatalog,
         initial_exposed: &[musteragent_tool::ToolKey],
         dialogue_input: Option<&crate::dialogue_input_provenance::DialogueRunInput>,
     ) -> Result<RunLedgerMaterial, MaterialError> {
-        let records =
-            load_run_domain_events(&self.pool, self.ledger_decoder.as_ref(), tenant_id, run_id)
-                .await
-                .map_err(MaterialError::from)?;
-        // The admission MessageAccepted record is intentionally activity-bound
-        // and has no run_id. Tool exposure and invocation records are Run-bound.
-        // Message attachment authority comes exclusively from the shared visible
-        // conversation reader. Here retain only explicit activity/tool grants.
-        let initial = self
-            .load_initial_activity_material(tenant_id, conversation_id, activity_id, dialogue_input)
-            .await?;
-        let mut attachments = initial.attachments;
+        let mut conn = self.pool.acquire().await?;
+        let provenance = load_run_task_provenance(
+            &mut conn,
+            self.ledger_decoder.as_ref(),
+            tenant_id,
+            run_id,
+            dialogue_input,
+        )
+        .await?;
+        let mut attachments = provenance.attachments;
         let mut prior_tool_results = Vec::new();
-        let mut current_task_records = initial.current_task_records;
+        let current_task_records = provenance.source_records;
         let mut seen = attachments
             .iter()
             .map(|attachment| attachment.content_id)
@@ -546,65 +548,8 @@ impl PostgresToolExecutionMaterialSource {
         let mut seen_tool_results = BTreeSet::new();
         let mut exposure_state = ExposureState::from_initial(catalog, initial_exposed)
             .map_err(|_| MaterialError::Corrupt)?;
-        for record in records {
-            let record_id = record.record_id;
+        for record in provenance.run_events {
             match record.event {
-                DomainEvent::Conversation(ConversationEvent::MessageAccepted {
-                    role,
-                    content_ref,
-                    ..
-                }) => {
-                    if role == MessageRole::User {
-                        current_task_records.push(TaskProvenanceRecord {
-                            record_id,
-                            source_kind: dialogue_input
-                                .map(|input| input.accepted_kind(&content_ref))
-                                .transpose()
-                                .map_err(MaterialError::dialogue_source)?
-                                .unwrap_or(TaskProvenanceSourceKind::UserMessage),
-                            content_ref,
-                        });
-                    }
-                }
-                DomainEvent::Conversation(ConversationEvent::MessageImported {
-                    role,
-                    content_ref,
-                    ..
-                }) => {
-                    if role == MessageRole::User {
-                        current_task_records.push(TaskProvenanceRecord {
-                            record_id,
-                            source_kind: TaskProvenanceSourceKind::ImportedUserMessage,
-                            content_ref,
-                        });
-                    }
-                }
-                DomainEvent::Activity(ActivityEvent::DelegationContextProjected {
-                    objective_ref,
-                    ..
-                }) => {
-                    current_task_records.push(TaskProvenanceRecord {
-                        record_id,
-                        source_kind: TaskProvenanceSourceKind::DelegatedObjective,
-                        content_ref: objective_ref,
-                    });
-                }
-                DomainEvent::Activity(ActivityEvent::StandingGoalContextProjected {
-                    objective_ref,
-                    input_refs,
-                    ..
-                }) => {
-                    current_task_records.push(TaskProvenanceRecord {
-                        record_id,
-                        source_kind: TaskProvenanceSourceKind::StandingGoalObjective,
-                        content_ref: objective_ref,
-                    });
-                    for reference in input_refs {
-                        if seen.insert(reference.content_id) {
-                            attachments.push(reference);
-                        }
-                    }
-                }
                 DomainEvent::Discovery(DiscoveryEvent::ToolExposureAdded(event)) => {
                     exposure_state
                         .apply(catalog, &event)
@@ -634,95 +579,6 @@ impl PostgresToolExecutionMaterialSource {
             exposure_state,
         })
     }
-
-    async fn load_initial_activity_material(
-        &self,
-        tenant_id: TenantId,
-        conversation_id: ConversationId,
-        activity_id: ActivityId,
-        dialogue_input: Option<&crate::dialogue_input_provenance::DialogueRunInput>,
-    ) -> Result<InitialActivityMaterial, MaterialError> {
-        let events = self
-            .load_initial_activity_events(tenant_id, conversation_id, activity_id)
-            .await?;
-        let mut attachments = Vec::new();
-        let mut current_task_records = Vec::new();
-        let mut seen = BTreeSet::new();
-        for (record_id, event) in events {
-            match event {
-                DomainEvent::Conversation(ConversationEvent::MessageAccepted {
-                    role,
-                    content_ref,
-                    ..
-                }) => {
-                    if role == MessageRole::User {
-                        current_task_records.push(TaskProvenanceRecord {
-                            record_id,
-                            source_kind: dialogue_input
-                                .map(|input| input.accepted_kind(&content_ref))
-                                .transpose()
-                                .map_err(MaterialError::dialogue_source)?
-                                .unwrap_or(TaskProvenanceSourceKind::UserMessage),
-                            content_ref,
-                        });
-                    }
-                }
-                DomainEvent::Conversation(ConversationEvent::MessageImported {
-                    role,
-                    content_ref,
-                    ..
-                }) => {
-                    if role == MessageRole::User {
-                        current_task_records.push(TaskProvenanceRecord {
-                            record_id,
-                            source_kind: TaskProvenanceSourceKind::ImportedUserMessage,
-                            content_ref,
-                        });
-                    }
-                }
-                DomainEvent::Activity(ActivityEvent::DelegationContextProjected {
-                    objective_ref,
-                    ..
-                }) => current_task_records.push(TaskProvenanceRecord {
-                    record_id,
-                    source_kind: TaskProvenanceSourceKind::DelegatedObjective,
-                    content_ref: objective_ref,
-                }),
-                DomainEvent::Activity(ActivityEvent::StandingGoalContextProjected {
-                    objective_ref,
-                    input_refs,
-                    ..
-                }) => {
-                    current_task_records.push(TaskProvenanceRecord {
-                        record_id,
-                        source_kind: TaskProvenanceSourceKind::StandingGoalObjective,
-                        content_ref: objective_ref,
-                    });
-                    for reference in input_refs {
-                        if seen.insert(reference.content_id) {
-                            attachments.push(reference);
-                        }
-                    }
-                }
-                DomainEvent::Artifact(ArtifactEvent::VersionCommitted {
-                    content_ref,
-                    dependency_refs,
-                    ..
-                }) => {
-                    for reference in std::iter::once(content_ref).chain(dependency_refs) {
-                        if seen.insert(reference.content_id) {
-                            attachments.push(reference);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(InitialActivityMaterial {
-            attachments,
-            current_task_records,
-        })
-    }
 }
 
 impl ToolExecutionMaterialSource for PostgresToolExecutionMaterialSource {
@@ -749,6 +605,7 @@ impl ToolExecutionMaterialSource for PostgresToolExecutionMaterialSource {
 struct RunMaterialSource {
     owned_agent_id: Option<AgentId>,
     dialogue_input: Option<crate::dialogue_input_provenance::DialogueRunInput>,
+    requested_by_principal: Option<PrincipalId>,
     run_context: RunContext,
     actor: Actor,
     snapshot: Arc<musteragent_runtime_snapshot::SealedRunSnapshot>,
@@ -805,11 +662,6 @@ struct RunLedgerMaterial {
     exposure_state: ExposureState,
 }
 
-struct InitialActivityMaterial {
-    attachments: Vec<musteragent_content_ref::ContentRef>,
-    current_task_records: Vec<TaskProvenanceRecord>,
-}
-
 #[derive(Debug, thiserror::Error)]
 enum MaterialError {
     #[error("dialogue input authority unavailable")]
@@ -830,11 +682,12 @@ enum MaterialError {
     Database(#[source] sqlx::Error),
 }
 
-impl From<RunLedgerReadError> for MaterialError {
-    fn from(error: RunLedgerReadError) -> Self {
+impl From<RunTaskRecordsError> for MaterialError {
+    fn from(error: RunTaskRecordsError) -> Self {
         match error {
-            RunLedgerReadError::Corrupt => Self::Corrupt,
-            RunLedgerReadError::Database(error) => Self::Database(error),
+            RunTaskRecordsError::NotFound | RunTaskRecordsError::Corrupt => Self::Corrupt,
+            RunTaskRecordsError::DialogueSource(error) => Self::dialogue_source(error),
+            RunTaskRecordsError::Database(error) => Self::Database(error),
         }
     }
 }

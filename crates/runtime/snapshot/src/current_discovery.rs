@@ -3,6 +3,7 @@
 use super::*;
 #[path = "current_discovery_rules.rs"]
 mod rules;
+pub use rules::{child_run_memory_tool_allowed, is_memory_family, memory_read_only_tool};
 #[path = "current_video_policy.rs"]
 mod video;
 pub use video::video_tool_retired_for_release;

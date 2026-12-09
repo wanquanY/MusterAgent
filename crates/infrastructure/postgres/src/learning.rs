@@ -713,13 +713,14 @@ impl RunLearningEvidenceSource for PostgresMemoryEvolutionStore {
             }
             let active_branch_uuid: Option<Uuid> = run.try_get("active_branch_id")?;
             let records = sqlx::query(
-                "SELECT record_id,payload_hash,conversation_seq::text AS conversation_seq,
-                        context_branch_id
-                 FROM event_store.ledger_records
-                 WHERE tenant_id=$1 AND conversation_id=$2 AND run_id=$3
-                   AND conversation_seq <= $4::bigint
-                   AND ($5::uuid IS NULL OR context_branch_id IS NULL OR context_branch_id=$5)
-                 ORDER BY conversation_seq,record_id",
+                "SELECT record.record_id,record.payload_hash,
+                        record.conversation_seq::text AS conversation_seq,
+                        record.context_branch_id
+                 FROM event_store.ledger_records AS record
+                 WHERE record.tenant_id=$1 AND record.conversation_id=$2 AND record.run_id=$3
+                   AND record.conversation_seq <= $4::bigint
+                   AND ($5::uuid IS NULL OR record.context_branch_id IS NULL OR record.context_branch_id=$5)
+                 ORDER BY record.conversation_seq,record.record_id",
             )
             .bind(claimed.tenant_id.into_uuid())
             .bind(claimed.conversation_id.into_uuid())

@@ -38,6 +38,10 @@ pub struct CloudWorkerSettings {
     /// Explicit host-owned actor bindings for the server sandbox pool.
     #[serde(default)]
     pub sandboxes: Vec<SandboxSettings>,
+    /// Optional evolution learning loops (terminal-Run extraction, automatic
+    /// Dream scheduling, and Dream induction). Disabled when omitted.
+    #[serde(default)]
+    pub learning: Option<crate::LearningSettings>,
     #[serde(default = "concurrency")]
     pub concurrency: usize,
     #[serde(default = "lease")]
@@ -88,6 +92,9 @@ impl CloudWorkerSettings {
             return Err("at least one host model endpoint is required".into());
         }
         settings.browser_unavailable_notice()?;
+        if let Some(learning) = &settings.learning {
+            learning.validate()?;
+        }
         Ok(settings)
     }
     /// Text of the retryable `browser_execution_unavailable` tool failure:
@@ -384,5 +391,91 @@ impl SandboxSettings {
             content,
             Arc::new(runtime),
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE_WORKER_TOML: &str = r#"
+database_url = "postgres://worker@localhost/kernel"
+worker_id = "cloud-worker-1"
+key_id = "host.content.v1"
+keyring_file = "/run/secrets/kernel-content-keyring.json"
+extension_state_root = "/var/lib/kernel/extensions"
+extension_workspace_root = "/var/lib/kernel/workspaces"
+
+[object_store]
+endpoint = "https://s3.example.test"
+region = "us-east-1"
+bucket = "kernel-content"
+prefix = "runtime"
+access_key_env = "HOST_S3_ACCESS_KEY"
+secret_key_env = "HOST_S3_SECRET_KEY"
+
+[[models]]
+provider_id = "01982f80-0000-7000-8000-000000000411"
+entry_id = "01982f80-0000-7000-8000-000000000412"
+protocol = "openai-chat"
+base_url = "https://models.example.test/v1"
+credential_env = "HOST_MODEL_CREDENTIAL"
+"#;
+
+    #[test]
+    fn learning_section_is_disabled_when_absent_and_validated_when_present() {
+        let env = BTreeMap::new();
+        let without_learning = CloudWorkerSettings::from_values(BASE_WORKER_TOML, &env).unwrap();
+        assert!(without_learning.learning.is_none());
+
+        let with_default_learning = CloudWorkerSettings::from_values(
+            &format!("{BASE_WORKER_TOML}\n[learning]\n"),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            with_default_learning.learning,
+            Some(crate::LearningSettings::default())
+        );
+
+        let with_custom_learning = CloudWorkerSettings::from_values(
+            &format!(
+                "{BASE_WORKER_TOML}\n[learning]\npoll_interval_ms = 500\nterminal_lease_ms = 15000\nterminal_retry_delay_ms = 2000\nmodel_timeout_ms = 60000\ndream_lease_ms = 90000\nmax_signals_per_job = 12\nproposer_principal_id = \"01982f80-0000-7000-8000-000000000999\"\n"
+            ),
+            &env,
+        )
+        .unwrap();
+        let custom = with_custom_learning.learning.unwrap();
+        assert_eq!(custom.poll_interval_ms, 500);
+        assert_eq!(custom.max_signals_per_job, 12);
+        assert_eq!(
+            custom.proposer_principal().unwrap().to_string(),
+            "01982f80-0000-7000-8000-000000000999"
+        );
+
+        // Invalid: dream_lease_ms < model_timeout_ms.
+        assert!(
+            CloudWorkerSettings::from_values(
+                &format!("{BASE_WORKER_TOML}\n[learning]\nmodel_timeout_ms = 60000\ndream_lease_ms = 30000\n"),
+                &env,
+            )
+            .is_err()
+        );
+        // Invalid: max_signals_per_job out of range.
+        assert!(
+            CloudWorkerSettings::from_values(
+                &format!("{BASE_WORKER_TOML}\n[learning]\nmax_signals_per_job = 25\n"),
+                &env,
+            )
+            .is_err()
+        );
+        // Invalid: unknown field rejected by deny_unknown_fields.
+        assert!(
+            CloudWorkerSettings::from_values(
+                &format!("{BASE_WORKER_TOML}\n[learning]\nunrecognized_toggle = true\n"),
+                &env,
+            )
+            .is_err()
+        );
     }
 }
