@@ -290,6 +290,10 @@ impl PostgresCloudDelegation {
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
+        source
+            .strip_retired_goal(self.content.as_ref())
+            .await
+            .map_err(source_error)?;
         let batch = admission::batch(
             &source,
             &command,

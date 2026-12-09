@@ -110,6 +110,7 @@ pub const CONTEXT_COMPACTION_POLICY_V4: &str = "musteragent.legacy.context-compa
 pub const CONTEXT_COMPACTION_POLICY_V5: &str = "musteragent.context-compaction@5";
 pub const MODEL_PROTOCOL_V2: &str = "musteragent.model.canonical@2";
 pub const DISCOVERY_POLICY_V11: &str = "musteragent.agent-directed-discovery@11";
+/// Historical, validate-only: Standing Goal Evaluation was retired on 2026-12-09.
 pub const PRIVATE_EVALUATION_DISCOVERY_POLICY_V2: &str = "musteragent.private-evaluation@2";
 pub const MUSTERAGENT_ASSISTANT_PROMPT_SECTION: &str = "musteragent.assistant";
 pub const LEGACY_PERSONA_PROMPT_SECTION: &str = "musteragent.legacy.persona";

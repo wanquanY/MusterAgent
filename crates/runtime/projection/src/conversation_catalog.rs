@@ -9,8 +9,7 @@ mod adapters;
 
 pub use adapters::{
     CatalogAdapterError, CatalogEventContext, CatalogRunProjectionContext, adapt_activity_event,
-    adapt_artifact_event, adapt_conversation_event, adapt_goal_evaluation, adapt_goal_pursuit,
-    adapt_interaction_event, adapt_run_event, adapt_standing_goal,
+    adapt_artifact_event, adapt_conversation_event, adapt_interaction_event, adapt_run_event,
 };
 
 use std::collections::BTreeMap;

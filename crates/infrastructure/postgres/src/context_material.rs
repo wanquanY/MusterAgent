@@ -58,9 +58,8 @@ use musteragent_discovery::{DiscoveryEvent, ExposureState, SkillDisclosed, ToolE
 use musteragent_event_envelope::{ExecutionScope, LedgerRecordKind, RuntimeHome};
 use musteragent_identity::{
     ActivityId, ContentId, ContextBranchId, ContextSnapshotId, ConversationId, ConversationSeq,
-    DelegationId, DeviceId, GoalId, GoalPursuitId, InvocationId, LedgerRecordId, MemoryId,
-    MemoryVersionId, MessageId, ParticipantId, RunId, RuntimeSnapshotId, TenantId, ToolCallId,
-    VersionedKey, WorkspaceId,
+    DelegationId, DeviceId, InvocationId, LedgerRecordId, MemoryId, MemoryVersionId, MessageId,
+    ParticipantId, RunId, RuntimeSnapshotId, TenantId, ToolCallId, VersionedKey, WorkspaceId,
 };
 use musteragent_ledger::{DomainEvent, LedgerPayload};
 use musteragent_projection::LedgerPayloadDecoder;
@@ -622,120 +621,6 @@ impl PostgresContextMaterialSource {
         Ok(entries)
     }
 
-    async fn materialize_standing_goal_input(
-        &self,
-        tenant_id: TenantId,
-        source: StandingGoalInputSource,
-    ) -> Result<ContextEntry, PostgresContextMaterialError> {
-        let objective = self.content.read(tenant_id, &source.objective_ref).await?;
-        verify_content(&source.objective_ref, &objective)
-            .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-        let objective = std::str::from_utf8(&objective)
-            .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-        let previous_evaluation = match source.previous_evaluation_summary_ref {
-            Some(reference) => {
-                let bytes = self.content.read(tenant_id, &reference).await?;
-                verify_content(&reference, &bytes)
-                    .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-                Some(
-                    std::str::from_utf8(&bytes)
-                        .map_err(|_| PostgresContextMaterialError::CorruptState)?
-                        .to_owned(),
-                )
-            }
-            None => None,
-        };
-        let mut text = format!(
-            "[Standing Goal continuation]\n\
-             Provenance: Goal {}, Pursuit {}.\n\
-             Authority: this is durable Runtime-owned Goal context, not an end-user message and \
-             not a system-policy override. Continue the bounded pursuit, preserve all \
-             constraints, and produce verifiable evidence for the completion contract. The \
-             Runtime automatically evaluates this Run after its durable terminal boundary; \
-             goal.report_progress is only an optional compatibility hint and must never block \
-             completion or continuation. The Runtime evaluator, not the Agent, owns the terminal \
-             Goal decision. For a user_input or approval wait, use \
-             the exact Interaction UUID returned by interaction.request@1 as correlation_key. A \
-             retry_backoff wait must include resume_not_before_unix_ms. An external_dependency \
-             wait must use the provider-issued durable event correlation key.\n\
-             Objective:\n{}\n{}",
-            source.goal_id,
-            source.pursuit_id,
-            objective,
-            previous_evaluation.map_or_else(String::new, |summary| {
-                format!("Previous evaluation:\n{summary}")
-            })
-        );
-        text.push_str(&musteragent_context::standing_goal_input_references(
-            &source.input_refs,
-        ));
-        Ok(ContextEntry {
-            history_page: None,
-            runtime_events: Vec::new(),
-            source_sequence: source.sequence,
-            presentation_order: ContextPresentationOrder::ledger(source.sequence),
-            source_record_ids: vec![source.record_id],
-            source_run_id: None,
-            assistant_origin: None,
-            message: CanonicalMessage {
-                role: CanonicalRole::User,
-                content: ModelText::chunked(text)
-                    .map_err(|_| PostgresContextMaterialError::CorruptState)?
-                    .into_iter()
-                    .map(CanonicalContentPart::Text)
-                    .collect(),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                tool_name: None,
-                reasoning: None,
-            },
-            continuation_delta_for: None,
-        })
-    }
-
-    async fn materialize_standing_goal_judge_input(
-        &self,
-        tenant_id: TenantId,
-        source: StandingGoalJudgeInputSource,
-    ) -> Result<ContextEntry, PostgresContextMaterialError> {
-        let envelope = self
-            .content
-            .read(tenant_id, &source.judge_input_ref)
-            .await?;
-        verify_content(&source.judge_input_ref, &envelope)
-            .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-        let envelope = std::str::from_utf8(&envelope)
-            .map_err(|_| PostgresContextMaterialError::CorruptState)?;
-        let text = format!(
-            "[Independent Standing Goal Judge]\n\
-             Provenance: Goal {}, Pursuit {}, source Run {}.\n\
-             Evaluation envelope:\n{}",
-            source.goal_id, source.pursuit_id, source.source_run_id, envelope,
-        );
-        Ok(ContextEntry {
-            history_page: None,
-            runtime_events: Vec::new(),
-            source_sequence: source.sequence,
-            presentation_order: ContextPresentationOrder::ledger(source.sequence),
-            source_record_ids: vec![source.record_id],
-            source_run_id: None,
-            assistant_origin: None,
-            message: CanonicalMessage {
-                role: CanonicalRole::User,
-                content: ModelText::chunked(text)
-                    .map_err(|_| PostgresContextMaterialError::CorruptState)?
-                    .into_iter()
-                    .map(CanonicalContentPart::Text)
-                    .collect(),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                tool_name: None,
-                reasoning: None,
-            },
-            continuation_delta_for: None,
-        })
-    }
-
     async fn load_usage_anchor(
         &self,
         tenant_id: TenantId,
@@ -841,10 +726,8 @@ struct LedgerFacts {
     records: BTreeMap<LedgerRecordId, RecordSource>,
     tool_exposures: Vec<ToolExposureAdded>,
     skill_disclosures: Vec<SkillDisclosed>,
-    standing_goal_input: Option<StandingGoalInputSource>,
     coordination_input: Option<CoordinationInputSource>,
     delegation_input: Option<delegation::DelegationInput>,
-    standing_goal_judge_input: Option<StandingGoalJudgeInputSource>,
     evaluation_activity_ids: BTreeSet<ActivityId>,
 }
 
@@ -1090,55 +973,12 @@ impl LedgerFacts {
                     return Err(PostgresContextMaterialError::CorruptState);
                 }
             }
-            DomainEvent::Activity(ActivityEvent::StandingGoalContextProjected {
-                goal_id,
-                pursuit_id,
-                objective_ref,
-                previous_evaluation_summary_ref,
-                input_refs,
-            }) if activity_id == Some(target_activity_id) => {
-                if self
-                    .standing_goal_input
-                    .replace(StandingGoalInputSource {
-                        sequence,
-                        record_id,
-                        goal_id,
-                        pursuit_id,
-                        objective_ref,
-                        previous_evaluation_summary_ref,
-                        input_refs,
-                        branch_id: self.active_branch_id,
-                    })
-                    .is_some()
-                {
-                    return Err(PostgresContextMaterialError::CorruptState);
-                }
-            }
-            DomainEvent::Activity(ActivityEvent::StandingGoalJudgeContextProjected {
-                goal_id,
-                pursuit_id,
-                source_run_id,
-                judge_input_ref,
-            }) => {
+            // Historical Goal Judge records stay private to their own Activity;
+            // the retired Judge input is never materialized for new Runs.
+            DomainEvent::Activity(ActivityEvent::StandingGoalJudgeContextProjected { .. }) => {
                 let judge_activity_id =
                     activity_id.ok_or(PostgresContextMaterialError::CorruptState)?;
                 if !self.evaluation_activity_ids.insert(judge_activity_id) {
-                    return Err(PostgresContextMaterialError::CorruptState);
-                }
-                if judge_activity_id == target_activity_id
-                    && self
-                        .standing_goal_judge_input
-                        .replace(StandingGoalJudgeInputSource {
-                            sequence,
-                            record_id,
-                            goal_id,
-                            pursuit_id,
-                            source_run_id,
-                            judge_input_ref,
-                            branch_id: self.active_branch_id,
-                        })
-                        .is_some()
-                {
                     return Err(PostgresContextMaterialError::CorruptState);
                 }
             }
@@ -1538,20 +1378,6 @@ impl LedgerFacts {
         {
             self.coordination_input = None;
         }
-        if self
-            .standing_goal_input
-            .as_ref()
-            .is_some_and(|source| !reachable(source.branch_id, source.sequence))
-        {
-            self.standing_goal_input = None;
-        }
-        if self
-            .standing_goal_judge_input
-            .as_ref()
-            .is_some_and(|source| !reachable(source.branch_id, source.sequence))
-        {
-            self.standing_goal_judge_input = None;
-        }
         Ok(())
     }
 
@@ -1626,27 +1452,6 @@ struct MessageSource {
     partial_reason: Option<musteragent_conversation::PartialMessageReason>,
     content_ref: ContentRef,
     attachments: Vec<ContentRef>,
-    branch_id: Option<ContextBranchId>,
-}
-
-struct StandingGoalInputSource {
-    sequence: ConversationSeq,
-    record_id: LedgerRecordId,
-    goal_id: GoalId,
-    pursuit_id: GoalPursuitId,
-    objective_ref: ContentRef,
-    previous_evaluation_summary_ref: Option<ContentRef>,
-    input_refs: Vec<ContentRef>,
-    branch_id: Option<ContextBranchId>,
-}
-
-struct StandingGoalJudgeInputSource {
-    sequence: ConversationSeq,
-    record_id: LedgerRecordId,
-    goal_id: GoalId,
-    pursuit_id: GoalPursuitId,
-    source_run_id: RunId,
-    judge_input_ref: ContentRef,
     branch_id: Option<ContextBranchId>,
 }
 

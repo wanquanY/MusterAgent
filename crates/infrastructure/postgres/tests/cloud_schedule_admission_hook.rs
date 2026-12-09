@@ -1617,3 +1617,309 @@ async fn delegated_child_subagent_runs_do_not_invoke_schedule_admission_hook() {
         "child sub-agent delegation must NOT invoke ScheduleAdmissionHook"
     );
 }
+
+#[tokio::test]
+async fn due_occurrence_from_retired_goal_bound_source_run_unbinds_to_plain_scheduled_run_and_observes_agent_revocation()
+ {
+    let f = CloudScheduleFixture::start(false).await;
+    let dialogue_uuid: uuid::Uuid =
+        sqlx::query_scalar("SELECT dialogue_id FROM agent.owned_agents WHERE agent_id = $1")
+            .bind(f.agent_id.into_uuid())
+            .fetch_one(&f.pool)
+            .await
+            .expect("load owned agent dialogue_id");
+    let dialogue_id = AgentDialogueId::from_uuid(dialogue_uuid).expect("dialogue id");
+    let context_cut =
+        musteragent_postgres::PostgresDialogueContextSourceStore::new(f.pool.clone())
+            .cut(
+                f.owner,
+                f.agent_id,
+                dialogue_id,
+                musteragent_execution_context::DialogueCursor { epoch: 1, seq: 0 },
+            )
+            .await
+            .expect("load dialogue context cut");
+
+    // Build a historical pre-retirement Goal-bound source Snapshot carrying:
+    // 1. `owner_goal_authority = Some(...)` (no rows exist in retired Goal tables),
+    // 2. an `owner.goal-source` prompt section,
+    // 3. a retired `goal.list@1` capability, tool definition, and discovery entry.
+    let mut historical = f.source_snapshot.clone();
+    historical.owner_goal_authority = Some(OwnerGoalSnapshotAuthority {
+        goal_id: GoalId::generate(),
+        pursuit_id: GoalPursuitId::generate(),
+        binding_revision: 1,
+        permission_revision: 1,
+        manifest_revision: 1,
+        instructions_revision: 1,
+        context_cut,
+    });
+
+    let safety_ref = f
+        .content
+        .put(PutContent {
+            tenant_id: f.owner.tenant_id,
+            media_type: MediaType::new("text/plain").expect("media type"),
+            bytes: b"Platform safety prompt section".to_vec(),
+        })
+        .await
+        .expect("store safety prompt content");
+    let persona_ref = f
+        .content
+        .put(PutContent {
+            tenant_id: f.owner.tenant_id,
+            media_type: MediaType::new("text/plain").expect("media type"),
+            bytes: b"Assistant persona prompt section".to_vec(),
+        })
+        .await
+        .expect("store persona prompt content");
+    let goal_prompt_ref = f
+        .content
+        .put(PutContent {
+            tenant_id: f.owner.tenant_id,
+            media_type: MediaType::new("text/plain").expect("media type"),
+            bytes: b"Historical Goal prompt source section".to_vec(),
+        })
+        .await
+        .expect("store goal-source prompt content");
+    historical.agent.persona_content_ref = persona_ref.clone();
+    historical.policy.policy_hash = safety_ref.sha256;
+    if let Some(resolved) = &mut historical.agent.resolved_v5 {
+        resolved.persona_hash = persona_ref.sha256;
+        resolved.policy_hash = safety_ref.sha256;
+    }
+    historical.prompt.sections = vec![
+        PromptSectionSnapshot {
+            section_key: DottedKey::new("platform.safety").expect("safety section key"),
+            content_ref: safety_ref,
+        },
+        PromptSectionSnapshot {
+            section_key: DottedKey::new(MUSTERAGENT_ASSISTANT_PROMPT_SECTION)
+                .expect("assistant section key"),
+            content_ref: persona_ref,
+        },
+        PromptSectionSnapshot {
+            section_key: DottedKey::new("owner.goal-source").expect("goal-source section key"),
+            content_ref: goal_prompt_ref,
+        },
+    ];
+    let mut expected_stripped_prompt = Vec::new();
+    let mut historical_full_prompt = Vec::new();
+    for section in &historical.prompt.sections {
+        let bytes = f
+            .content
+            .read(f.owner.tenant_id, &section.content_ref)
+            .await
+            .expect("read prompt section");
+        if section.section_key.as_str() != "owner.goal-source" {
+            expected_stripped_prompt.extend(&bytes);
+        }
+        historical_full_prompt.extend(&bytes);
+    }
+    historical.prompt.assembled_hash = Sha256::digest(&historical_full_prompt);
+
+    let retired_cap_key = VersionedKey::new("goal.list@1").expect("retired goal capability key");
+    let retired_tool_key =
+        musteragent_tool::ToolKey::from_versioned_key(retired_cap_key.clone());
+    let template_tool = historical
+        .tools
+        .iter()
+        .find(|t| t.manifest.key.logical_key() == "tool.catalog.search")
+        .cloned()
+        .expect("read-only template tool definition");
+    let mut retired_cap = historical
+        .capabilities
+        .iter()
+        .find(|c| c.key.as_str() == template_tool.manifest.capability_key.as_str())
+        .cloned()
+        .expect("read-only template capability");
+    let retired_scope = BTreeSet::from([DottedKey::new("goal.read").expect("retired scope")]);
+    retired_cap.key =
+        musteragent_capability::CapabilityKey::from_versioned_key(retired_cap_key.clone());
+    retired_cap.provider_id = builtin_rust_provider_id();
+    retired_cap.location = CapabilityLocation::Cloud;
+    retired_cap.allowed_scopes = retired_scope.clone();
+    retired_cap.policy_decision = Decision::Allow;
+    historical.capabilities.push(retired_cap);
+    historical.capabilities.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut retired_tool = template_tool;
+    retired_tool.manifest.key = retired_tool_key.clone();
+    retired_tool.manifest.wire_name =
+        musteragent_tool::WireName::new("goal_list").expect("wire name");
+    retired_tool.manifest.capability_key = retired_cap_key;
+    retired_tool.manifest.capability_provider_id = builtin_rust_provider_id();
+    retired_tool.manifest.required_scopes = retired_scope;
+    retired_tool.title = "List Retired Goals".into();
+    retired_tool.description = "Historical Goal list tool".into();
+    historical.tools.push(retired_tool);
+    historical
+        .tools
+        .sort_by(|a, b| a.manifest.key.cmp(&b.manifest.key));
+    if let Some(discovery) = &mut historical.discovery {
+        discovery
+            .initial_exposed_tool_keys
+            .push(retired_tool_key.clone());
+        discovery.authorized_tool_catalog_hash =
+            authorized_tool_catalog(&historical.tools, &historical.capabilities)
+                .expect("historical authorized catalog")
+                .catalog_hash();
+    }
+    historical
+        .validate_sealed()
+        .expect("historical Goal-bound snapshot validates as sealed");
+
+    let encoded = ProtobufSnapshotCodec
+        .encode_content(&historical)
+        .expect("encode historical Goal-bound snapshot");
+    let historical_hash = Sha256::digest(&encoded);
+    sqlx::query(
+        "WITH body AS (
+             INSERT INTO capability.runtime_snapshot_bodies (tenant_id, body_sha256, encoded_snapshot_body, created_at_ms)
+             SELECT tenant_id, $3, $2, created_at_ms
+             FROM capability.runtime_snapshots
+             WHERE runtime_snapshot_id = $1
+             ON CONFLICT DO NOTHING
+         )
+         UPDATE capability.runtime_snapshots
+         SET content_hash = $3, body_sha256 = $3, encoded_snapshot_envelope = ''::bytea
+         WHERE runtime_snapshot_id = $1",
+    )
+    .bind(f.source_run_context.runtime_snapshot_id.into_uuid())
+    .bind(&encoded)
+    .bind(historical_hash.into_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("replace source snapshot with historical Goal-bound snapshot");
+
+    let now_ms: i64 =
+        sqlx::query_scalar("SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint")
+            .fetch_one(&f.pool)
+            .await
+            .expect("db clock");
+    let base_now = UtcTimestamp::from_unix_millis(now_ms);
+    let service = PostgresScheduleService::new(f.pool.clone());
+    let schedule_id = f.create_interval_schedule(&service, base_now, 60_000).await;
+
+    let dispatcher =
+        PostgresScheduleDispatcher::new(f.pool.clone(), f.content.clone(), f.codec.clone());
+    let fired_at = UtcTimestamp::from_unix_millis(now_ms + 60_000);
+    let scheduled_run = dispatcher
+        .fire(schedule_id, ScheduleTriggerOwner::Cloud, 1, fired_at)
+        .await
+        .expect("fire due occurrence from Goal-bound source Run")
+        .expect("admitted scheduled RunId");
+
+    let activity_kind: i16 =
+        sqlx::query_scalar("SELECT activity_kind FROM runtime.runs WHERE run_id = $1")
+            .bind(scheduled_run.into_uuid())
+            .fetch_one(&f.pool)
+            .await
+            .expect("load scheduled Run activity_kind");
+    assert_eq!(
+        activity_kind, 3,
+        "unbound occurrence must run as plain ActivityKind::Automation (3)"
+    );
+
+    let (derived_snapshot, _) = f.load_run_snapshot(scheduled_run).await;
+    assert_eq!(derived_snapshot.owner_goal_authority, None);
+    assert!(
+        derived_snapshot
+            .prompt
+            .sections
+            .iter()
+            .all(|s| s.section_key.as_str() != "owner.goal-source"),
+        "owner.goal-source section must be stripped"
+    );
+    assert_eq!(
+        derived_snapshot.prompt.assembled_hash,
+        Sha256::digest(&expected_stripped_prompt),
+        "assembled_hash must be recomputed over remaining prompt sections"
+    );
+    assert!(
+        derived_snapshot
+            .capabilities
+            .iter()
+            .all(|c| !c.key.as_str().starts_with("goal.")),
+        "retired goal.* capabilities must be stripped"
+    );
+    assert!(
+        derived_snapshot
+            .tools
+            .iter()
+            .all(|t| !t.manifest.key.as_str().starts_with("goal.")),
+        "retired goal.* tools must be stripped"
+    );
+    if let Some(discovery) = &derived_snapshot.discovery {
+        assert!(
+            discovery
+                .initial_exposed_tool_keys
+                .iter()
+                .all(|k| !k.as_str().starts_with("goal."))
+        );
+        assert!(
+            discovery
+                .bootstrap_tool_keys
+                .iter()
+                .all(|k| !k.as_str().starts_with("goal."))
+        );
+    }
+
+    // Settle the first scheduled Run so ConcurrencyPolicy::Skip does not mask
+    // the OwnedAgent revocation check on the next due occurrence.
+    sqlx::query("UPDATE runtime.runs SET status = 5, finished_at_ms = $2 WHERE run_id = $1")
+        .bind(scheduled_run.into_uuid())
+        .bind(now_ms + 61_000)
+        .execute(&f.pool)
+        .await
+        .expect("complete first scheduled Run");
+    dispatcher
+        .deliver(UtcTimestamp::from_unix_millis(now_ms + 62_000))
+        .await
+        .expect("deliver completed occurrence");
+
+    // Advancing OwnedAgent permission_revision revokes the historical source.
+    sqlx::query(
+        "UPDATE agent.owned_agent_configurations
+         SET permission_revision = permission_revision + 1
+         WHERE agent_id = $1",
+    )
+    .bind(f.agent_id.into_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("advance OwnedAgent permission_revision");
+
+    let revoked = dispatcher
+        .fire(
+            schedule_id,
+            ScheduleTriggerOwner::Cloud,
+            1,
+            UtcTimestamp::from_unix_millis(now_ms + 120_000),
+        )
+        .await;
+    assert_eq!(revoked, Err(ScheduleServiceError::SourceRevoked));
+
+    // Deactivating OwnedAgent status also revokes the historical source.
+    sqlx::query(
+        "UPDATE agent.owned_agent_configurations SET permission_revision = 1 WHERE agent_id = $1",
+    )
+    .bind(f.agent_id.into_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("restore permission_revision");
+    sqlx::query("UPDATE agent.owned_agents SET status = 'archived' WHERE agent_id = $1")
+        .bind(f.agent_id.into_uuid())
+        .execute(&f.pool)
+        .await
+        .expect("archive OwnedAgent");
+
+    let archived_revoked = dispatcher
+        .fire(
+            schedule_id,
+            ScheduleTriggerOwner::Cloud,
+            1,
+            UtcTimestamp::from_unix_millis(now_ms + 121_000),
+        )
+        .await;
+    assert_eq!(archived_revoked, Err(ScheduleServiceError::SourceRevoked));
+    f.pool.close().await;
+}

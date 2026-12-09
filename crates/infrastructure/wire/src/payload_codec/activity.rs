@@ -1,6 +1,10 @@
 //! Canonical activity Ledger facts. Wire validation is unchanged.
 use super::*;
 
+/// Historical input-batch bound retained for decoding pre-retirement
+/// `StandingGoalContextProjected` Ledger records.
+const MAX_RETIRED_GOAL_INPUT_BATCH: usize = 64;
+
 pub(super) fn decode(value: wire::domain_event::Event) -> Result<DomainEvent, SubscriptionError> {
     use wire::domain_event::Event;
     match value {
@@ -37,7 +41,7 @@ pub(super) fn decode(value: wire::domain_event::Event) -> Result<DomainEvent, Su
             },
         )),
         Event::StandingGoalContextProjected(value)
-            if value.input_refs.len() <= usize::from(musteragent_goal::MAX_GOAL_INPUT_BATCH) =>
+            if value.input_refs.len() <= MAX_RETIRED_GOAL_INPUT_BATCH =>
         {
             Ok(DomainEvent::Activity(
                 ActivityEvent::StandingGoalContextProjected {

@@ -10,9 +10,9 @@ use musteragent_execution_grant::{
     EVOLUTION_MAINTENANCE_GRANT_SCHEMA_V1, EncodedExecutionGrantProof, ExecutionGrant,
 };
 use musteragent_identity::{
-    Actor, AgentId, ConversationSeq, DelegationId, DottedKey, DreamJobId, GoalId, GoalPursuitId,
-    InterSessionMessageId, InvocationId, LedgerRecordId, PrincipalId, PrincipalKind, RunSeq,
-    RuntimeSnapshotId, UtcTimestamp, VersionedKey,
+    Actor, AgentId, ConversationSeq, DelegationId, DottedKey, DreamJobId, InterSessionMessageId,
+    InvocationId, LedgerRecordId, PrincipalId, PrincipalKind, RunSeq, RuntimeSnapshotId,
+    UtcTimestamp, VersionedKey,
 };
 use musteragent_memory::MemorySelectionSnapshot;
 use musteragent_model::{AuxiliaryModelRole, SignedModelRouteHash};
@@ -27,7 +27,6 @@ const ADMISSION_RECORD_COUNT: usize = 3;
 const DELEGATION_ADMISSION_RECORD_COUNT: usize = 4;
 const COORDINATION_ADMISSION_RECORD_COUNT: usize = 3;
 const MAINTENANCE_ADMISSION_RECORD_COUNT: usize = 3;
-const STANDING_GOAL_ADMISSION_RECORD_COUNT: usize = 3;
 const RETRY_ADMISSION_RECORD_COUNT: usize = 2;
 
 /// Optional canonical title fact committed with the first user-message
@@ -668,167 +667,6 @@ impl RetryAdmissionBatch {
             || self.run.state.status() != RunStatus::Queued
             || self.append.outbox[0].topic.as_str()
                 != run_dispatch_topic(&self.runtime_snapshot.execution_grant)
-        {
-            return Err(AdmissionBatchError::IdentityMismatch);
-        }
-        Ok(())
-    }
-
-    fn record(
-        &self,
-        record_id: LedgerRecordId,
-    ) -> Result<&crate::ProposedRecord, AdmissionBatchError> {
-        self.append
-            .records
-            .iter()
-            .find(|record| record.record_id == record_id)
-            .ok_or(AdmissionBatchError::MissingSemanticRecord)
-    }
-}
-
-/// One all-or-nothing message-free continuation admission for a standing Goal.
-///
-/// The Goal objective and prior Evaluation are immutable Activity-private
-/// context. No Conversation Message is created, so an autonomous continuation
-/// can never impersonate the user or create a fake transcript turn.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StandingGoalAdmissionBatch {
-    pub actor: Actor,
-    pub trace_context: TraceContext,
-    pub append: AppendRequest,
-    pub context_record_id: LedgerRecordId,
-    pub activity_record_id: LedgerRecordId,
-    pub run_record_id: LedgerRecordId,
-    pub goal_id: GoalId,
-    pub pursuit_id: GoalPursuitId,
-    pub source: crate::StandingGoalAdmissionSource,
-    pub fence: crate::StandingGoalAdmissionFence,
-    /// Backend-signed opaque authority is persisted in this same transaction.
-    pub continuation_authority: Option<Vec<u8>>,
-    pub context: StandingGoalAdmissionContext,
-    pub activity: Activity,
-    pub run: Run,
-    pub runtime_snapshot: RuntimeSnapshotBlob,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum StandingGoalAdmissionContext {
-    Continuation {
-        objective_ref: ContentRef,
-        previous_evaluation_summary_ref: Option<ContentRef>,
-        input_refs: Vec<ContentRef>,
-    },
-    Judge {
-        judge_input_ref: ContentRef,
-    },
-}
-
-impl StandingGoalAdmissionBatch {
-    pub fn validate(&self) -> Result<(), AdmissionBatchError> {
-        if let crate::StandingGoalAdmissionSource::OwnerGoal {
-            binding_revision,
-            previous_run_id,
-            ..
-        } = self.source
-            && (binding_revision == 0
-                || binding_revision > i64::MAX as u64
-                || self.continuation_authority.is_none()
-                || self.runtime_snapshot.execution_grant_proof.is_none()
-                || self.runtime_snapshot.schema_version.as_str()
-                    != musteragent_runtime_snapshot::SNAPSHOT_SCHEMA_VERSION
-                || matches!(&self.context, StandingGoalAdmissionContext::Continuation { input_refs, .. } if input_refs.is_empty())
-                || (matches!(&self.context, StandingGoalAdmissionContext::Judge { .. })
-                    && previous_run_id.is_none()))
-        {
-            return Err(AdmissionBatchError::InvalidBatchShape);
-        }
-        if matches!(&self.context, StandingGoalAdmissionContext::Continuation { input_refs, .. } if input_refs.len() > 100)
-            || !self.fence.is_valid()
-            || self
-                .continuation_authority
-                .as_ref()
-                .is_some_and(|value| value.is_empty() || value.len() > 512 * 1024)
-        {
-            return Err(AdmissionBatchError::InvalidBatchShape);
-        }
-        self.append
-            .validate()
-            .map_err(AdmissionBatchError::Ledger)?;
-        self.runtime_snapshot.validate()?;
-        self.run
-            .validate()
-            .map_err(|_| AdmissionBatchError::InvalidRun)?;
-        if self.actor.tenant_id != self.append.tenant_id
-            || self.actor.principal_kind != PrincipalKind::User
-            || self.append.records.len() != STANDING_GOAL_ADMISSION_RECORD_COUNT
-            || self.append.outbox.len() != 1
-        {
-            return Err(AdmissionBatchError::InvalidBatchShape);
-        }
-        let record_ids = [
-            self.context_record_id,
-            self.activity_record_id,
-            self.run_record_id,
-        ];
-        if record_ids.iter().copied().collect::<BTreeSet<_>>().len() != record_ids.len()
-            || self.append.records[0].record_id != self.context_record_id
-            || self.append.records[1].record_id != self.activity_record_id
-            || self.append.records[2].record_id != self.run_record_id
-            || self.append.records.iter().any(|record| {
-                record.record_kind != LedgerRecordKind::DomainEvent
-                    || record.producer != Producer::RuntimeApi
-            })
-        {
-            return Err(AdmissionBatchError::InvalidRecordOrder);
-        }
-        let context_record = self.record(self.context_record_id)?;
-        let activity_record = self.record(self.activity_record_id)?;
-        let run_record = self.record(self.run_record_id)?;
-        if context_record.activity_id != Some(self.activity.activity_id)
-            || context_record.run_id.is_some()
-            || context_record.participant_id != Some(self.activity.requested_by_participant_id)
-            || activity_record.activity_id != Some(self.activity.activity_id)
-            || activity_record.run_id.is_some()
-            || run_record.activity_id != Some(self.activity.activity_id)
-            || run_record.run_id != Some(self.run.context.run_id)
-            || run_record.run_seq.map(RunSeq::get) != Some(1)
-        {
-            return Err(AdmissionBatchError::ActivityRecordMismatch);
-        }
-        let context = self.run.context;
-        if context.tenant_id != self.append.tenant_id
-            || context.conversation_id != self.append.conversation_id
-            || context.activity_id != self.activity.activity_id
-            || !matches!(
-                (&self.context, context.activity_kind),
-                (
-                    StandingGoalAdmissionContext::Continuation { .. },
-                    ActivityKind::Automation
-                ) | (
-                    StandingGoalAdmissionContext::Judge { .. },
-                    ActivityKind::Evaluation
-                )
-            )
-            || context.parent_run_id != self.source.parent_run_id()
-            || context.delegation_id.is_some()
-            || context.home_epoch != self.append.expected_home_epoch
-            || context.runtime_snapshot_id != self.runtime_snapshot.runtime_snapshot_id
-            || !home_policy_matches_execution_scope(&context)
-            || self.runtime_snapshot.execution_grant.tenant_id != context.tenant_id
-            || self.runtime_snapshot.execution_grant.run_id != context.run_id
-            || self.run.admitted_at < self.runtime_snapshot.execution_grant.issued_at
-            || self.run.admitted_at >= self.runtime_snapshot.execution_grant.expires_at
-            || (matches!(context.execution_home, RuntimeHome::Device { .. })
-                && self.runtime_snapshot.execution_grant_proof.is_none())
-            || self.activity.conversation_id != self.append.conversation_id
-            || self.activity.kind != context.activity_kind
-            || self.activity.requested_by_participant_id != context.requested_by_participant_id
-            || self.activity.parent_activity_id.is_some()
-            || self.activity.root_activity_id != self.activity.activity_id
-            || self.activity.status != ActivityStatus::Active
-            || self.activity.completed_at.is_some()
-            || self.run.state.status() != RunStatus::Queued
-            || self.append.outbox[0].topic.as_str() != "run.dispatch"
         {
             return Err(AdmissionBatchError::IdentityMismatch);
         }

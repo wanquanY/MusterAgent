@@ -114,16 +114,6 @@ pub(super) fn map_admission(
     correlation_id: CorrelationId,
 ) -> RuntimeError {
     let (code, retryable, safe_message) = match error {
-        PostgresAdmissionError::GoalSourceUnavailable => (
-            ErrorCode::DependencyUnavailable,
-            true,
-            "Standing Goal source dependency is unavailable",
-        ),
-        PostgresAdmissionError::GoalStart(rejection) => (
-            rejection.error_code(),
-            false,
-            "Goal draft admission was rejected",
-        ),
         PostgresAdmissionError::Contract(_) => (
             ErrorCode::InvalidCommand,
             false,
@@ -207,8 +197,7 @@ pub(super) fn map_admission(
             false,
             "Retry source is not the expected terminal failed Chat Run",
         ),
-        PostgresAdmissionError::StandingGoalInvariant
-        | PostgresAdmissionError::AttemptNumberOutOfRange(_)
+        PostgresAdmissionError::AttemptNumberOutOfRange(_)
         | PostgresAdmissionError::AuditIdentityMissing
         | PostgresAdmissionError::AuditContract(_)
         | PostgresAdmissionError::Audit(_) => (

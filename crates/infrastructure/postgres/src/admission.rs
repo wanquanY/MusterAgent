@@ -8,8 +8,7 @@ use musteragent_event_envelope::{ExecutionScope, RuntimeHome};
 use musteragent_ledger::{
     AdmissionBatch, AdmissionBatchError, AdmissionReceipt, AdmissionStore, AppendDisposition,
     AppendReceipt, MaintenanceAdmissionBatch, MaintenanceAdmissionFailureClass,
-    MaintenanceAdmissionStore, RetryAdmissionBatch, StandingGoalAdmissionBatch,
-    StandingGoalAdmissionContext,
+    MaintenanceAdmissionStore, RetryAdmissionBatch,
 };
 use musteragent_run::RunStatus;
 use musteragent_runtime_contract::ApplicationFuture;
@@ -75,7 +74,7 @@ impl PostgresAdmissionStore {
         &self,
         commit: AdmissionCommit,
     ) -> Result<AdmissionReceipt, PostgresAdmissionError> {
-        self.admit_content_inner(commit, None, false).await
+        self.admit_content_inner(commit, false).await
     }
 
     /// Admit a cloud API message with its trusted API sandbox routing context.
@@ -84,29 +83,12 @@ impl PostgresAdmissionStore {
         &self,
         commit: AdmissionCommit,
     ) -> Result<AdmissionReceipt, PostgresAdmissionError> {
-        self.admit_content_inner(commit, None, true).await
-    }
-
-    pub async fn admit_goal_start(
-        &self,
-        commit: musteragent_runtime_session::GoalStartAdmissionCommit,
-        surface: musteragent_scheduler::AdmissionSurface,
-    ) -> Result<AdmissionReceipt, PostgresAdmissionError> {
-        commit
-            .validate()
-            .map_err(PostgresAdmissionError::Contract)?;
-        self.admit_content_inner(
-            commit.admission,
-            Some(commit.start),
-            surface == musteragent_scheduler::AdmissionSurface::Api,
-        )
-        .await
+        self.admit_content_inner(commit, true).await
     }
 
     async fn admit_content_inner(
         &self,
         commit: AdmissionCommit,
-        start: Option<musteragent_runtime_automation::StandingGoalStart>,
         api_routing: bool,
     ) -> Result<AdmissionReceipt, PostgresAdmissionError> {
         let AdmissionCommit {
@@ -186,9 +168,6 @@ impl PostgresAdmissionStore {
                 routing,
             )
             .await?;
-        }
-        if let Some(start) = start {
-            crate::standing_goal::start::stage(prepared.transaction_mut(), &batch, start).await?;
         }
         let mut staged = prepared.stage(&batch.append).await?;
         self.audit
@@ -373,85 +352,6 @@ impl PostgresAdmissionStore {
         let receipt = staged.commit().await?;
         debug_assert_eq!(receipt.disposition, AppendDisposition::Committed);
         Ok(receipt)
-    }
-
-    /// Commits one message-free standing Goal Run with the same atomic
-    /// Ledger/Snapshot/Grant/Run boundary used by ordinary Cloud admission.
-    /// The Goal context remains Activity-private and therefore cannot
-    /// fabricate a user transcript message.
-    pub async fn admit_standing_goal(
-        &self,
-        batch: StandingGoalAdmissionBatch,
-    ) -> Result<musteragent_ledger::StandingGoalCommitOutcome, PostgresAdmissionError> {
-        use musteragent_ledger::StandingGoalCommitOutcome;
-        batch.validate().map_err(PostgresAdmissionError::Contract)?;
-        let admission = RunAdmissionRef::from(&batch);
-        let mut prepared = match self.ledger.begin_append(&batch.append).await? {
-            BeginAppend::Duplicate(receipt) => {
-                validate_duplicate_persisted_snapshot(&self.ledger, admission).await?;
-                verify_standing_goal_content_refs(self.ledger.pool(), &batch).await?;
-                self.audit
-                    .write_admission_allowed(batch.actor.tenant_id, batch.run.context.run_id)
-                    .await?;
-                return Ok(StandingGoalCommitOutcome::Admitted(receipt));
-            }
-            BeginAppend::Ready(prepared) => prepared,
-        };
-        let admitted_sequence = prepared
-            .sequences()
-            .first()
-            .copied()
-            .ok_or(PostgresAdmissionError::AuditIdentityMissing)?;
-        reject_consumed_execution_grant_ref(prepared.transaction_mut(), admission).await?;
-        let decoded = self
-            .snapshots
-            .decode_runtime_snapshot(&batch.runtime_snapshot.encoded_snapshot)
-            .map_err(|_| PostgresAdmissionError::SnapshotGrantProjectionMismatch)?;
-        validate_snapshot_grant_projection_ref(&decoded, admission)?;
-        match batch.source {
-            musteragent_ledger::StandingGoalAdmissionSource::TerminalRun(_) => {
-                validate_private_user_admission_authority(prepared.transaction_mut(), admission)
-                    .await?;
-            }
-            musteragent_ledger::StandingGoalAdmissionSource::OwnerGoal { .. } => {
-                if !crate::standing_goal::admission::validate_dialogue_source(
-                    prepared.transaction_mut(),
-                    &batch,
-                    &decoded,
-                )
-                .await?
-                {
-                    return Ok(StandingGoalCommitOutcome::Superseded);
-                }
-            }
-        }
-        authorize_standing_goal_content_refs(prepared.transaction_mut(), &batch).await?;
-        insert_activity_ref(prepared.transaction_mut(), admission).await?;
-        consume_execution_grant_ref(prepared.transaction_mut(), admission).await?;
-        insert_execution_grant_routes_ref(prepared.transaction_mut(), admission).await?;
-        persist_interactive_run_projection(
-            prepared.transaction_mut(),
-            admission,
-            admitted_sequence.get(),
-            &decoded,
-        )
-        .await?;
-        if !crate::standing_goal::admission::settle(prepared.transaction_mut(), &batch).await? {
-            // Dropping the governed transaction rolls back every staged row,
-            // including grant consumption. No outbox publication can escape.
-            return Ok(StandingGoalCommitOutcome::Superseded);
-        }
-        let mut staged = prepared.stage(&batch.append).await?;
-        self.audit
-            .append_admission_allowed_in_transaction(
-                staged.transaction_mut(),
-                batch.actor.tenant_id,
-                batch.run.context.run_id,
-            )
-            .await?;
-        let receipt = staged.commit().await?;
-        debug_assert_eq!(receipt.disposition, AppendDisposition::Committed);
-        Ok(StandingGoalCommitOutcome::Admitted(receipt))
     }
 
     /// Commits a user-requested terminal Run retry without creating a Message
@@ -814,11 +714,7 @@ fn validate_snapshot_grant_projection_ref(
     }
     let schema_matches = snapshot.schema_version == admitted_snapshot.schema_version
         && snapshot.schema_version.as_str() == SNAPSHOT_SCHEMA_VERSION
-        && if snapshot.owner_goal_authority.is_some() {
-            admission.owner_goal.is_some() || admission.derived_goal
-        } else {
-            admission.owner_goal.is_none()
-        };
+        && snapshot.owner_goal_authority.is_none();
     let agent_matches = snapshot.agent.agent_id == admitted_snapshot.memory_agent_id
         && snapshot.agent.resolved_v5.as_ref().is_some_and(|resolved| {
             grant.agent_contract.as_ref() == Some(&resolved.supported_runtime_contract)
@@ -843,7 +739,6 @@ fn validate_snapshot_grant_projection_ref(
                         .as_ref()
                         .is_some_and(|r| r.product == musteragent_identity::ProductId::KERNEL)
                     && admission.agent_work_item.is_none()
-                    && admission.owner_goal.is_none()
                     && entitlement.location == musteragent_capability::CapabilityLocation::Device
                     && musteragent_tool::origin_device_tool(entitlement.key.as_str());
                 capability_projection::allowed(
@@ -855,8 +750,6 @@ fn validate_snapshot_grant_projection_ref(
                         snapshot.discovery.as_ref().is_none_or(|discovery| {
                             let admits = if admission.agent_work_item.is_some() {
                                 musteragent_runtime_snapshot::agent_work_item_capability_available
-                            } else if admission.owner_goal.is_some() || admission.derived_goal {
-                                musteragent_runtime_snapshot::owner_goal_capability_available
                             } else {
                                 musteragent_runtime_snapshot::dialogue_capability_ceiling_for_policy
                             };
@@ -1389,60 +1282,6 @@ pub(super) async fn verify_published_content_ref(
     } else {
         Err(PostgresAdmissionError::ContentRefConflict)
     }
-}
-
-async fn verify_standing_goal_content_refs(
-    pool: &sqlx::PgPool,
-    batch: &StandingGoalAdmissionBatch,
-) -> Result<(), PostgresAdmissionError> {
-    match &batch.context {
-        StandingGoalAdmissionContext::Continuation {
-            objective_ref,
-            previous_evaluation_summary_ref,
-            input_refs,
-        } => {
-            verify_published_content_ref(pool, batch.append.tenant_id, objective_ref).await?;
-            for reference in input_refs {
-                verify_published_content_ref(pool, batch.append.tenant_id, reference).await?;
-            }
-            if let Some(reference) = previous_evaluation_summary_ref {
-                verify_published_content_ref(pool, batch.append.tenant_id, reference).await?;
-            }
-        }
-        StandingGoalAdmissionContext::Judge { judge_input_ref } => {
-            verify_published_content_ref(pool, batch.append.tenant_id, judge_input_ref).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn authorize_standing_goal_content_refs(
-    transaction: &mut sqlx::PgConnection,
-    batch: &StandingGoalAdmissionBatch,
-) -> Result<(), PostgresAdmissionError> {
-    match &batch.context {
-        StandingGoalAdmissionContext::Continuation {
-            objective_ref,
-            previous_evaluation_summary_ref,
-            input_refs,
-        } => {
-            authorize_published_content_ref(transaction, batch.append.tenant_id, objective_ref)
-                .await?;
-            for reference in input_refs {
-                authorize_published_content_ref(transaction, batch.append.tenant_id, reference)
-                    .await?;
-            }
-            if let Some(reference) = previous_evaluation_summary_ref {
-                authorize_published_content_ref(transaction, batch.append.tenant_id, reference)
-                    .await?;
-            }
-        }
-        StandingGoalAdmissionContext::Judge { judge_input_ref } => {
-            authorize_published_content_ref(transaction, batch.append.tenant_id, judge_input_ref)
-                .await?;
-        }
-    }
-    Ok(())
 }
 
 fn cloud_admission_workspace(
@@ -1984,12 +1823,6 @@ fn execution_scope_columns(
 
 #[derive(Debug, Error)]
 pub enum PostgresAdmissionError {
-    #[error("standing Goal source dependency is unavailable")]
-    GoalSourceUnavailable,
-    #[error(transparent)]
-    GoalStart(musteragent_runtime_automation::GoalStartRejection),
-    #[error("standing Goal admission violates its durable invariant")]
-    StandingGoalInvariant,
     #[error(transparent)]
     Contract(AdmissionBatchError),
     #[error(
@@ -2054,19 +1887,15 @@ impl PostgresAdmissionError {
             | Self::Audit(PostgresSecurityAuditError::Transaction(_)) => {
                 MaintenanceAdmissionFailureClass::Unavailable
             }
-            Self::WorkspaceAssignmentPending | Self::GoalSourceUnavailable => {
-                MaintenanceAdmissionFailureClass::Unavailable
-            }
-            Self::GoalStart(_)
-            | Self::ConversationUnavailable
+            Self::WorkspaceAssignmentPending => MaintenanceAdmissionFailureClass::Unavailable,
+            Self::ConversationUnavailable
             | Self::ParticipantUnauthorized
             | Self::AgentExecutorRequired
             | Self::MaintenanceAuthorityMismatch
             | Self::RetrySourceInvalid
             | Self::MemorySelectionInvalid
             | Self::InstinctSelectionInvalid => MaintenanceAdmissionFailureClass::Denied,
-            Self::StandingGoalInvariant
-            | Self::Contract(_)
+            Self::Contract(_)
             | Self::SandboxRoutingMismatch
             | Self::SnapshotGrantProjectionMismatch
             | Self::Ledger(_)

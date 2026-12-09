@@ -9,10 +9,6 @@ use musteragent_approval::{InteractionEvent, InteractionKind};
 use musteragent_artifact::ArtifactEvent;
 use musteragent_conversation::{ConversationEvent, ConversationLifecycle, MessageRole};
 use musteragent_event_envelope::RuntimeHome;
-use musteragent_goal::{
-    GoalEvaluation, GoalPursuit, GoalPursuitStatus, GoalVerdict, GoalWaitKind, StandingGoal,
-    StandingGoalStatus,
-};
 use musteragent_identity::{
     ConversationId, DelegationId, DottedKey, GoalPursuitId, HomeEpoch, LedgerRecordId, RunId,
     TenantId, UtcTimestamp,
@@ -23,9 +19,9 @@ use thiserror::Error;
 
 use super::{
     CatalogActionIdentity, CatalogActionKind, CatalogAttentionAudience, CatalogExecutionIdentity,
-    CatalogExecutionStatus, CatalogFactDraft, CatalogFactKind, CatalogGoalPursuitStatus,
-    CatalogProjectionError, CatalogRecoverability, CatalogRunWaitReason, CatalogSourceIdentity,
-    CatalogSourceKey, CatalogStandingGoalStatus, ExecutionOutcome, ExecutionOutcomeKind,
+    CatalogExecutionStatus, CatalogFactDraft, CatalogFactKind, CatalogProjectionError,
+    CatalogRecoverability, CatalogRunWaitReason, CatalogSourceIdentity, CatalogSourceKey,
+    ExecutionOutcome, ExecutionOutcomeKind,
 };
 
 /// Authority envelope fields shared by every domain adapter.
@@ -135,8 +131,6 @@ pub enum CatalogAdapterError {
     AuthorityScopeMismatch,
     #[error("delegation, pursuit and run lineage do not form a canonical execution identity")]
     InvalidExecutionIdentity,
-    #[error("a waiting Goal Pursuit has no durable wait barrier")]
-    MissingGoalWaitBarrier,
     #[error("a stable runtime error code is not a valid catalog error class")]
     InvalidErrorClass,
 }
@@ -567,115 +561,6 @@ pub fn adapt_artifact_event(
         )?],
     };
     Ok(drafts)
-}
-
-pub fn adapt_standing_goal(
-    context: CatalogEventContext,
-    goal: &StandingGoal,
-) -> Result<Vec<CatalogFactDraft>, CatalogAdapterError> {
-    if goal.tenant_id != context.tenant_id || goal.conversation_id != context.conversation_id {
-        return Err(CatalogAdapterError::AuthorityScopeMismatch);
-    }
-    Ok(vec![context.draft(
-        CatalogSourceIdentity::Goal(goal.goal_id),
-        goal.revision,
-        CatalogFactKind::StandingGoalStateChanged(match goal.status {
-            StandingGoalStatus::Draft => CatalogStandingGoalStatus::Draft,
-            StandingGoalStatus::Active => CatalogStandingGoalStatus::Active,
-            StandingGoalStatus::Paused => CatalogStandingGoalStatus::Paused,
-            StandingGoalStatus::Achieved => CatalogStandingGoalStatus::Achieved,
-            StandingGoalStatus::Failed => CatalogStandingGoalStatus::Failed,
-            StandingGoalStatus::Cancelled => CatalogStandingGoalStatus::Cancelled,
-        }),
-    )?])
-}
-
-pub fn adapt_goal_pursuit(
-    context: CatalogEventContext,
-    pursuit: &GoalPursuit,
-) -> Result<Vec<CatalogFactDraft>, CatalogAdapterError> {
-    if pursuit.tenant_id != context.tenant_id {
-        return Err(CatalogAdapterError::AuthorityScopeMismatch);
-    }
-    let status = match pursuit.status {
-        GoalPursuitStatus::Pending => CatalogGoalPursuitStatus::Pending,
-        GoalPursuitStatus::Running => CatalogGoalPursuitStatus::Running,
-        GoalPursuitStatus::Waiting => CatalogGoalPursuitStatus::Waiting(map_goal_wait_reason(
-            pursuit
-                .wait_barrier
-                .as_ref()
-                .ok_or(CatalogAdapterError::MissingGoalWaitBarrier)?
-                .kind,
-        )),
-        GoalPursuitStatus::Paused => CatalogGoalPursuitStatus::Paused,
-        GoalPursuitStatus::Achieved => CatalogGoalPursuitStatus::Achieved,
-        GoalPursuitStatus::Failed => CatalogGoalPursuitStatus::Failed,
-        GoalPursuitStatus::Cancelled => CatalogGoalPursuitStatus::Cancelled,
-    };
-    let mut drafts = vec![context.draft(
-        CatalogSourceIdentity::GoalPursuit(pursuit.pursuit_id),
-        pursuit.revision,
-        CatalogFactKind::GoalPursuitStateChanged(Some(status)),
-    )?];
-
-    let action_kind = pursuit
-        .wait_barrier
-        .as_ref()
-        .and_then(|barrier| match barrier.kind {
-            GoalWaitKind::CompletionConfirmation => Some(CatalogActionKind::Confirmation),
-            GoalWaitKind::ExternalDependency => Some(CatalogActionKind::Dependency),
-            GoalWaitKind::UserInput => Some(CatalogActionKind::UserInput),
-            GoalWaitKind::Approval => Some(CatalogActionKind::Approval),
-            GoalWaitKind::RetryBackoff => None,
-        });
-    let action = match action_kind {
-        Some(kind) => CatalogFactKind::ActionOpened {
-            identity: CatalogActionIdentity::GoalPursuit(pursuit.pursuit_id),
-            kind,
-        },
-        None => CatalogFactKind::ActionClosed {
-            identity: CatalogActionIdentity::GoalPursuit(pursuit.pursuit_id),
-        },
-    };
-    drafts.push(context.draft(
-        CatalogSourceIdentity::GoalPursuit(pursuit.pursuit_id),
-        pursuit.revision,
-        action,
-    )?);
-    Ok(drafts)
-}
-
-fn map_goal_wait_reason(kind: GoalWaitKind) -> CatalogRunWaitReason {
-    match kind {
-        GoalWaitKind::UserInput => CatalogRunWaitReason::UserInput,
-        GoalWaitKind::Approval => CatalogRunWaitReason::Approval,
-        GoalWaitKind::ExternalDependency => CatalogRunWaitReason::Dependency,
-        GoalWaitKind::RetryBackoff => CatalogRunWaitReason::RetryBackoff,
-        GoalWaitKind::CompletionConfirmation => CatalogRunWaitReason::Confirmation,
-    }
-}
-
-pub fn adapt_goal_evaluation(
-    context: CatalogEventContext,
-    evaluation: &GoalEvaluation,
-) -> Result<Vec<CatalogFactDraft>, CatalogAdapterError> {
-    if evaluation.tenant_id != context.tenant_id {
-        return Err(CatalogAdapterError::AuthorityScopeMismatch);
-    }
-    let outcome = match evaluation.verdict {
-        GoalVerdict::Continue | GoalVerdict::Waiting => None,
-        GoalVerdict::Achieved => Some(ExecutionOutcome::completed()),
-        GoalVerdict::Failed => Some(ExecutionOutcome {
-            kind: ExecutionOutcomeKind::Failed,
-            error_class: None,
-            recoverability: Some(CatalogRecoverability::Unknown),
-        }),
-    };
-    Ok(vec![context.draft(
-        CatalogSourceIdentity::GoalEvaluation(evaluation.evaluation_id),
-        1,
-        CatalogFactKind::GoalEvaluation { outcome },
-    )?])
 }
 
 fn failed_outcome(error: &ErrorInfo) -> Result<ExecutionOutcome, CatalogAdapterError> {

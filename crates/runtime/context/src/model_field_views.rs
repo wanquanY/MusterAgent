@@ -77,7 +77,7 @@ pub(crate) fn contract(key: &str) -> Option<&'static str> {
         "tasks.executions.list@1",
         "tasks.executions.list@2",
         "sources.attachments.import@1",
-        "goal.get@1",
+        // Historical replay views for sealed pre-retirement Goal Snapshots.
         "goal.list@1",
         "goal.report_progress@2",
         "audio.narration.create@1",

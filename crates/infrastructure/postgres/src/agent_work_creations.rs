@@ -1,7 +1,5 @@
 //! Original owner receipts are attached once by the original Publication owner.
 //! No matching of model prose, titles, timestamps or adjacent messages is used.
-pub(crate) mod readiness;
-pub(crate) mod visibility;
 use musteragent_identity::*;
 use musteragent_runtime_session::*;
 use sqlx::Row;
@@ -56,22 +54,7 @@ async fn record_at_home(
         .bind(c.reference.agent_id.into_uuid()).bind(c.run_id.into_uuid()).bind(c.reference.kind as i16)
         .bind(c.reference.id).bind(i64::try_from(c.revision).map_err(|_|Error::Corrupt)?)
         .bind(category as i16).bind(title).bind(c.created_at.unix_millis()).bind(device)
-        .execute(&mut *tx).await.map_err(db)?;
-    if c.reference.kind == AgentWorkKind::Goal {
-        sqlx::query(
-            "INSERT INTO agent.owner_goal_setup_deliveries(creation_id)
-            SELECT $1 FROM runtime.standing_goals g WHERE g.goal_id=$2 AND g.tenant_id=$3
-              AND g.owner_principal_id=$4 AND g.target_agent_id=$5 AND g.mode=2",
-        )
-        .bind(c.invocation_id.into_uuid())
-        .bind(c.reference.id)
-        .bind(c.actor.tenant_id.into_uuid())
-        .bind(c.actor.principal_id.into_uuid())
-        .bind(c.reference.agent_id.into_uuid())
-        .execute(tx)
-        .await
-        .map_err(db)?;
-    }
+        .execute(tx).await.map_err(db)?;
     Ok(())
 }
 
@@ -116,16 +99,9 @@ pub(crate) async fn attach<'a>(
           AND w.tenant_id=c.tenant_id AND w.owner_id=c.owner_id AND w.agent_id=c.agent_id AND w.erasure_job_id IS NULL)
         WHEN 2 THEN EXISTS(SELECT 1 FROM agent.owner_schedules s WHERE s.schedule_id=c.work_id
           AND s.tenant_id=c.tenant_id AND s.owner_id=c.owner_id AND s.agent_id=c.agent_id AND s.status<>'deleted')
-        WHEN 3 THEN EXISTS(SELECT 1 FROM runtime.standing_goals g
-          JOIN agent.dialogue_sessions s ON s.source_goal_id=g.goal_id AND s.tenant_id=g.tenant_id
-            AND s.owner_id=g.owner_principal_id AND s.conversation_id=g.conversation_id AND s.subject_kind='goal'
-          WHERE g.goal_id=c.work_id AND g.tenant_id=c.tenant_id AND g.owner_principal_id=c.owner_id
-            AND g.target_agent_id=c.agent_id AND s.agent_id=c.agent_id AND g.mode=2
-            AND NOT EXISTS(SELECT 1 FROM runtime.goal_deletions d WHERE d.tenant_id=g.tenant_id AND d.goal_id=g.goal_id))
+        -- Retired Goal creations (3) stay as historical, unavailable receipts.
         ELSE false END AS available FROM agent.agent_work_creation_publications c
         WHERE c.entry_id=ANY($1) AND c.tenant_id=$2 AND c.owner_id=$3
-          AND NOT EXISTS(SELECT 1 FROM agent.owner_goal_setup_deliveries d WHERE d.creation_id=c.creation_id AND d.ready_at_ms IS NULL
-            AND NOT EXISTS(SELECT 1 FROM agent.owner_goal_draft_registrations r WHERE r.creation_id=c.creation_id))
         ORDER BY c.created_at_ms,c.creation_id")
         .bind(ids).bind(actor.tenant_id.into_uuid()).bind(actor.principal_id.into_uuid())
         .fetch_all(tx).await.map_err(db)?;

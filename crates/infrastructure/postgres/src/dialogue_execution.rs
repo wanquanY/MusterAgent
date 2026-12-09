@@ -9,7 +9,6 @@ use sqlx::{PgConnection, Row};
 
 pub(crate) mod agent;
 pub(crate) mod commit;
-pub(crate) mod snapshot;
 
 #[derive(Clone)]
 pub struct PostgresDialogueExecutionStore {

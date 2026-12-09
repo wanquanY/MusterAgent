@@ -171,13 +171,14 @@ mod tests {
     #[test]
     fn private_tool_profiles_round_trip_without_reinterpreting_historical_runs() {
         use musteragent_runtime_snapshot::PrivateToolPolicy;
-        let legacy_profile = PrivateToolPolicy::evaluation("runtime.evaluation.decide@1").unwrap();
+        const DREAM_KEY: &str = "runtime.dream.submit_experience_candidates@2";
+        let legacy_profile = PrivateToolPolicy::dream(DREAM_KEY).unwrap();
         let mut historical = RunExecutionPolicySnapshot::production_defaults();
         historical.private_tool_minimum_window = Duration::ZERO;
         let old_wire = execution_policy(SnapshotWireSchema::Current, &historical);
         assert_eq!(old_wire.private_tool_minimum_window_ms, 0);
         let restored = decode_execution_policy(old_wire).unwrap();
-        let old = PrivateToolPolicy::evaluation("runtime.evaluation.decide@1")
+        let old = PrivateToolPolicy::dream(DREAM_KEY)
             .unwrap()
             .with_minimum_window(restored.private_tool_minimum_window);
         assert_eq!(
@@ -189,7 +190,7 @@ mod tests {
         let new_wire = execution_policy(SnapshotWireSchema::Current, &admitted);
         assert_eq!(new_wire.private_tool_minimum_window_ms, 60_000);
         let restored = decode_execution_policy(new_wire).unwrap();
-        let current = PrivateToolPolicy::evaluation("runtime.evaluation.decide@1")
+        let current = PrivateToolPolicy::dream(DREAM_KEY)
             .unwrap()
             .with_minimum_window(restored.private_tool_minimum_window);
         assert_eq!(current.liveness.windows().idle, Duration::from_secs(60));
@@ -199,13 +200,13 @@ mod tests {
         for seconds in [120, 180, 600] {
             let mut previous = admitted;
             previous.private_tool_minimum_window = Duration::from_secs(seconds);
-            let pinned = PrivateToolPolicy::evaluation("runtime.evaluation.decide@1")
+            let pinned = PrivateToolPolicy::dream(DREAM_KEY)
                 .unwrap()
                 .with_minimum_window(previous.private_tool_minimum_window);
             let restored =
                 decode_execution_policy(execution_policy(SnapshotWireSchema::Current, &previous))
                     .unwrap();
-            let recovered = PrivateToolPolicy::evaluation("runtime.evaluation.decide@1")
+            let recovered = PrivateToolPolicy::dream(DREAM_KEY)
                 .unwrap()
                 .with_minimum_window(restored.private_tool_minimum_window);
             assert_eq!(recovered.liveness.reference(), pinned.liveness.reference());

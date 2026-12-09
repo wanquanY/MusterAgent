@@ -8,10 +8,7 @@ impl PostgresAdmissionStore {
         source: &RuntimeSnapshotContent,
     ) -> Result<crate::ledger::StagedLedgerAppend, PostgresAdmissionError> {
         batch.validate().map_err(PostgresAdmissionError::Contract)?;
-        let admission = RunAdmissionRef {
-            derived_goal: source.owner_goal_authority.is_some(),
-            ..RunAdmissionRef::from(batch)
-        };
+        let admission = RunAdmissionRef::from(batch);
         let mut prepared = match self
             .ledger
             .begin_append_in_transaction(tx, &batch.append)
@@ -28,7 +25,7 @@ impl PostgresAdmissionStore {
             .snapshots
             .decode_runtime_snapshot(&batch.runtime_snapshot.encoded_snapshot)
             .map_err(|_| PostgresAdmissionError::SnapshotGrantProjectionMismatch)?;
-        if source.owner_goal_authority != snapshot.owner_goal_authority {
+        if source.owner_goal_authority.is_some() || snapshot.owner_goal_authority.is_some() {
             return Err(PostgresAdmissionError::SnapshotGrantProjectionMismatch);
         }
         validate_snapshot_grant_projection_ref(&snapshot, admission)?;
@@ -77,19 +74,10 @@ impl PostgresAdmissionStore {
             .snapshots
             .decode_runtime_snapshot(&batch.runtime_snapshot.encoded_snapshot)
             .map_err(|_| PostgresAdmissionError::SnapshotGrantProjectionMismatch)?;
-        if decoded.owner_goal_authority != source.owner_goal_authority
-            || decoded.owner_goal_authority.as_ref().is_some_and(|a| {
-                a.context_cut.tenant_id != batch.actor.tenant_id
-                    || a.context_cut.owner_id != batch.actor.principal_id
-                    || a.context_cut.agent_id != decoded.agent.agent_id
-            })
-        {
+        if source.owner_goal_authority.is_some() || decoded.owner_goal_authority.is_some() {
             return Err(PostgresAdmissionError::SnapshotGrantProjectionMismatch);
         }
-        let admission = RunAdmissionRef {
-            derived_goal: source.owner_goal_authority.is_some(),
-            ..RunAdmissionRef::from(batch)
-        };
+        let admission = RunAdmissionRef::from(batch);
         validate_snapshot_grant_projection_ref(&decoded, admission)?;
         Ok(decoded)
     }

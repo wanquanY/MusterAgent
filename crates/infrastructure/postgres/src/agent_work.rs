@@ -27,20 +27,6 @@ const ROOTS: &str = "WITH task_members AS (
  SELECT 2::int,2::int,s.schedule_id,s.created_at_ms,s.status='completed'
  FROM agent.owner_schedules s
  WHERE s.tenant_id=$1 AND s.owner_id=$2 AND s.agent_id=$3 AND s.source_run_id IS NULL AND s.status<>'deleted'
- UNION ALL
- SELECT 3::int,CASE WHEN g.mode=2 THEN 3 ELSE 1 END,g.goal_id,g.created_at_ms,g.status IN (4,5,6)
- FROM runtime.standing_goals g
- WHERE g.tenant_id=$1 AND g.owner_principal_id=$2 AND g.target_agent_id=$3
- AND EXISTS (SELECT 1 FROM agent.dialogue_sessions p
-   WHERE p.tenant_id=g.tenant_id AND p.owner_id=g.owner_principal_id
-     AND p.agent_id=g.target_agent_id AND p.source_goal_id=g.goal_id
-     AND p.conversation_id=g.conversation_id AND p.subject_kind='goal')
- AND NOT EXISTS (SELECT 1 FROM runtime.goal_deletions d WHERE d.tenant_id=g.tenant_id AND d.goal_id=g.goal_id)
- AND ($10::bool OR NOT EXISTS (SELECT 1 FROM agent.agent_work_creation_publications c
-   JOIN agent.owner_goal_setup_deliveries d USING(creation_id)
-   WHERE c.tenant_id=g.tenant_id AND c.owner_id=g.owner_principal_id AND c.agent_id=g.target_agent_id
-     AND c.work_kind=3 AND c.work_id=g.goal_id AND d.ready_at_ms IS NULL
-     AND NOT EXISTS(SELECT 1 FROM agent.owner_goal_draft_registrations r WHERE r.creation_id=c.creation_id)))
 ), selected AS (SELECT * FROM roots WHERE created_at_ms<=$4
  AND ($5::int IS NULL OR kind=$5) AND ($6 OR NOT finished)
  AND ($7::uuid IS NULL OR (id=$7 AND kind=$8))
@@ -56,22 +42,7 @@ impl PostgresAgentWorkQuery {
             database: database.into(),
         }
     }
-    /// Internal Goal Tools must inspect and finish their own setup draft. This
-    /// is not exposed through the user directory trait or its HTTP/RPC schema.
-    pub(crate) async fn read_for_goal_tools(
-        &self,
-        r: ReadAgentWork,
-    ) -> Result<AgentWorkPage, Error> {
-        if r.kind != Some(AgentWorkKind::Goal) {
-            return Err(Error::Unavailable);
-        }
-        self.read_inner(r, true).await
-    }
-    async fn read_inner(
-        &self,
-        r: ReadAgentWork,
-        include_setup: bool,
-    ) -> Result<AgentWorkPage, Error> {
+    async fn read_inner(&self, r: ReadAgentWork) -> Result<AgentWorkPage, Error> {
         if r.actor.principal_kind != PrincipalKind::User
             || !(1..=50).contains(&r.limit)
             || r.reference
@@ -119,14 +90,14 @@ impl PostgresAgentWorkQuery {
             return Err(Error::RevisionConflict);
         }
         let count_sql = format!("{ROOTS} SELECT count(*) FROM selected");
-        let count: i64 = bind_filter(sqlx::query_scalar(&count_sql), &r, through, include_setup)
+        let count: i64 = bind_filter(sqlx::query_scalar(&count_sql), &r, through)
             .fetch_one(&mut *tx)
             .await
             .map_err(db)?;
         let sql = format!(
             "{ROOTS} SELECT kind,id,created_at_ms FROM selected
-            WHERE ($11::bigint IS NULL OR (created_at_ms,kind,id)<($11,$12,$13))
-            ORDER BY created_at_ms DESC,kind DESC,id DESC LIMIT $14"
+            WHERE ($10::bigint IS NULL OR (created_at_ms,kind,id)<($10,$11,$12))
+            ORDER BY created_at_ms DESC,kind DESC,id DESC LIMIT $13"
         );
         let rows = sqlx::query(&sql)
             .bind(r.actor.tenant_id.into_uuid())
@@ -138,7 +109,6 @@ impl PostgresAgentWorkQuery {
             .bind(r.reference.map(|v| v.id))
             .bind(r.reference.map(|v| v.kind as i32))
             .bind(r.category.map(|v| v as i32))
-            .bind(include_setup)
             .bind(r.cursor.map(|v| v.before_created_at.unix_millis()))
             .bind(r.cursor.map(|v| v.before_kind as i32))
             .bind(r.cursor.map(|v| v.before_id))
@@ -207,7 +177,6 @@ fn bind_filter<'a>(
     q: sqlx::query::QueryScalar<'a, sqlx::Postgres, i64, sqlx::postgres::PgArguments>,
     r: &ReadAgentWork,
     through: i64,
-    include_setup: bool,
 ) -> sqlx::query::QueryScalar<'a, sqlx::Postgres, i64, sqlx::postgres::PgArguments> {
     q.bind(r.actor.tenant_id.into_uuid())
         .bind(r.actor.principal_id.into_uuid())
@@ -218,7 +187,6 @@ fn bind_filter<'a>(
         .bind(r.reference.map(|v| v.id))
         .bind(r.reference.map(|v| v.kind as i32))
         .bind(r.category.map(|v| v as i32))
-        .bind(include_setup)
 }
 fn db(_: sqlx::Error) -> Error {
     Error::Infrastructure
@@ -227,7 +195,6 @@ fn kind(v: i32) -> Result<AgentWorkKind, Error> {
     match v {
         1 => Ok(AgentWorkKind::WorkItem),
         2 => Ok(AgentWorkKind::Schedule),
-        3 => Ok(AgentWorkKind::Goal),
         _ => Err(Error::Corrupt),
     }
 }
@@ -282,66 +249,12 @@ async fn load_records(
             });
         }
     }
-    let goal_ids = ids(AgentWorkKind::Goal);
-    if !goal_ids.is_empty() {
-        let sql = format!(
-            "{} WHERE goal.tenant_id=$1 AND goal.owner_principal_id=$2 AND goal.target_agent_id=$3 AND goal.goal_id=ANY($4)",
-            crate::standing_goal::GOAL_SELECT
-        );
-        let goals = sqlx::query(&sql)
-            .bind(r.actor.tenant_id.into_uuid())
-            .bind(r.actor.principal_id.into_uuid())
-            .bind(r.agent_id.into_uuid())
-            .bind(&goal_ids)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(db)?
-            .iter()
-            .map(crate::standing_goal::row_decode::decode_goal)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| Error::Corrupt)?;
-        // Pausing clears active_pursuit_id in the original Goal owner. Keep the
-        // latest Pursuit visible so a paused definition does not lose its work
-        // state or the revision required by the original resume command.
-        let sql = format!(
-            "{} WHERE pursuit.tenant_id=$1 AND pursuit.goal_id=ANY($2)
-            AND pursuit.pursuit_id=(SELECT latest.pursuit_id FROM runtime.goal_pursuits latest
-                WHERE latest.tenant_id=pursuit.tenant_id AND latest.goal_id=pursuit.goal_id
-                ORDER BY latest.started_at_ms DESC,latest.pursuit_id DESC LIMIT 1)",
-            crate::standing_goal::PURSUIT_SELECT
-        );
-        let mut pursuits = HashMap::new();
-        for row in sqlx::query(&sql)
-            .bind(r.actor.tenant_id.into_uuid())
-            .bind(&goal_ids)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(db)?
-        {
-            let value = crate::standing_goal::row_decode::decode_pursuit(&row)
-                .map_err(|_| Error::Corrupt)?;
-            pursuits.insert(value.goal_id, value);
-        }
-        for value in goals {
-            let pursuit = pursuits.remove(&value.goal_id);
-            if value
-                .active_pursuit_id
-                .is_some_and(|id| pursuit.as_ref().is_none_or(|p| p.pursuit_id != id))
-            {
-                return Err(Error::Corrupt);
-            }
-            output.insert(
-                (AgentWorkKind::Goal, value.goal_id.into_uuid()),
-                AgentWorkRecord::Goal { value, pursuit },
-            );
-        }
-    }
     Ok(output)
 }
 
 impl AgentWorkQuery for PostgresAgentWorkQuery {
     fn read(&self, request: ReadAgentWork) -> ApplicationFuture<'_, Result<AgentWorkPage, Error>> {
-        Box::pin(self.read_inner(request, false))
+        Box::pin(self.read_inner(request))
     }
 }
 

@@ -1,5 +1,4 @@
 use super::*;
-use crate::{GoalStartAdmissionCommit, StandingGoalStart};
 use musteragent_event_envelope::ExecutionScope;
 
 impl RuntimeApplication {
@@ -9,23 +8,7 @@ impl RuntimeApplication {
         signed_grant: SignedExecutionGrant,
         selection: AdmissionSelection,
     ) -> Result<CommandAck, RuntimeError> {
-        self.submit_admission(command, signed_grant, selection, None)
-            .await
-    }
-
-    /// Starts an existing, exact Draft with its first source message. Native
-    /// transports must persist both the command and start intent before I/O.
-    /// This API does not itself supply a durable native delivery owner.
-    pub async fn start_standing_goal(
-        &self,
-        command: CommandEnvelope<SubmitMessage>,
-        signed_grant: SignedExecutionGrant,
-        selection: AdmissionSelection,
-        start: StandingGoalStart,
-    ) -> Result<CommandAck, RuntimeError> {
-        start.validate().map_err(|_| invalid_submit(&command))?;
-        self.submit_admission(command, signed_grant, selection, Some(start))
-            .await
+        self.submit_admission(command, signed_grant, selection).await
     }
 
     async fn submit_admission(
@@ -33,14 +16,12 @@ impl RuntimeApplication {
         command: CommandEnvelope<SubmitMessage>,
         signed_grant: SignedExecutionGrant,
         selection: AdmissionSelection,
-        goal_start: Option<StandingGoalStart>,
     ) -> Result<CommandAck, RuntimeError> {
         if command.payload.project_task_target.is_some()
-            && (goal_start.is_some()
-                || !matches!(
-                    command.payload.execution_scope,
-                    ExecutionScope::DevicePrivate { .. }
-                ))
+            && !matches!(
+                command.payload.execution_scope,
+                ExecutionScope::DevicePrivate { .. }
+            )
         {
             return Err(invalid_submit(&command));
         }
@@ -58,10 +39,7 @@ impl RuntimeApplication {
             .metadata
             .conversation_guard
             .ok_or_else(|| invalid_submit(&command))?;
-        let message_fingerprint = submit_command_fingerprint(&command, &selection);
-        let command_fingerprint = goal_start.map_or(message_fingerprint, |start| {
-            start.command_fingerprint(message_fingerprint)
-        });
+        let command_fingerprint = submit_command_fingerprint(&command, &selection);
         let ids = admission_identities_for_command(&command).ok_or_else(|| invariant(&command))?;
         {
             let replay = self
@@ -255,29 +233,15 @@ impl RuntimeApplication {
             content_stage,
             sandbox_routing: selection.sandbox_routing,
         };
-        let committed = if let Some(start) = goal_start {
-            self.store
-                .admit_goal_start(
-                    command.metadata.command_id,
-                    command.metadata.correlation_id,
-                    selection.surface,
-                    GoalStartAdmissionCommit {
-                        admission: commit,
-                        start,
-                        message_fingerprint,
-                    },
-                )
-                .await
-        } else {
-            self.store
-                .admit_content(
-                    command.metadata.command_id,
-                    command.metadata.correlation_id,
-                    selection.surface,
-                    commit,
-                )
-                .await
-        };
+        let committed = self
+            .store
+            .admit_content(
+                command.metadata.command_id,
+                command.metadata.correlation_id,
+                selection.surface,
+                commit,
+            )
+            .await;
         let receipt = match committed {
             Ok(receipt) => receipt,
             Err(error) => {

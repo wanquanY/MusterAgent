@@ -123,6 +123,8 @@ fn task_transport_does_not_invent_support_for_other_contracts() {
         "tasks.verify@1",
         "tasks.followup@2",
         "tasks.amend@1",
+        "goal.create@3",
+        "goal.draft.save@1",
         "sample_queue.my_tasks.list@1",
     ] {
         assert!(
@@ -130,15 +132,9 @@ fn task_transport_does_not_invent_support_for_other_contracts() {
             "{key}"
         );
     }
-    for key in [
-        "goal.create@3",
-        "goal.draft.save@1",
-        "tasks.executions.list@2",
-    ] {
-        assert!(
-            !DeviceResourceOperation::from_tool_key(key)
-                .expect("valid test fixture")
-                .is_task()
-        );
-    }
+    assert!(
+        !DeviceResourceOperation::from_tool_key("tasks.executions.list@2")
+            .expect("valid test fixture")
+            .is_task()
+    );
 }

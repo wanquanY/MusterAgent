@@ -1,24 +1,16 @@
 //! The original publication source is a closed business subject, not necessarily
-//! a user message. Goal runs retain their own authority and public provenance.
+//! a user message. Retired Goal runs can no longer publish.
 use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum PublicationSubject {
     Intent(UserIntentId),
     WorkItem(UserIntentId),
-    Goal { goal_id: GoalId, run_id: RunId },
 }
 impl PublicationSubject {
     pub(super) fn intent(self) -> Option<UserIntentId> {
         match self {
             Self::Intent(id) | Self::WorkItem(id) => Some(id),
-            Self::Goal { .. } => None,
-        }
-    }
-    pub(super) fn goal(self) -> Option<GoalId> {
-        match self {
-            Self::Goal { goal_id, .. } => Some(goal_id),
-            _ => None,
         }
     }
     pub(super) fn public_intent(self) -> Option<UserIntentId> {
@@ -94,21 +86,8 @@ pub(super) async fn load_source(
                 unsigned(row.try_get("permission_revision").map_err(db)?)?,
             )
         }
-        "goal" => {
-            if row.try_get::<i16, _>("activity_kind").map_err(db)? != 3 {
-                return Err(DialogueStoreError::Unavailable.into());
-            }
-            let authority =
-                crate::dialogue_execution::snapshot::goal_authority(tx, actor, agent_id, run_id)
-                    .await?;
-            (
-                PublicationSubject::Goal {
-                    goal_id: authority.goal_id,
-                    run_id,
-                },
-                authority.permission_revision,
-            )
-        }
+        // Goal execution is retired; a historical Goal Run cannot publish.
+        "goal" => return Err(DialogueStoreError::Unavailable.into()),
         _ => return Err(DialogueStoreError::Corrupt.into()),
     };
     Ok(Source {

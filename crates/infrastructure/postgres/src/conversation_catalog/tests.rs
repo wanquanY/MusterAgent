@@ -307,20 +307,6 @@ async fn cloud_claim_reduce_delivery_and_receipt_are_transactional() {
     fixture.commit().await.expect("commit fixture");
 
     let store = PostgresConversationCatalogStore::new(pool.clone());
-    assert!(
-        store
-            .list_goal_projection_snapshots(20)
-            .await
-            .expect("query empty Goal projection work")
-            .is_empty()
-    );
-    assert!(
-        store
-            .list_goal_evaluation_projection_snapshots(20)
-            .await
-            .expect("query empty Goal evaluation projection work")
-            .is_empty()
-    );
     let message_id = MessageId::generate();
     let draft = CatalogFactDraft {
         control_home: RuntimeHome::Cloud,

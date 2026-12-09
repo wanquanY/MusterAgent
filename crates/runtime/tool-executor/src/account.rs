@@ -9,8 +9,7 @@ use musteragent_identity::PrincipalKind;
 use musteragent_loop::LoopPortError;
 use musteragent_run::AttemptContext;
 use musteragent_runtime_automation::{
-    CloudDelegationTools, DelegationError, OwnerGoalToolError, OwnerGoalTools,
-    OwnerScheduleToolError, OwnerScheduleTools,
+    CloudDelegationTools, DelegationError, OwnerScheduleToolError, OwnerScheduleTools,
 };
 use musteragent_runtime_capability::DialogueToolInvocation;
 use musteragent_runtime_capability::{
@@ -31,30 +30,13 @@ pub struct AccountCapabilityHandler {
 }
 enum AccountToolOwner {
     Delegation(Arc<dyn CloudDelegationTools>),
-    Goals(Arc<dyn OwnerGoalTools>),
     Schedules(Arc<dyn OwnerScheduleTools>),
 }
 enum AccountToolError {
     Delegation(DelegationError),
-    Goals(OwnerGoalToolError),
     Schedules(OwnerScheduleToolError),
 }
 impl AccountCapabilityHandler {
-    pub fn goals(
-        manifest: CapabilityManifest,
-        content: Arc<dyn ContentStore>,
-        owner: Arc<dyn OwnerGoalTools>,
-        clock: Arc<dyn RuntimeClock>,
-        receipts: Arc<dyn musteragent_runtime_capability::OriginalToolReceiptReader>,
-    ) -> Self {
-        Self {
-            manifest,
-            content,
-            owner: AccountToolOwner::Goals(owner),
-            clock,
-            receipts,
-        }
-    }
     pub fn schedules(
         manifest: CapabilityManifest,
         content: Arc<dyn ContentStore>,
@@ -101,7 +83,7 @@ impl AccountCapabilityHandler {
         {
             return Err(port(ErrorCode::RuntimeSnapshotInvalid, false));
         }
-        // Goal creation and schedule management require a direct input root.
+        // Schedule management requires a direct input root.
         if material.actor.principal_kind != PrincipalKind::User
             || (material.run_context.delegation_id.is_some()
                 && !matches!(self.owner, AccountToolOwner::Delegation(_)))
@@ -109,9 +91,7 @@ impl AccountCapabilityHandler {
                 material,
                 invocation.workspace_id,
             )
-            || ((matches!(self.owner, AccountToolOwner::Schedules(_))
-                || (matches!(self.owner, AccountToolOwner::Goals(_))
-                    && !matches!(invocation.tool_key.as_str(), "goal.get@3" | "goal.list@2")))
+            || (matches!(self.owner, AccountToolOwner::Schedules(_))
                 && (material.run_context.parent_run_id.is_some()
                     || !material.policy_basis.as_ref().is_some_and(|basis| {
                         !basis.source_records.is_empty()
@@ -158,19 +138,6 @@ impl AccountCapabilityHandler {
                     | "delegation.cancel@2"
                     | "delegation.retry@2"
             ),
-            AccountToolOwner::Goals(_) => matches!(
-                key,
-                "goal.create@3"
-                    | "goal.draft.save@1"
-                    | "goal.get@3"
-                    | "goal.list@2"
-                    | "goal.update@3"
-                    | "goal.sources.catalog@1"
-                    | "goal.sources.resources@1"
-                    | "goal.sources.configure@1"
-                    | "goal.sources.list@1"
-                    | "goal.change_status@2"
-            ),
             AccountToolOwner::Schedules(_) => matches!(
                 key,
                 "schedules.list@1"
@@ -192,16 +159,10 @@ impl AccountCapabilityHandler {
             "delegation.list@1"
                 | "delegation.receive@1"
                 | "delegation.join@4"
-                | "goal.get@3"
-                | "goal.list@2"
-                | "goal.sources.catalog@1"
-                | "goal.sources.resources@1"
-                | "goal.sources.list@1"
                 | "schedules.list@1"
                 | "schedules.list@2"
                 | "schedules.history@1"
         );
-        let source_tool = key.starts_with("goal.sources.");
         let command = DialogueToolInvocation {
             actor: material.actor,
             agent_id: material.agent_id,
@@ -219,10 +180,6 @@ impl AccountCapabilityHandler {
                 .invoke(attempt, command)
                 .await
                 .map_err(AccountToolError::Delegation),
-            AccountToolOwner::Goals(owner) => owner
-                .invoke(attempt, command)
-                .await
-                .map_err(AccountToolError::Goals),
             AccountToolOwner::Schedules(owner) => owner
                 .invoke(attempt, command)
                 .await
@@ -273,7 +230,6 @@ impl AccountCapabilityHandler {
                     &error.to_string(),
                 )
             }
-            Err(AccountToolError::Goals(error)) => goal_failure(error, source_tool),
             Err(AccountToolError::Schedules(error)) => configuration_failure(error),
         }
     }
@@ -437,56 +393,6 @@ fn configuration_failure(
             ErrorCode::InternalInvariantViolated,
             false,
             "Schedule execution custody could not be verified",
-        ),
-    };
-    failure(code, retryable, message)
-}
-fn goal_failure(
-    error: OwnerGoalToolError,
-    source_tool: bool,
-) -> Result<DispatchedCapabilityOutcome, LoopPortError> {
-    use musteragent_runtime_automation::owner_event_sources::OwnerGoalSourceRefusal as Source;
-    let (code, retryable, message) = match error {
-        OwnerGoalToolError::StaleFence => {
-            return Err(port(ErrorCode::AttemptLeaseStale, false));
-        }
-        OwnerGoalToolError::Forbidden => (
-            ErrorCode::PolicyDenied,
-            false,
-            if source_tool {
-                Source::AccessDenied.safe_message()
-            } else {
-                "Manage standing tasks only for the current Agent and a direct user request"
-            },
-        ),
-        OwnerGoalToolError::InvalidArguments => (
-            ErrorCode::InvalidCommand,
-            false,
-            if source_tool {
-                Source::InvalidArguments.safe_message()
-            } else {
-                "Provide a task title, instructions, a stable action key and valid completion rules"
-            },
-        ),
-        OwnerGoalToolError::Conflict => (
-            ErrorCode::IdempotencyConflict,
-            false,
-            "The original task command has different accepted arguments. Preserve the action key and exact original definition when recovering its receipt",
-        ),
-        OwnerGoalToolError::SourceRevisionConflict => (
-            ErrorCode::ResourceRevisionConflict,
-            false,
-            Source::RevisionConflict.safe_message(),
-        ),
-        OwnerGoalToolError::Infrastructure => (
-            ErrorCode::DependencyUnavailable,
-            true,
-            "Standing tasks are temporarily unavailable",
-        ),
-        OwnerGoalToolError::Corrupt => (
-            ErrorCode::InternalInvariantViolated,
-            false,
-            "Standing task execution custody could not be verified",
         ),
     };
     failure(code, retryable, message)

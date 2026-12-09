@@ -272,12 +272,13 @@ impl PostgresScheduleDispatcher {
                 .replace_active_runs(tx, &row, schedule, occurrence, now)
                 .await;
         }
-        let source = crate::cloud_admission::source(
+        let mut source = crate::cloud_admission::source(
             &mut tx,
             RunId::from_uuid(row.try_get("source_run_id").map_err(db)?)
                 .map_err(|_| Error::Corrupt)?,
         )
         .await?;
+        source.strip_retired_goal(self.content.as_ref()).await?;
         let input = self
             .content
             .put(PutContent {
@@ -406,12 +407,13 @@ impl PostgresScheduleDispatcher {
                 .replace_active_runs(tx, &row, schedule, occurrence, now)
                 .await;
         }
-        let source = crate::cloud_admission::source(
+        let mut source = crate::cloud_admission::source(
             &mut tx,
             RunId::from_uuid(row.try_get("source_run_id").map_err(db)?)
                 .map_err(|_| Error::Corrupt)?,
         )
         .await?;
+        source.strip_retired_goal(self.content.as_ref()).await?;
         if !source.snapshot.application_catalogs.is_empty() {
             return Err(Error::ApplicationCatalogUnsupported);
         }

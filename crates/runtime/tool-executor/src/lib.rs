@@ -64,7 +64,10 @@ mod schema_validation;
 mod skill;
 mod skill_preview;
 pub use skill_preview::SkillPreviewCapabilityHandler;
-mod standing_goal;
+mod retired_goal;
+pub use retired_goal::{
+    GOAL_RETIRED, GOAL_RETIRED_ERROR_CODE, GOAL_RETIRED_MESSAGE, is_retired_goal_tool,
+};
 mod vision;
 
 pub use approval_reviewer::{
@@ -98,7 +101,6 @@ pub use memory::MemoryCapabilityHandler;
 pub use plan::ExecutionPlanCapabilityHandler;
 pub use resource::ResourceCapabilityHandler;
 pub use skill::{SkillDiscoveryCapabilityHandler, SkillExecutionResources};
-pub use standing_goal::{STANDING_GOAL_TOOL_KEYS, StandingGoalCapabilityHandler};
 pub use vision::{VisionCapabilityHandler, vision_model_context};
 
 mod account;

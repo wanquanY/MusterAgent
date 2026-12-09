@@ -5,10 +5,7 @@ mod running_loop;
 use musteragent_content_ref::{ContentRef, MediaType};
 use musteragent_identity::{Actor, InvocationId, PrincipalKind};
 use musteragent_object_store::ObjectStoreBlobStore;
-use musteragent_postgres::{
-    PostgresContentStore, PostgresDelegationHistorySource, PostgresStandingGoalJudgeRunSource,
-};
-use musteragent_runtime_automation::EvaluationAgentStateSource;
+use musteragent_postgres::{PostgresContentStore, PostgresDelegationHistorySource};
 use musteragent_runtime_content::{ContentStore, PutContent};
 use musteragent_runtime_data_access::delegation_history::{
     DelegationHistorySource, HistoryAccess, HistoryError, HistoryInput, HistoryView,
@@ -61,43 +58,6 @@ async fn model(
     .await
     .expect("seed model terminal");
     id
-}
-
-#[tokio::test]
-async fn goal_stall_uses_the_latest_three_durable_model_positions() {
-    let pg = IsolatedPostgres::start_with_pgvector()
-        .await
-        .expect("valid test fixture");
-    let pool = pg.pool().await.expect("valid test fixture");
-    musteragent_conformance::migrate(&pool)
-        .await
-        .expect("valid test fixture");
-    let (f, _) = running_loop::seed_running_loop(&pool).await;
-    let content = Arc::new(PostgresContentStore::new(
-        pool.clone(),
-        Arc::new(ObjectStoreBlobStore::in_memory()),
-        running_loop::keyring(),
-    ));
-    let source = PostgresStandingGoalJudgeRunSource::new(pool.clone(), content);
-    for sequence in 1..=3 {
-        model(&pool, f, sequence, 1).await;
-        assert_eq!(
-            source
-                .decision_protocol_stalled(f.run_id)
-                .await
-                .expect("valid test fixture"),
-            sequence == 3
-        );
-    }
-    model(&pool, f, 4, 2).await;
-    assert!(
-        !source
-            .decision_protocol_stalled(f.run_id)
-            .await
-            .expect("valid test fixture"),
-        "the newest tool call breaks the consecutive no-decision sequence"
-    );
-    pool.close().await;
 }
 
 #[tokio::test]

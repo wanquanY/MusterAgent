@@ -5,13 +5,10 @@ use musteragent_definition::{AgentDefinition, AgentVersion};
 use musteragent_discovery::PriorToolExposure;
 use musteragent_event_envelope::RuntimeHome;
 use musteragent_identity::{
-    Actor, ContextBranchId, ConversationId, CorrelationId, GoalId, GoalPursuitId, HomeEpoch,
-    IdempotencyKey, InterSessionMessageId, LedgerOffset, ParticipantId, RunId, TenantId,
-    UtcTimestamp,
+    Actor, ContextBranchId, ConversationId, CorrelationId, HomeEpoch, IdempotencyKey,
+    InterSessionMessageId, LedgerOffset, ParticipantId, RunId, TenantId, UtcTimestamp,
 };
-use musteragent_ledger::{
-    AdmissionBatch, AppendReceipt, CoordinationAdmissionBatch, StandingGoalAdmissionBatch,
-};
+use musteragent_ledger::{AdmissionBatch, AppendReceipt, CoordinationAdmissionBatch};
 use musteragent_runtime_content::AdmissionContentStage;
 use musteragent_runtime_contract::{ErrorCode, OpaqueDiagnosticRef, TraceContext};
 
@@ -191,14 +188,4 @@ impl CoordinationAdmissionCommit {
             .validate()
             .map_err(|_| ErrorCode::ContentIntegrityFailed)
     }
-}
-
-/// Durable commit for one message-free standing Goal continuation Run.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StandingGoalAdmissionCommit {
-    pub authority: AdmissionAuthority,
-    pub command_id: musteragent_identity::CommandId,
-    pub goal_id: GoalId,
-    pub pursuit_id: GoalPursuitId,
-    pub batch: StandingGoalAdmissionBatch,
 }

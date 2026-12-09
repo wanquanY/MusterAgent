@@ -11,7 +11,6 @@ pub(super) enum Prepared {
         Box<crate::work_item_execution::native::PreparedNativeWorkItem>,
         CapabilityResult,
     ),
-    Goal(Box<goals::Prepared>, CapabilityResult),
     File(FileToolPreparation, Vec<ContentRef>),
     Memory(Box<crate::memory::native::NativeMemoryPrepared>),
     Resource(ResourceToolPreparation),
@@ -22,7 +21,6 @@ impl Prepared {
     pub fn authorized_content(&self) -> &[ContentRef] {
         match self {
             Self::Task(plan, _) => plan.authorized_content(),
-            Self::Goal(plan, _) => plan.authorized_content(),
             Self::Query(_, refs) | Self::File(_, refs) => refs,
             _ => &[],
         }
@@ -79,9 +77,6 @@ pub(super) async fn prepare(
     let inv = invocation(&auth)?;
     if auth.request.command().operation().is_task() {
         return tasks::prepare(store, auth, content).await;
-    }
-    if auth.request.command().operation().is_goal() {
-        return goals::prepare(store, auth).await;
     }
 
     if auth.request.command().operation().is_memory() {

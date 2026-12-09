@@ -12,18 +12,13 @@ mod control;
 mod execution;
 mod read_budget;
 mod record;
-mod standing_goal_admission;
 pub use read_budget::{LEDGER_RECORD_ENVELOPE_BUDGET_BYTES, LedgerReadBudget};
-pub use standing_goal_admission::{
-    StandingGoalAdmissionFence, StandingGoalAdmissionSource, StandingGoalCommitOutcome,
-};
 
 pub use admission::{
     AdmissionBatch, AdmissionBatchError, AdmissionConversationTitle, AdmissionReceipt,
     AdmissionStore, CoordinationAdmissionBatch, DelegationAdmissionBatch,
     MaintenanceAdmissionBatch, MaintenanceAdmissionFailureClass, MaintenanceAdmissionStore,
     MaintenanceRuntimeSnapshotBlob, RetryAdmissionBatch, RuntimeSnapshotBlob,
-    StandingGoalAdmissionBatch, StandingGoalAdmissionContext,
 };
 pub use admission_snapshot::AdmissionSnapshotRef;
 pub use control::{

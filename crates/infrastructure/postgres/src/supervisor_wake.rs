@@ -10,7 +10,6 @@ pub enum SupervisorLane {
     Dispatch,
     Control,
     Report,
-    Goal,
     Catalog,
 }
 impl SupervisorLane {
@@ -19,7 +18,6 @@ impl SupervisorLane {
             "dispatch" => Self::Dispatch,
             "control" => Self::Control,
             "report" => Self::Report,
-            "goal" => Self::Goal,
             _ => return None,
         })
     }
@@ -36,13 +34,6 @@ impl SupervisorLane {
         let elapsed = i64::try_from(scan.as_millis()).unwrap_or(i64::MAX);
         let deadline: Option<i64> = match self {
             Self::Catalog => return Ok(ceiling),
-            Self::Goal => sqlx::query_scalar(
-                "WITH clock AS (SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint ms)
-                 SELECT least((SELECT min(continuation_due_at_ms) FROM runtime.goal_pursuits
-                   WHERE status=1 AND continuation_due_at_ms >= ms-$1),
-                   (SELECT min(wait_resume_not_before_ms) FROM runtime.goal_pursuits
-                   WHERE status=3 AND wait_kind=4 AND wait_resume_not_before_ms >= ms-$1)) - ms FROM clock"
-            ).bind(elapsed).fetch_one(pool).await?,
             lane => {
                 let kinds: &[&str] = match lane {
                     Self::Dispatch => &["execution_requested", "execution_reported"],
@@ -65,7 +56,7 @@ impl SupervisorLane {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct SupervisorWakes([watch::Sender<u64>; 5]);
+pub(crate) struct SupervisorWakes([watch::Sender<u64>; 4]);
 impl Default for SupervisorWakes {
     fn default() -> Self {
         Self(std::array::from_fn(|_| watch::channel(0).0))
@@ -131,7 +122,6 @@ mod tests {
             SupervisorLane::Dispatch,
             SupervisorLane::Control,
             SupervisorLane::Report,
-            SupervisorLane::Goal,
         ] {
             let ceiling = Duration::from_secs(33);
             assert_eq!(

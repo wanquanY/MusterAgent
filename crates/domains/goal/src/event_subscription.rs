@@ -1,5 +1,8 @@
 //! Logical source consumers of existing Owner-scoped StandingGoals.
 //!
+//! Historical, read-only: Owner Goals and their `goal.sources.*` event sources
+//! were retired on 2026-12-09. These types remain only to decode stored records.
+//!
 //! Source capture, credentials and provider cursors remain with the source
 //! owner. These references do not grant authority or create a worker/queue.
 use std::{collections::BTreeSet, fmt, num::NonZeroU64};

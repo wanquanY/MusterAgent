@@ -6,7 +6,6 @@ mod executions;
 mod failure;
 mod file_material;
 mod file_transfer;
-mod goals;
 pub(crate) mod mutation;
 mod native_input;
 mod prepare;
@@ -35,7 +34,6 @@ pub struct PostgresDeviceResourceStore {
     reference_keys: Arc<OpaqueRefKeyring>,
     file_material: Arc<std::sync::Mutex<file_material::FileMaterial>>,
     task_targets: Option<Arc<dyn WorkItemDeviceTargetAuthority>>,
-    source_selection: Option<Arc<dyn owner_event_sources::OwnerGoalSourceSelection>>,
 }
 impl PostgresDeviceResourceStore {
     pub fn new(
@@ -49,17 +47,9 @@ impl PostgresDeviceResourceStore {
             reference_keys,
             file_material: Arc::new(std::sync::Mutex::new(file_material::FileMaterial::default())),
             task_targets: None,
-            source_selection: None,
         }
     }
 
-    pub fn with_source_selection(
-        mut self,
-        selection: Arc<dyn owner_event_sources::OwnerGoalSourceSelection>,
-    ) -> Self {
-        self.source_selection = Some(selection);
-        self
-    }
     pub fn with_work_item_targets(
         mut self,
         targets: Arc<dyn WorkItemDeviceTargetAuthority>,

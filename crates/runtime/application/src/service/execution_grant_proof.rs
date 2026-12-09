@@ -13,7 +13,7 @@ use crate::runtime_error;
 impl RuntimeApplication {
     /// Installs the canonical signed-grant proof adapter required by any home
     /// that must preserve authorization lineage beyond the source Run (for
-    /// example durable Standing Goal continuations).
+    /// example Device execution handoffs and retries).
     #[must_use]
     pub fn with_execution_grant_proof_encoder(
         mut self,

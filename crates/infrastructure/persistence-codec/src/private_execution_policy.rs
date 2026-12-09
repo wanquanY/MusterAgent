@@ -41,8 +41,6 @@ pub fn decode_private_tool_policy(
     schema: &str,
     bytes: &[u8],
     key: &str,
-    evaluation_run: bool,
-    ordinary: &dyn musteragent_context::RuntimeSnapshotDecoder,
 ) -> Result<Option<musteragent_runtime_snapshot::PrivateToolPolicy>, SnapshotCodecError> {
     use musteragent_runtime_snapshot::PrivateToolPolicy;
     let private = match schema {
@@ -60,29 +58,7 @@ pub fn decode_private_tool_policy(
                 )
             })
         }
-
-        _ => {
-            let snapshot = ordinary
-                .decode_runtime_snapshot(bytes)
-                .map_err(|_| SnapshotCodecError::InvalidContract)?;
-            snapshot
-                .validate_liveness_schema()
-                .map_err(|_| SnapshotCodecError::InvalidContract)?;
-            if snapshot.execution_policy.liveness.is_none() {
-                return Err(SnapshotCodecError::InvalidContract);
-            }
-            // The original locked Run owns the role. Current evaluators retain
-            // ordinary tools and Skills; a closed legacy discovery profile is
-            // neither required nor sufficient to authorize their protocol tools.
-            if evaluation_run {
-                PrivateToolPolicy::evaluation(key).map(|policy| {
-                    policy
-                        .with_minimum_window(snapshot.execution_policy.private_tool_minimum_window)
-                })
-            } else {
-                None
-            }
-        }
+        _ => None,
     };
     Ok(private)
 }

@@ -152,6 +152,20 @@ impl DurableAgentLoop {
         persist_port_failure(&*self.journal, attempt, execution, stage, error).await
     }
 
+    /// Terminalizes an Attempt whose Activity kind has been retired (the
+    /// Standing Goal Evaluation lane). No policy, model or Tool is loaded; the
+    /// Run fails closed with a non-retryable `CapabilityUnavailable` so a
+    /// residual pre-retirement Attempt can never be re-routed to another lane.
+    pub async fn fail_retired_activity(&self, attempt: &AttemptContext) -> AgentLoopExit {
+        persist_failure_without_policy(
+            &*self.journal,
+            attempt,
+            AgentLoopFailureStage::LoadPolicy,
+            ErrorCode::CapabilityUnavailable,
+        )
+        .await
+    }
+
     pub(super) async fn fail_without_policy(
         &self,
         attempt: &AttemptContext,

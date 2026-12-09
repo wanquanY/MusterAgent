@@ -20,7 +20,6 @@ pub(super) async fn require_quiescent(
         OR EXISTS(SELECT 1 FROM approval.interactions WHERE tenant_id=$1 AND conversation_id=$2 AND status=1)
         OR EXISTS(SELECT 1 FROM runtime.model_invocations model JOIN runtime.runs run ON run.run_id=model.run_id
             WHERE run.tenant_id=$1 AND run.conversation_id=$2 AND model.status=1 AND run.status NOT IN (5,6,7,8))
-        OR EXISTS(SELECT 1 FROM runtime.standing_goals WHERE tenant_id=$1 AND conversation_id=$2 AND status IN (1,2,3))
         OR EXISTS(SELECT 1 FROM resource.edit_sessions WHERE tenant_id=$1 AND scope_kind=2 AND scope_id=$2
             AND (state IN (2,7) OR (state=1 AND expires_at_ms > floor(extract(epoch FROM clock_timestamp())*1000)::bigint)))
         OR EXISTS(SELECT 1 FROM resource.change_sets WHERE tenant_id=$1 AND scope_kind=2 AND scope_id=$2 AND status=1)")

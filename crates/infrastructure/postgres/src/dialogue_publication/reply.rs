@@ -257,6 +257,9 @@ async fn cloud_subject(
             )
             .await
         }
+        // Goal is retired: a historical Goal result can no longer be acquired
+        // or consumed as a reply target; already accepted bindings stay readable.
+        "goal" if lock => Err(Error::Unavailable),
         "goal" => {
             let goal_id = id::<GoalId>(&row, "source_goal_id")?;
             if goal_id != id::<GoalId>(p, "source_goal_id")?

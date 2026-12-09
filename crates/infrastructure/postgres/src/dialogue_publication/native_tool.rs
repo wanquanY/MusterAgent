@@ -167,7 +167,7 @@ impl PostgresFencedDialogueToolPublication {
             .bind(&prepared.tool_key).bind(prepared.request.sha256.into_bytes().to_vec())
             .bind(prepared.publication.purpose.as_str())
             .bind(i16::try_from(contents.len()).map_err(|_| Failure::Corrupt)?)
-            .bind(now.unix_millis()).bind(source.subject.goal().map(GoalId::into_uuid)).execute(&mut *tx).await.map_err(database_error)?;
+            .bind(now.unix_millis()).bind(None::<uuid::Uuid>).execute(&mut *tx).await.map_err(database_error)?;
         for (ordinal, (content, authorized)) in contents.into_iter().enumerate() {
             let delivery_id = CommandId::from_uuid(uuid::Uuid::new_v5(
                 &invocation_id.into_uuid(),

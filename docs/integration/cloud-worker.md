@@ -192,7 +192,7 @@ lookup forwards the dispatched headers.
 store, model provider, metering encoder, dispatcher, extension registry, keyrings
 and liveness clock. `kernel_dispatcher(ToolServices)` composes the native tools,
 including interaction, discovery, plans, files, resources, memory, skills,
-WorkItems, schedules, standing goals, history, publication, vision and sandbox jobs.
+WorkItems, schedules, history, publication, vision and sandbox jobs.
 External capabilities and media providers are explicit registrations. Missing
 host services produce typed unavailable errors. No product RPC adapter is linked.
 
@@ -234,8 +234,7 @@ Their append-only PostgreSQL facts and outbox observations share the conversatio
 commit lane and exact attempt fence. State roots are host-owned absolute paths.
 Background and resumed work have no synthetic command ingress. The library host
 can register extensions; the worker supplies the real restricted subagent port
-using `subagent_agents`. The standalone extension registry is empty. Maintenance runs use the Dream policy; evaluation runs use the standing
-goal evaluation policy. Neither path is coerced into chat.
+using `subagent_agents`. The standalone extension registry is empty. Maintenance runs use the Dream policy; residual pre-retirement evaluation Attempts fail closed with `CapabilityUnavailable` without loading a policy or executing a model or tool. Neither path is coerced into chat.
 
 ## Immutable host tool publications
 

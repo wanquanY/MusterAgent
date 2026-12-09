@@ -17,9 +17,9 @@ pub enum ActivityKind {
     Automation,
     Delegation,
     Maintenance,
-    /// Independent system-Agent evaluation. It reuses the complete Agent Loop
-    /// with a private read-only Inspection/Decision capability profile; its
-    /// output is a Runtime receipt and never a user-facing Assistant message.
+    /// Historical decode-only variant: Standing Goal evaluation Runs were
+    /// retired on 2026-12-09. Retained for Ledger replay and residual Attempt
+    /// fail-closed terminalization.
     Evaluation,
 }
 
@@ -100,9 +100,7 @@ pub enum ActivityEvent {
         input_manifest_ref: ContentRef,
         model_input_ref: ContentRef,
     },
-    /// Runtime-private context for one bounded continuation Run of a durable
-    /// standing Goal. It carries exact Goal/Pursuit provenance and immutable
-    /// content references without synthesizing a Conversation message.
+    /// Historical decode-only event: Standing Goal was retired on 2026-12-09.
     StandingGoalContextProjected {
         goal_id: GoalId,
         pursuit_id: GoalPursuitId,
@@ -110,10 +108,7 @@ pub enum ActivityEvent {
         previous_evaluation_summary_ref: Option<ContentRef>,
         input_refs: Vec<ContentRef>,
     },
-    /// Runtime-private input for the built-in Evaluation Agent. Evaluation is
-    /// a separately admitted, metered Agent Run whose private Inspection and
-    /// Decision Tools cannot enter the user-visible execution capability
-    /// catalog. Only its accepted Decision Tool receipt is authoritative.
+    /// Historical decode-only event: Standing Goal evaluation was retired on 2026-12-09.
     StandingGoalJudgeContextProjected {
         goal_id: GoalId,
         pursuit_id: GoalPursuitId,

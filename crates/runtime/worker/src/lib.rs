@@ -61,6 +61,9 @@ impl AttemptExecutor for DurableAgentLoop {
         telemetry: AttemptTelemetryContext,
         supervisor: InvocationSupervisor,
     ) -> AttemptFuture<'_> {
+        if attempt.activity_kind == ActivityKind::Evaluation {
+            return Box::pin(async move { self.fail_retired_activity(&attempt.context).await });
+        }
         Box::pin(DurableAgentLoop::execute(
             self,
             attempt.context,
@@ -71,26 +74,22 @@ impl AttemptExecutor for DurableAgentLoop {
 }
 
 /// Closed worker router. Interactive, coordination, automation and delegation
-/// Attempts retain the ordinary Agent Loop; Maintenance and Evaluation
-/// Attempts are handed to separately constructed system-Agent executors with
-/// no fallback to interactive behavior.
+/// Attempts retain the ordinary Agent Loop; Maintenance Attempts are handed to
+/// a separately constructed system-Agent executor with no fallback to
+/// interactive behavior. The Standing Goal Evaluation lane is retired: a
+/// residual Evaluation Attempt is terminalized by the ordinary loop's
+/// fail-closed path and never executes a model or Tool.
 pub struct ActivityKindAttemptExecutor {
     regular: Arc<dyn AttemptExecutor>,
     maintenance: Arc<dyn AttemptExecutor>,
-    evaluation: Arc<dyn AttemptExecutor>,
 }
 
 impl ActivityKindAttemptExecutor {
     #[must_use]
-    pub fn new(
-        regular: Arc<dyn AttemptExecutor>,
-        maintenance: Arc<dyn AttemptExecutor>,
-        evaluation: Arc<dyn AttemptExecutor>,
-    ) -> Self {
+    pub fn new(regular: Arc<dyn AttemptExecutor>, maintenance: Arc<dyn AttemptExecutor>) -> Self {
         Self {
             regular,
             maintenance,
-            evaluation,
         }
     }
 }
@@ -104,8 +103,8 @@ impl AttemptExecutor for ActivityKindAttemptExecutor {
     ) -> AttemptFuture<'_> {
         match attempt.activity_kind {
             ActivityKind::Maintenance => self.maintenance.execute(attempt, telemetry, supervisor),
-            ActivityKind::Evaluation => self.evaluation.execute(attempt, telemetry, supervisor),
-            ActivityKind::Chat
+            ActivityKind::Evaluation
+            | ActivityKind::Chat
             | ActivityKind::Coordination
             | ActivityKind::Automation
             | ActivityKind::Delegation => self.regular.execute(attempt, telemetry, supervisor),
@@ -1704,16 +1703,12 @@ mod tests {
     async fn maintenance_attempts_never_fall_back_to_the_regular_executor() {
         let regular_calls = Arc::new(Mutex::new(Vec::new()));
         let maintenance_calls = Arc::new(Mutex::new(Vec::new()));
-        let evaluation_calls = Arc::new(Mutex::new(Vec::new()));
         let router = ActivityKindAttemptExecutor::new(
             Arc::new(RouteRecordingExecutor {
                 calls: Arc::clone(&regular_calls),
             }),
             Arc::new(RouteRecordingExecutor {
                 calls: Arc::clone(&maintenance_calls),
-            }),
-            Arc::new(RouteRecordingExecutor {
-                calls: Arc::clone(&evaluation_calls),
             }),
         );
         let claimed = receipt();
@@ -1737,19 +1732,12 @@ mod tests {
             *maintenance_calls.lock().expect("maintenance calls"),
             vec![ActivityKind::Maintenance]
         );
-        assert!(
-            evaluation_calls
-                .lock()
-                .expect("evaluation calls")
-                .is_empty()
-        );
     }
 
     #[tokio::test]
-    async fn evaluation_attempts_always_use_the_dedicated_system_agent_executor() {
+    async fn retired_evaluation_attempts_never_reach_the_maintenance_executor() {
         let regular_calls = Arc::new(Mutex::new(Vec::new()));
         let maintenance_calls = Arc::new(Mutex::new(Vec::new()));
-        let evaluation_calls = Arc::new(Mutex::new(Vec::new()));
         let router = ActivityKindAttemptExecutor::new(
             Arc::new(RouteRecordingExecutor {
                 calls: Arc::clone(&regular_calls),
@@ -1757,15 +1745,12 @@ mod tests {
             Arc::new(RouteRecordingExecutor {
                 calls: Arc::clone(&maintenance_calls),
             }),
-            Arc::new(RouteRecordingExecutor {
-                calls: Arc::clone(&evaluation_calls),
-            }),
         );
         let claimed = receipt();
         let telemetry = (*claimed.telemetry).clone();
         let context = attempt_context(&claimed);
 
-        let exit = router
+        router
             .execute(
                 DispatchedAttempt {
                     context,
@@ -1776,8 +1761,8 @@ mod tests {
             )
             .await;
 
-        assert_eq!(exit, AgentLoopExit::AlreadyTerminal);
-        assert!(regular_calls.lock().expect("regular calls").is_empty());
+        // The regular lane is the ordinary Agent Loop, whose executor
+        // terminalizes Evaluation without loading a policy.
         assert!(
             maintenance_calls
                 .lock()
@@ -1785,7 +1770,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            *evaluation_calls.lock().expect("evaluation calls"),
+            *regular_calls.lock().expect("regular calls"),
             vec![ActivityKind::Evaluation]
         );
     }

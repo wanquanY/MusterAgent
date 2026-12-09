@@ -1,8 +1,7 @@
-//! Account-readable roots over the existing WorkItem, Schedule and Goal owners.
+//! Account-readable roots over the existing WorkItem and Schedule owners.
 //! No task lifecycle, execution queue or writable aggregate lives in this view.
 use crate::WorkItemAuthorityRecord;
 use crate::{DialogueStoreError, OwnerSchedule};
-use musteragent_goal::{GoalPursuit, StandingGoal};
 use musteragent_identity::{Actor, AgentId, UtcTimestamp};
 use musteragent_runtime_contract::ApplicationFuture;
 
@@ -10,6 +9,8 @@ use musteragent_runtime_contract::ApplicationFuture;
 pub enum AgentWorkKind {
     WorkItem = 1,
     Schedule = 2,
+    /// Retired Goal roots. Only historical outbox/creation records carry this code;
+    /// no Goal root is listed or created.
     Goal = 3,
 }
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -57,6 +58,10 @@ pub struct ReadAgentWork {
     pub reference: Option<AgentWorkReference>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Bounded page view (<= 50 records) over original WorkItem and Schedule owners."
+)]
 #[derive(Debug, Clone)]
 pub enum AgentWorkRecord {
     WorkItem(WorkItemAuthorityRecord),
@@ -70,10 +75,6 @@ pub enum AgentWorkRecord {
         value: OwnerSchedule,
         created_at: UtcTimestamp,
         updated_at: UtcTimestamp,
-    },
-    Goal {
-        value: StandingGoal,
-        pursuit: Option<GoalPursuit>,
     },
 }
 

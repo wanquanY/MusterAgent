@@ -390,18 +390,6 @@ async fn lock_publication_authority(
             return Err(DialogueStoreError::RevisionConflict.into());
         }
     }
-    if let PublicationSubject::Goal { run_id, .. } = source.subject {
-        let cut = crate::dialogue_context::run::run_cut(tx, run_id, true)
-            .await?
-            .ok_or(DialogueStoreError::Unavailable)?;
-        if cut.tenant_id != source.actor.tenant_id
-            || cut.owner_id != source.actor.principal_id
-            || cut.agent_id != source.agent_id
-            || cut.dialogue_id != source.dialogue_id
-        {
-            return Err(DialogueStoreError::Unavailable.into());
-        }
-    }
     dialogue_row(&row).map_err(Into::into)
 }
 
@@ -467,7 +455,7 @@ async fn publish_in_transaction(
             .bind(match &delivery.source { PublicationSource::ReturnedFileToolOwner(id,_) | PublicationSource::ToolOwner(id) | PublicationSource::FileToolOwner(id, _) => Some(id.into_uuid()), _ => None })
             .bind(if matches!(source.execution_home, PublicationHome::Device(_)) && matches!(source.subject, PublicationSubject::WorkItem(_)) { "work_item" } else { "intent" })
             .bind(match &delivery.source { PublicationSource::NativeTerminalOwner(id) => Some(id.into_uuid()), _ => None })
-            .bind(source.subject.goal().map(GoalId::into_uuid))
+            .bind(None::<uuid::Uuid>)
             .bind(match &delivery.source {PublicationSource::TaskResultOwner(item)=>Some(item.item_id),_=>None})
             .execute(&mut *tx).await.map_err(db)?;
     if !progress && matches!(entry.content, AgentDialogueContent::AgentMessage { .. }) {

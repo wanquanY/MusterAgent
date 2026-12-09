@@ -72,11 +72,6 @@ pub(crate) fn project_material(
     material: &mut ContextMaterial,
     mut project: impl FnMut(&mut CanonicalMessage, ResultView) -> Result<(), ContextPlanError>,
 ) -> Result<(), ContextPlanError> {
-    let legacy_references = material
-        .runtime_snapshot
-        .tools
-        .iter()
-        .any(|tool| tool.manifest.key.as_str() == "goal.report_progress@1");
     // Resolve the logical Tool from the sealed snapshot, never from untrusted
     // result JSON or name prefixes that could also belong to third-party tools.
     let policies: BTreeMap<_, _> = material
@@ -88,12 +83,10 @@ pub(crate) fn project_material(
                 && material.runtime_snapshot.discovery.as_ref().is_some_and(|d| matches!(d.discovery_policy_ref.as_str(),
                     musteragent_runtime_snapshot::DIALOGUE_TASK_RESULT_DISCOVERY_POLICY | musteragent_runtime_snapshot::DIALOGUE_DEVICE_TASK_RESULT_DISCOVERY_POLICY)) {
                 Some(ResultView::ReturnedToRequester)
-            } else if !legacy_references {
+            } else {
                 crate::model_field_views::contract(tool.manifest.key.as_str())
                     .map(ResultView::ModelFields)
                     .or_else(|| ResultView::for_tool(tool.manifest.key.logical_key()))
-            } else {
-                ResultView::for_tool(tool.manifest.key.logical_key())
             })
             .map(|view| (tool.manifest.wire_name.clone(), view))
         })

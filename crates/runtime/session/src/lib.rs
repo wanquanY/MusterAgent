@@ -21,9 +21,6 @@ pub use dialogue_run_control::*;
 mod dialogue_execution_activity;
 pub use dialogue_execution_activity::*;
 
-mod goal_start;
-pub use goal_start::*;
-
 pub mod agent_work;
 pub use agent_work::*;
 
@@ -106,16 +103,6 @@ pub use device_terminal::*;
 pub mod device_context;
 pub use device_context::*;
 
-pub use musteragent_runtime_automation::{
-    StandingGoalAdmissionFence, StandingGoalAdmissionOutcome,
-};
-
-pub mod owner_goal_execution;
-pub use owner_goal_execution::*;
-
-pub mod owner_goal_tools;
-pub use owner_goal_tools::*;
-
 pub mod agent_artifact_sharing;
 pub use agent_artifact_sharing::*;
 
@@ -128,7 +115,6 @@ pub use deployment::*;
 pub use musteragent_runtime_capability::{DialogueToolInvocation, DialogueToolResult};
 
 pub mod owner_event_sources;
-pub use owner_event_sources::GoalSourceCommandIdentity;
 pub mod dialogue_history_search;
 pub use dialogue_history_search::*;
 pub mod public_reactions;

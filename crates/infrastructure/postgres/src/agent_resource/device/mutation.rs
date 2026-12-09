@@ -158,7 +158,6 @@ pub(super) async fn apply(
             crate::work_item_execution::native::commit(conn, context, *plan, result, task_targets)
                 .await?
         }
-        prepare::Prepared::Goal(plan, result) => goals::commit(conn, *plan, result).await?,
 
         prepare::Prepared::Memory(prepared) => (
             crate::memory::native::apply(conn, *prepared).await?,

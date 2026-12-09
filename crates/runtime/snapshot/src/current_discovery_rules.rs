@@ -50,27 +50,6 @@ pub(super) fn allows(role: Role, key: &str, ceiling: bool) -> bool {
         "agents.self.inspect" => interactive && version == "1",
         "agents.self.configure" => interactive && version == "2",
         "environments.inspect" | "environments.list" => dialogue_family && version == "2",
-        "goal.create" | "goal.update" => {
-            if dialogue_family {
-                version != "2" && (interactive || version != "3")
-            } else {
-                version != "3"
-            }
-        }
-        "goal.change_status" => {
-            if dialogue_family {
-                version != "1" && (interactive || version != "2")
-            } else {
-                version != "2"
-            }
-        }
-        "goal.get" => version != if dialogue_family { "2" } else { "3" },
-        "goal.list" => version != if dialogue_family { "1" } else { "2" },
-        "goal.draft.save"
-        | "goal.sources.catalog"
-        | "goal.sources.configure"
-        | "goal.sources.list"
-        | "goal.sources.resources" => interactive && version == "1",
         "agenda.list" | "agenda.changes.apply" => {
             dialogue_family && matches!(version, "1" | "2" | "3")
         }
@@ -115,8 +94,7 @@ fn closed_family(logical: &str) -> bool {
         "agenda.",
         "tasks.",
         "schedules.",
-        "goal.sources.",
-        "goal.draft.",
+        "goal.",
         "agents.self.",
         "environments.",
         "owner.sources.",
@@ -146,10 +124,6 @@ fn report_execution_allowed(logical: &str, key: &str) -> bool {
     logical != "user_memory.remember"
         && !matches!(
             key,
-            "goal.get@3"
-                | "goal.list@2"
-                | "sources.attachments.import@1"
-                | "tasks.handoff@1"
-                | "tasks.start@3"
+            "sources.attachments.import@1" | "tasks.handoff@1" | "tasks.start@3"
         )
 }

@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use musteragent_conversation::{ConversationEvent, MessageRole, PartialMessageReason};
 use musteragent_event_envelope::{LedgerCursor, LedgerMetadata, RuntimeHome};
-use musteragent_goal::{GoalEvaluation, GoalPursuit, StandingGoal};
 use musteragent_identity::{
     Actor, ConversationId, HomeEpoch, LedgerOffset, ParticipantId, PrincipalId, RunId, TenantId,
     UtcTimestamp,
@@ -15,8 +14,8 @@ use musteragent_runtime_contract::{ApplicationFuture, CancelReason};
 use crate::{
     CatalogAttentionAudience, CatalogEventContext, CatalogFactDraft,
     CatalogProjectionApplyDisposition, CatalogRunProjectionContext, SubscriptionError,
-    adapt_activity_event, adapt_artifact_event, adapt_conversation_event, adapt_goal_evaluation,
-    adapt_goal_pursuit, adapt_interaction_event, adapt_run_event, adapt_standing_goal,
+    adapt_activity_event, adapt_artifact_event, adapt_conversation_event, adapt_interaction_event,
+    adapt_run_event,
 };
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -41,22 +40,6 @@ pub struct CatalogRunAuthority {
     pub pursuit_id: Option<musteragent_identity::GoalPursuitId>,
     pub requested_by_participant_id: ParticipantId,
     pub cancellation: Option<CatalogRunCancellationAuthority>,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct CatalogGoalProjectionSnapshot {
-    pub control_home: RuntimeHome,
-    pub home_epoch: HomeEpoch,
-    pub goal: StandingGoal,
-    pub pursuit: Option<GoalPursuit>,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct CatalogGoalEvaluationProjectionSnapshot {
-    pub control_home: RuntimeHome,
-    pub home_epoch: HomeEpoch,
-    pub conversation_id: ConversationId,
-    pub evaluation: GoalEvaluation,
 }
 
 /// One canonical Conversation sequence item consumed by the Catalog projector.
@@ -143,22 +126,6 @@ pub trait ConversationCatalogProjectionPort: Send + Sync {
         run_id: RunId,
     ) -> ApplicationFuture<'_, Result<CatalogRunAuthority, ConversationCatalogProjectorError>>;
 
-    fn list_goal_projection_snapshots(
-        &self,
-        limit: u16,
-    ) -> ApplicationFuture<
-        '_,
-        Result<Vec<CatalogGoalProjectionSnapshot>, ConversationCatalogProjectorError>,
-    >;
-
-    fn list_goal_evaluation_projection_snapshots(
-        &self,
-        limit: u16,
-    ) -> ApplicationFuture<
-        '_,
-        Result<Vec<CatalogGoalEvaluationProjectionSnapshot>, ConversationCatalogProjectorError>,
-    >;
-
     fn apply_catalog_fact(
         &self,
         draft: CatalogFactDraft,
@@ -241,71 +208,14 @@ impl ConversationCatalogLedgerProjector {
                     .push(CatalogProjectionDeferral { authority, error }),
             }
         }
-        let goal_snapshots = self
+        // The durable store independently proves each Ledger checkpoint is at
+        // its current stream head before releasing a Conversation. Facts from
+        // the retired Goal owners were projected before retirement and remain
+        // read-only Catalog rows.
+        report.finalized_bootstraps = self
             .catalog
-            .list_goal_projection_snapshots(self.authority_limit)
+            .finalize_bootstrap_receipts(self.authority_limit, now)
             .await?;
-        let goal_page_exhausted = goal_snapshots.len() < usize::from(self.authority_limit);
-        for snapshot in goal_snapshots {
-            let context = goal_context(
-                snapshot.control_home,
-                snapshot.home_epoch,
-                snapshot.goal.tenant_id,
-                snapshot.goal.conversation_id,
-                snapshot.goal.updated_at,
-            );
-            for draft in adapt_standing_goal(context, &snapshot.goal)
-                .map_err(|_| ConversationCatalogProjectorError::Corrupt)?
-            {
-                report.projected_facts += usize::from(
-                    self.catalog.apply_catalog_fact(draft).await?
-                        != CatalogProjectionApplyDisposition::Duplicate,
-                );
-            }
-            if let Some(pursuit) = snapshot.pursuit {
-                for draft in adapt_goal_pursuit(context, &pursuit)
-                    .map_err(|_| ConversationCatalogProjectorError::Corrupt)?
-                {
-                    report.projected_facts += usize::from(
-                        self.catalog.apply_catalog_fact(draft).await?
-                            != CatalogProjectionApplyDisposition::Duplicate,
-                    );
-                }
-            }
-        }
-        let evaluation_snapshots = self
-            .catalog
-            .list_goal_evaluation_projection_snapshots(self.authority_limit)
-            .await?;
-        let evaluation_page_exhausted =
-            evaluation_snapshots.len() < usize::from(self.authority_limit);
-        for snapshot in evaluation_snapshots {
-            let context = goal_context(
-                snapshot.control_home,
-                snapshot.home_epoch,
-                snapshot.evaluation.tenant_id,
-                snapshot.conversation_id,
-                snapshot.evaluation.occurred_at,
-            );
-            for draft in adapt_goal_evaluation(context, &snapshot.evaluation)
-                .map_err(|_| ConversationCatalogProjectorError::Corrupt)?
-            {
-                report.projected_facts += usize::from(
-                    self.catalog.apply_catalog_fact(draft).await?
-                        != CatalogProjectionApplyDisposition::Duplicate,
-                );
-            }
-        }
-        // Do not establish an upgrade baseline while bounded auxiliary
-        // sources may still contain another page of historical facts. The
-        // durable store independently proves each Ledger checkpoint is at its
-        // current stream head before releasing a Conversation.
-        if goal_page_exhausted && evaluation_page_exhausted {
-            report.finalized_bootstraps = self
-                .catalog
-                .finalize_bootstrap_receipts(self.authority_limit, now)
-                .await?;
-        }
         Ok(report)
     }
 
@@ -479,27 +389,6 @@ impl ConversationCatalogLedgerProjector {
             | DomainEvent::Discovery(_) => Ok(Vec::new()),
         };
         result.map_err(|_| ConversationCatalogProjectorError::Corrupt)
-    }
-}
-
-fn goal_context(
-    control_home: RuntimeHome,
-    home_epoch: HomeEpoch,
-    tenant_id: TenantId,
-    conversation_id: ConversationId,
-    occurred_at: UtcTimestamp,
-) -> CatalogEventContext {
-    CatalogEventContext {
-        control_home,
-        home_epoch,
-        tenant_id,
-        conversation_id,
-        // Goal sources have their own stable identity and revision; this
-        // generated Ledger identity is intentionally not part of their key.
-        record_id: musteragent_identity::LedgerRecordId::generate(),
-        audience: CatalogAttentionAudience::AllParticipants,
-        occurred_at,
-        committed_at: occurred_at,
     }
 }
 
@@ -679,26 +568,6 @@ mod tests {
             Box::pin(async { Err(ConversationCatalogProjectorError::Corrupt) })
         }
 
-        fn list_goal_projection_snapshots(
-            &self,
-            _limit: u16,
-        ) -> ApplicationFuture<
-            '_,
-            Result<Vec<CatalogGoalProjectionSnapshot>, ConversationCatalogProjectorError>,
-        > {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-
-        fn list_goal_evaluation_projection_snapshots(
-            &self,
-            _limit: u16,
-        ) -> ApplicationFuture<
-            '_,
-            Result<Vec<CatalogGoalEvaluationProjectionSnapshot>, ConversationCatalogProjectorError>,
-        > {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-
         fn apply_catalog_fact(
             &self,
             draft: CatalogFactDraft,
@@ -841,26 +710,6 @@ mod tests {
                 .run_authority
                 .ok_or(ConversationCatalogProjectorError::Corrupt);
             Box::pin(async move { result })
-        }
-
-        fn list_goal_projection_snapshots(
-            &self,
-            _limit: u16,
-        ) -> ApplicationFuture<
-            '_,
-            Result<Vec<CatalogGoalProjectionSnapshot>, ConversationCatalogProjectorError>,
-        > {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-
-        fn list_goal_evaluation_projection_snapshots(
-            &self,
-            _limit: u16,
-        ) -> ApplicationFuture<
-            '_,
-            Result<Vec<CatalogGoalEvaluationProjectionSnapshot>, ConversationCatalogProjectorError>,
-        > {
-            Box::pin(async { Ok(Vec::new()) })
         }
 
         fn apply_catalog_fact(

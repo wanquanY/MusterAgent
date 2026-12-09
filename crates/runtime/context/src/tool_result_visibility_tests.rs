@@ -384,7 +384,8 @@ fn active_catalog_storage_fields_have_model_views_and_no_hash_inputs() {
     // P7 restores image/video generation, result submission and feedback.
     // Verification v3 replaces v2, so it does not add another logical tool.
     // The cloud schedule management/history publication adds five contracts.
-    check_catalog_integrity_fields(kernel_definitions(), 132);
+    // Goal retirement (2026-12-09) removes the eleven `goal.*` contracts (132 -> 121).
+    check_catalog_integrity_fields(kernel_definitions(), 121);
 }
 
 fn kernel_definitions() -> Vec<musteragent_tool::BuiltinToolDefinition> {
@@ -464,17 +465,6 @@ fn check_catalog_integrity_fields(
         let key = definition.key.as_str();
         let binding_fields: &[(&str, &str)] = match key {
             "tasks.verify@3" => &[("/properties", "manifest_sha256")],
-            "goal.sources.resources@1" => &[("/properties", "capability_sha256")],
-            "goal.sources.configure@1" => &[
-                (
-                    "/oneOf/0/properties/configuration/properties",
-                    "capability_sha256",
-                ),
-                (
-                    "/oneOf/1/properties/configuration/anyOf/0/properties",
-                    "capability_sha256",
-                ),
-            ],
             _ => &[],
         };
         for (path, name) in binding_fields {
@@ -496,23 +486,6 @@ fn check_catalog_integrity_fields(
         let schema: Value = serde_json::from_slice(&definition.output_schema_json)
             .expect("valid fixture for sample");
         let mut output = sample(&schema, "");
-        // The capability version returned here is the required input to resources/configure.
-        // Exercise exactly the published round-trip field without exempting the rest of the receipt.
-        let mut business_pins: Vec<&mut Value> = match key {
-            "goal.sources.resources@1" => output.get_mut("capability_sha256").into_iter().collect(),
-            "goal.sources.catalog@1" | "goal.sources.list@1" | "goal.sources.configure@1" => output
-                ["sources"]
-                .as_array_mut()
-                .expect("source list")
-                .iter_mut()
-                .filter_map(|source| source.get_mut("capability_sha256"))
-                .collect(),
-            _ => Vec::new(),
-        };
-        for pin in business_pins.iter_mut() {
-            assert_eq!(**pin, json!("SYSTEM_DIGEST_SENTINEL"));
-            **pin = json!("caller-selected capability version");
-        }
         if !output.to_string().contains("SYSTEM_DIGEST_SENTINEL") {
             continue;
         }

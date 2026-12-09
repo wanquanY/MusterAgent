@@ -277,12 +277,6 @@ fn product_dispatcher(
         )
         .with_execution_liveness(live_clock.clone()),
     );
-    let goals = Arc::new(
-        musteragent_runtime_automation::StandingGoalProductApplication::new(
-            Arc::new(PostgresStandingGoalProductStore::new(database.clone())),
-            content.clone(),
-        ),
-    );
     let history = Arc::new(
         musteragent_runtime_data_access::delegation_history::DelegationHistoryReader::new(
             Arc::new(PostgresDelegationHistorySource::new(
@@ -492,12 +486,6 @@ fn product_dispatcher(
                 clock.clone(),
                 journal.clone(),
             ))),
-            Kind::StandingGoal => Some(Arc::new(StandingGoalCapabilityHandler::new(
-                manifest,
-                content.clone(),
-                goals.clone(),
-                clock.clone(),
-            ))),
             Kind::History => Some(Arc::new(HistoryCapabilityHandler::new(
                 manifest,
                 content.clone(),
@@ -525,7 +513,7 @@ fn product_dispatcher(
             | Kind::Backend
             | Kind::BackendMedia
             | Kind::ExecutorEnvironment
-            | Kind::OwnerGoal
+            | Kind::RetiredGoal
             | Kind::SourceAttachment => None,
             other => {
                 return Err(format!(

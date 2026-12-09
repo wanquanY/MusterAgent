@@ -118,8 +118,6 @@ mod security_audit;
 mod skill_discovery;
 mod skill_lifecycle;
 mod skill_preview;
-mod standing_goal;
-mod standing_goal_judge;
 mod tool;
 mod tool_commit;
 mod tool_material;
@@ -207,8 +205,6 @@ pub use skill_discovery::{
 };
 pub use skill_lifecycle::PostgresSkillLifecycleStore;
 pub use skill_preview::PostgresSkillPackagePreviewStore;
-pub use standing_goal::PostgresStandingGoalProductStore;
-pub use standing_goal_judge::PostgresStandingGoalJudgeRunSource;
 pub use tool::{PostgresToolInvocationError, PostgresToolInvocationStore};
 pub use tool_commit::PostgresFencedToolInvocationJournal;
 pub use tool_material::PostgresToolExecutionMaterialSource;
@@ -251,8 +247,6 @@ pub use owned_agent::PostgresOwnedAgentStore;
 
 mod account;
 mod keyed_signal;
-mod owner_event_sources;
-pub use owner_event_sources::{PostgresOwnerEventSourceStore, SOURCE_DESIRED_TOPIC};
 mod supervisor_wake;
 pub use supervisor_wake::SupervisorLane;
 mod dialogue_feed;
@@ -291,8 +285,6 @@ pub use agent_work::PostgresAgentWorkQuery;
 pub use owner_schedule::PostgresOwnerScheduleStore;
 pub use owner_schedule::codec::{owner_schedule_definition, owner_schedule_wire};
 
-mod owner_goal_tools;
-pub use owner_goal_tools::PostgresOwnerGoalTools;
 mod owner_schedule_tools;
 pub use owner_schedule_tools::PostgresOwnerScheduleTools;
 

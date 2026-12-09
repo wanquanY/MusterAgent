@@ -7,7 +7,9 @@ pub enum ConversationPurpose {
     DialogueIntentCoordination,
     AgentWorkItemExecution,
     AgentWorkItemReport,
+    /// Historical decode-only purpose: Owner Goals were retired on 2026-12-09.
     OwnerGoalExecution,
+    /// Historical decode-only purpose: Owner Goals were retired on 2026-12-09.
     OwnerGoalCoordination,
 }
 

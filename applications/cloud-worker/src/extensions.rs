@@ -94,6 +94,16 @@ impl ExtendedWorkerExecutor {
             tools,
             self.controls.clone(),
         ));
+        if scope.run.activity_kind == musteragent_activity::ActivityKind::Evaluation {
+            return Ok(DurableAgentLoop::new(
+                self.clock.clone(),
+                ordinary,
+                self.model.clone(),
+                self.journal.clone(),
+            )
+            .fail_retired_activity(&scope.attempt)
+            .await);
+        }
         let policy: Arc<dyn LoopPolicy> = match scope.run.activity_kind {
             musteragent_activity::ActivityKind::Maintenance => Arc::new(
                 musteragent_runtime_maintenance::DreamAgentLoopPolicy::new(
@@ -109,19 +119,7 @@ impl ExtendedWorkerExecutor {
                     },
                 ),
             ),
-            musteragent_activity::ActivityKind::Evaluation => Arc::new(
-                musteragent_runtime_automation::EvaluationAgentLoopPolicy::new(
-                    ordinary,
-                    Arc::new(PostgresStandingGoalJudgeRunSource::new(
-                        self.database.pool().clone(),
-                        self.content.clone(),
-                    )),
-                    self.content.clone(),
-                    self.tool_journal.clone(),
-                    self.clock.clone(),
-                )
-                .with_execution_supervision(self.supervision.clone()),
-            ),
+            musteragent_activity::ActivityKind::Evaluation => unreachable!(),
             musteragent_activity::ActivityKind::Chat
             | musteragent_activity::ActivityKind::Coordination
             | musteragent_activity::ActivityKind::Automation

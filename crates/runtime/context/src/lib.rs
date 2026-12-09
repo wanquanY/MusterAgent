@@ -334,8 +334,6 @@ pub use planner::validate_public_delivery_repair_request;
 mod resolved_tools;
 pub use resolved_tools::{ResolvedContextTool, resolve_context_tools};
 
-mod standing_goal;
-pub use standing_goal::standing_goal_input_references;
 mod coordination;
 pub use coordination::coordination_input_text;
 

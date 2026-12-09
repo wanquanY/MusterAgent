@@ -136,7 +136,6 @@ pub(super) fn validate_initial(
 pub(super) struct RunSnapshotIdentity {
     pub schema: String,
     pub reference: musteragent_runtime_snapshot::SealedSnapshotRef,
-    pub evaluation_run: bool,
 }
 
 impl RunSnapshotIdentity {
@@ -156,7 +155,7 @@ pub(super) async fn snapshot_identity(
 ) -> Result<RunSnapshotIdentity, StoreError> {
     let row = sqlx::query(
         "SELECT snapshot.schema_version, snapshot.runtime_snapshot_id, snapshot.content_hash,
-                snapshot.body_sha256, (run.activity_kind = 6) AS evaluation_run
+                snapshot.body_sha256
          FROM runtime.runs run
          JOIN capability.runtime_snapshots snapshot
            ON snapshot.runtime_snapshot_id = run.runtime_snapshot_id
@@ -171,7 +170,6 @@ pub(super) async fn snapshot_identity(
         schema: row.try_get("schema_version")?,
         reference: crate::sealed_snapshot_ref(state.tenant_id, &row, crate::SnapshotColumns::PLAIN)
             .map_err(store_error)?,
-        evaluation_run: row.try_get("evaluation_run")?,
     })
 }
 
@@ -350,8 +348,6 @@ pub(super) async fn private_tool(
             &identity.schema,
             &bytes,
             key,
-            identity.evaluation_run,
-            journal.snapshots.as_ref(),
         )
         .map_err(|_| StoreError::Invalid);
     }
@@ -363,22 +359,7 @@ pub(super) async fn private_tool(
     if sealed.content().execution_policy.liveness.is_none() {
         return Err(StoreError::Invalid);
     }
-    // Standing Goal evaluation runs authorize their protocol tools via the
-    // locked Run role (`activity_kind = 6`).
-    if identity.evaluation_run {
-        Ok(
-            musteragent_runtime_snapshot::PrivateToolPolicy::evaluation(key).map(|policy| {
-                policy.with_minimum_window(
-                    sealed
-                        .content()
-                        .execution_policy
-                        .private_tool_minimum_window,
-                )
-            }),
-        )
-    } else {
-        Ok(None)
-    }
+    Ok(None)
 }
 
 /// Terminal custody uses the already-admitted immutable policy and original

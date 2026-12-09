@@ -72,29 +72,6 @@ impl RuntimeApplication {
         command: &CommandEnvelope<SubmitMessage>,
         selection: &AdmissionSelection,
     ) -> Result<Option<CommandAck>, RuntimeError> {
-        self.lookup_message_admission_receipt(command, selection, None)
-            .await
-    }
-
-    /// Inspect the original combined admission; never activate a Draft or
-    /// redispatch a message. A later Goal deletion does not erase this receipt.
-    pub async fn lookup_goal_start_receipt(
-        &self,
-        command: &CommandEnvelope<SubmitMessage>,
-        selection: &AdmissionSelection,
-        start: crate::StandingGoalStart,
-    ) -> Result<Option<CommandAck>, RuntimeError> {
-        start.validate().map_err(|_| invalid_submit(command))?;
-        self.lookup_message_admission_receipt(command, selection, Some(start))
-            .await
-    }
-
-    async fn lookup_message_admission_receipt(
-        &self,
-        command: &CommandEnvelope<SubmitMessage>,
-        selection: &AdmissionSelection,
-        start: Option<crate::StandingGoalStart>,
-    ) -> Result<Option<CommandAck>, RuntimeError> {
         command.validate().map_err(|_| invalid_submit(command))?;
         command
             .payload
@@ -122,11 +99,8 @@ impl RuntimeApplication {
             return Err(invalid_submit(command));
         }
         let fingerprint = submit_command_fingerprint(command, selection);
-        self.load_submission_receipt_with_fingerprint(
-            command,
-            start.map_or(fingerprint, |start| start.command_fingerprint(fingerprint)),
-        )
-        .await
+        self.load_submission_receipt_with_fingerprint(command, fingerprint)
+            .await
     }
 
     pub(super) async fn load_submission_receipt_with_fingerprint(

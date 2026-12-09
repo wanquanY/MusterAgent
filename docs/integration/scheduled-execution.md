@@ -1,8 +1,9 @@
 # Scheduled cloud execution
 
 `musteragent-schedule` owns the deterministic schedule calculations and policies.
-The goal domain reexports its contracts for compatibility; standing pursuit and
-judge execution remain independent. The PostgreSQL baseline includes the schedule tables.
+`musteragent-goal` reexports schedule contracts for compatibility after the
+2026-12-09 retirement of the Goal mechanism. The PostgreSQL baseline includes
+the schedule tables.
 
 ## Host service and tools
 
@@ -78,8 +79,8 @@ returns `Result<PreTriggerDecision, ScheduleAdmissionHookError>`:
   source Snapshot (excluding device capabilities).
 - `PreTriggerDecision::Refresh(Box<RefreshedAutomationPartition>)` replaces the
   `{ capabilities, tools, skills, discovery, prompt }` partition while keeping the
-  frozen Agent identity, model routes, policy mode, memory/instinct selections and
-  Goal authority. The refreshed Snapshot passes full admission sealing
+  frozen Agent identity, model routes, policy mode and memory/instinct selections.
+  The refreshed Snapshot passes full admission sealing
   (`RuntimeSnapshot::seal`), derived-grant projection checks (`grant_derived_<run>`),
   content authorization and `runtime.derived_run_authorities` lineage recording
   with no validation bypass; physical device capabilities are rejected.
@@ -115,11 +116,12 @@ all assistant message content references (ID/hash/media type/length). Full bytes
 remain in the Content Store. The owner can inspect the separate conversation.
 
 The current derived-admission adapter accepts cloud tenant/workspace source Runs.
-Goal-authorized source snapshots are supported. Derived tasks preserve their
-frozen Goal/Agent permission ceiling, and the original Goal and Agent owners
-check current revocation at admission and execution. Their private context does
-not claim the original pursuit's public-history window; no new Goal or pursuit
-is created. Product application catalogs return the typed
+Schedules created under a historical pre-retirement Goal-authorized source
+Snapshot unbind from retired Goal tables: derived admission checks only that the
+OwnedAgent remains active at its frozen `permission_revision` (returning
+`SourceRevoked` otherwise), strips `owner_goal_authority`, `owner.goal-source`
+prompt sections and `goal.*` capabilities/tools, and runs due occurrences as
+plain scheduled Automation Runs. Product application catalogs return the typed
 `ApplicationCatalogUnsupported` rejection at creation, exposed to tools as
 `schedule.application_catalog_source_unsupported`. See the
 [orchestration integration](cloud-orchestration.md) for source authority and

@@ -30,7 +30,6 @@ async fn expired_credentials_recover_on_the_same_model_without_premature_http_di
         ModelInvocationRouteRole::Chat,
         ModelInvocationRouteRole::Auxiliary(AuxiliaryModelRole::Vision),
         ModelInvocationRouteRole::Auxiliary(AuxiliaryModelRole::Compression),
-        ModelInvocationRouteRole::Auxiliary(AuxiliaryModelRole::GoalJudge),
     ] {
         let server = MockProviderSse::start(ProviderSseScenario::successful(vec![ProviderSseFrame::new(
             "response.completed",

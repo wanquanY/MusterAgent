@@ -502,24 +502,6 @@ pub trait RuntimeApplicationStore: Send + Sync {
         commit: AdmissionCommit,
     ) -> ApplicationFuture<'_, Result<AdmissionReceipt, RuntimeError>>;
 
-    /// An unsupported adapter must reject, never admit only the source message.
-    fn admit_goal_start(
-        &self,
-        _command_id: musteragent_identity::CommandId,
-        correlation_id: CorrelationId,
-        _surface: musteragent_scheduler::AdmissionSurface,
-        _commit: crate::GoalStartAdmissionCommit,
-    ) -> ApplicationFuture<'_, Result<AdmissionReceipt, RuntimeError>> {
-        Box::pin(async move {
-            Err(crate::runtime_error(
-                ErrorCode::PolicyDenied,
-                correlation_id,
-                false,
-                "Runtime store does not support atomic Goal start",
-            ))
-        })
-    }
-
     /// Sole-Home receipt/content/Run/outbox transaction. Unsupported stores
     /// reject explicitly; this must never fall back to ordinary admission.
     /// Independent V10 admission. Unsupported stores cannot downgrade it to V9
@@ -616,22 +598,6 @@ pub trait RuntimeApplicationStore: Send + Sync {
                 correlation_id,
                 false,
                 "Runtime store does not support cross-Conversation turn admission",
-            ))
-        })
-    }
-
-    fn admit_standing_goal(
-        &self,
-        correlation_id: CorrelationId,
-        _commit: StandingGoalAdmissionCommit,
-    ) -> ApplicationFuture<'_, Result<musteragent_ledger::StandingGoalCommitOutcome, RuntimeError>>
-    {
-        Box::pin(async move {
-            Err(crate::runtime_error(
-                ErrorCode::PolicyDenied,
-                correlation_id,
-                false,
-                "Runtime store does not support standing Goal continuation admission",
             ))
         })
     }

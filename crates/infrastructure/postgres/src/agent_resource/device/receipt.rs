@@ -123,13 +123,6 @@ pub(crate) async fn lookup(
         )
         .await?;
     }
-
-    if command.operation().is_goal()
-        && command.operation().is_read_only()
-        && let Some(success) = value.success()
-    {
-        goals::validate_read(conn, actor, command, &success.authorized_content).await?;
-    }
     Ok(Some(value))
 }
 pub(super) async fn begin(

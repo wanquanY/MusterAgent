@@ -43,10 +43,8 @@ fn dialogue_verified_work_item_role(policy: &str) -> Option<&str> {
         crate::dialogue_task_result_discovery_policy(policy)
     }
 }
-/// A Goal has no interactive intent through which to acquire capabilities,
-/// configure its Agent, or create another durable task. Apply this subject
-/// ceiling both when sealing the Snapshot and when checking the signed grant
-/// at commit; the discovery policy alone does not identify the source owner.
+/// Historical, validate-only: Owner Goals were retired on 2026-12-09. Retained
+/// so sealed historical Goal Snapshots continue to decode and validate.
 pub fn owner_goal_capability_available(policy: &str, key: &str) -> bool {
     if crate::dialogue_result_role(policy) {
         return false;
@@ -71,8 +69,9 @@ pub fn owner_goal_capability_available(policy: &str, key: &str) -> bool {
         && crate::capability_available_for_dialogue_policy(policy, key)
 }
 
-/// The Owner-scoped Goal subject is independent of a historical user intent. The
-/// original Goal claim/admission owns the accepted input batch and state fence.
+/// Historical, validate-only: Owner Goals were retired on 2026-12-09. Retained
+/// so sealed historical Goal Snapshots continue to decode and validate; no
+/// Runtime path seals a new Snapshot with `owner_goal_authority`.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct OwnerGoalSnapshotAuthority {
     pub goal_id: GoalId,

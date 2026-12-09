@@ -67,14 +67,6 @@ pub(super) async fn readiness(
     {
         return Ok(R::CapabilityReady);
     }
-    // A continuous Goal has no user reply obligation. Its private final
-    // response ends this bounded execution; the original independent Judge
-    // owns input settlement. Meaningful findings still use Publication tools.
-    if state.activity_kind == 3
-        && state.snapshot_schema.as_str() == musteragent_runtime_snapshot::SNAPSHOT_SCHEMA_VERSION
-    {
-        return Ok(R::Ordinary);
-    }
     if !state.dialogue_model_output {
         return Ok(R::Ordinary);
     }

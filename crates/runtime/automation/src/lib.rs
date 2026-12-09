@@ -1,16 +1,10 @@
-//! Runtime for durable Goals and schedule occurrences.
+//! Runtime for durable schedule occurrences and delegation.
 //!
 //! The application owns objective content and state transitions. Persistence
 //! adapters own transactional claiming, but cannot invent schedule semantics.
 
 #![forbid(unsafe_code)]
 
-mod admission;
-mod goal_identity;
-mod goal_start;
-pub use admission::*;
-pub use goal_identity::*;
-pub use goal_start::*;
 /// Derive the same Run identity used by ordinary durable admission.
 pub fn derive_admission_run_id(
     command_id: musteragent_identity::CommandId,
@@ -18,16 +12,6 @@ pub fn derive_admission_run_id(
     musteragent_runtime_admission::derive_admission_run_id(command_id)
         .ok_or(musteragent_runtime_contract::ErrorCode::InternalInvariantViolated)
 }
-
-mod evaluation_agent;
-mod judge;
-mod standing;
-mod supervisor;
-
-pub use evaluation_agent::*;
-pub use judge::*;
-pub use standing::*;
-pub use supervisor::*;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -605,20 +589,8 @@ impl From<GoalProductStoreError> for GoalProductError {
     }
 }
 
-#[cfg(test)]
-mod test_error;
-#[cfg(test)]
-use test_error::runtime_error;
-
-mod owner_goal_tools;
-pub use owner_goal_tools::*;
-
 mod owner_schedule_tools;
 pub use owner_schedule_tools::*;
-
-pub mod owner_event_sources;
-
-mod goal_binding;
 
 mod scheduled;
 pub use scheduled::*;

@@ -43,20 +43,6 @@ impl PrivateToolPolicy {
             .clone();
         self
     }
-    pub fn evaluation(key: &str) -> Option<Self> {
-        matches!(
-            key,
-            "runtime.evaluation.decide@1" | "runtime.evaluation.read-evidence@1"
-        )
-        .then(|| {
-            Self::new(
-                key,
-                "musteragent:runtime:evaluation",
-                ToolRetryContract::ReadOnly,
-                60,
-            )
-        })
-    }
     pub fn dream(key: &str) -> Option<Self> {
         (key == "runtime.dream.submit_experience_candidates@2").then(|| {
             Self::new(

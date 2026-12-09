@@ -10,7 +10,6 @@ use musteragent_projection::{
     AcknowledgeConversationSeenThrough, AttentionRevision, CatalogActionIdentity,
     CatalogActionKind, CatalogActivityPosition, CatalogAttentionAudience, CatalogAttentionKind,
     CatalogAttentionRecord, CatalogExecutionIdentity, CatalogExecutionStatus, CatalogFactDraft,
-    CatalogGoalEvaluationProjectionSnapshot, CatalogGoalProjectionSnapshot,
     CatalogGoalPursuitStatus, CatalogProjectionApplyDisposition, CatalogProjectionAuthority,
     CatalogProjectionError, CatalogRecoverability, CatalogRunAuthority,
     CatalogRunCancellationAuthority, CatalogRunWaitReason, CatalogSourceClaim,
@@ -23,14 +22,11 @@ use musteragent_projection::{
     ConversationOwnedOutcomeSummaryV2, ConversationReadReceiptAck, ConversationUnreadSummaryV2,
     ExecutionOutcome, ExecutionOutcomeKind, ListConversationCatalogV2,
 };
-use musteragent_runtime_automation::StandingGoalProductStore;
 use musteragent_runtime_contract::{ApplicationFuture, DisplayText};
 use prost::Message as _;
 use sqlx::{PgConnection, PgPool, Postgres, Row as _};
 use thiserror::Error;
 use uuid::Uuid;
-
-use crate::PostgresStandingGoalProductStore;
 
 #[path = "conversation_catalog/codec.rs"]
 mod catalog_codec;
@@ -640,130 +636,6 @@ impl PostgresConversationCatalogStore {
             latest_position: CatalogActivityPosition::new(parse_u64(latest)?),
         })
     }
-
-    async fn goal_projection_snapshots(
-        &self,
-        limit: u16,
-    ) -> Result<Vec<CatalogGoalProjectionSnapshot>, ConversationCatalogProjectorError> {
-        if limit == 0 {
-            return Err(ConversationCatalogProjectorError::Corrupt);
-        }
-        let rows = sqlx::query(
-            "SELECT goal.tenant_id, goal.goal_id,
-                    conversation.home_epoch::text AS home_epoch
-             FROM runtime.standing_goals AS goal
-             JOIN conversation.conversations AS conversation
-               ON conversation.tenant_id = goal.tenant_id
-              AND conversation.conversation_id = goal.conversation_id
-              AND conversation.purpose='standard' AND conversation.control_home_kind = 1
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM projection.conversation_catalog_sources AS source
-                 WHERE source.tenant_id = goal.tenant_id
-                   AND source.conversation_id = goal.conversation_id
-                   AND source.source_kind = 18 AND source.source_identity_kind = 6
-                   AND source.source_identity = goal.goal_id
-                   AND source.semantic_revision = goal.revision
-             ) OR EXISTS (
-                 SELECT 1 FROM runtime.goal_pursuits AS pursuit
-                 WHERE pursuit.tenant_id = goal.tenant_id AND pursuit.goal_id = goal.goal_id
-                   AND pursuit.pursuit_id = (SELECT latest.pursuit_id FROM runtime.goal_pursuits latest
-                       WHERE latest.tenant_id=goal.tenant_id AND latest.goal_id=goal.goal_id
-                       ORDER BY latest.started_at_ms DESC, latest.pursuit_id DESC LIMIT 1)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM projection.conversation_catalog_sources AS source
-                       WHERE source.tenant_id = goal.tenant_id
-                         AND source.conversation_id = goal.conversation_id
-                         AND source.source_kind = 19 AND source.source_identity_kind = 7
-                         AND source.source_identity = pursuit.pursuit_id
-                         AND source.semantic_revision = pursuit.revision
-                   )
-             )
-             ORDER BY goal.updated_at_ms, goal.goal_id LIMIT $1",
-        )
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| ConversationCatalogProjectorError::Unavailable)?;
-        let goals = PostgresStandingGoalProductStore::new(self.pool.clone());
-        let mut snapshots = Vec::with_capacity(rows.len());
-        for row in rows {
-            let tenant_id = TenantId::from_uuid(projector_pg_column(&row, "tenant_id")?)
-                .map_err(|_| ConversationCatalogProjectorError::Corrupt)?;
-            let goal_id =
-                musteragent_identity::GoalId::from_uuid(projector_pg_column(&row, "goal_id")?)
-                    .map_err(|_| ConversationCatalogProjectorError::Corrupt)?;
-            let (goal, pursuit) = goals
-                .load(tenant_id, goal_id)
-                .await
-                .map_err(|_| ConversationCatalogProjectorError::Unavailable)?
-                .ok_or(ConversationCatalogProjectorError::Corrupt)?;
-            snapshots.push(CatalogGoalProjectionSnapshot {
-                control_home: RuntimeHome::Cloud,
-                home_epoch: HomeEpoch::new(
-                    parse_u64(projector_pg_column(&row, "home_epoch")?)
-                        .map_err(map_projector_error)?,
-                )
-                .map_err(|_| ConversationCatalogProjectorError::Corrupt)?,
-                goal,
-                pursuit,
-            });
-        }
-        Ok(snapshots)
-    }
-
-    async fn goal_evaluation_projection_snapshots(
-        &self,
-        limit: u16,
-    ) -> Result<Vec<CatalogGoalEvaluationProjectionSnapshot>, ConversationCatalogProjectorError>
-    {
-        if limit == 0 {
-            return Err(ConversationCatalogProjectorError::Corrupt);
-        }
-        let rows = sqlx::query(&format!(
-            "SELECT evaluation.*, goal.conversation_id,
-                    conversation.home_epoch::text AS home_epoch
-             FROM ({}) AS evaluation
-             JOIN runtime.standing_goals AS goal
-               ON goal.tenant_id = evaluation.tenant_id AND goal.goal_id = evaluation.goal_id
-             JOIN conversation.conversations AS conversation
-               ON conversation.tenant_id = goal.tenant_id
-              AND conversation.conversation_id = goal.conversation_id
-              AND conversation.purpose='standard' AND conversation.control_home_kind = 1
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM projection.conversation_catalog_sources AS source
-                 WHERE source.tenant_id = goal.tenant_id
-                   AND source.conversation_id = goal.conversation_id
-                   AND source.source_kind = 9 AND source.source_identity_kind = 8
-                   AND source.source_identity = evaluation.evaluation_id
-                   AND source.semantic_revision = 1
-             ) ORDER BY evaluation.occurred_at_ms, evaluation.evaluation_id LIMIT $1",
-            crate::standing_goal::EVALUATION_SELECT
-        ))
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| ConversationCatalogProjectorError::Unavailable)?;
-        let mut snapshots = Vec::with_capacity(rows.len());
-        for row in rows {
-            let conversation_id =
-                ConversationId::from_uuid(projector_pg_column(&row, "conversation_id")?)
-                    .map_err(|_| ConversationCatalogProjectorError::Corrupt)?;
-            let evaluation = crate::standing_goal::decode_evaluation(&self.pool, &row)
-                .await
-                .map_err(|_| ConversationCatalogProjectorError::Corrupt)?;
-            snapshots.push(CatalogGoalEvaluationProjectionSnapshot {
-                control_home: RuntimeHome::Cloud,
-                home_epoch: HomeEpoch::new(
-                    parse_u64(projector_pg_column(&row, "home_epoch")?)
-                        .map_err(map_projector_error)?,
-                )
-                .map_err(|_| ConversationCatalogProjectorError::Corrupt)?,
-                conversation_id,
-                evaluation,
-            });
-        }
-        Ok(snapshots)
-    }
 }
 
 impl ConversationCatalogV2Source for PostgresConversationCatalogStore {
@@ -954,26 +826,6 @@ impl ConversationCatalogProjectionPort for PostgresConversationCatalogStore {
                 cancellation,
             })
         })
-    }
-
-    fn list_goal_projection_snapshots(
-        &self,
-        limit: u16,
-    ) -> ApplicationFuture<
-        '_,
-        Result<Vec<CatalogGoalProjectionSnapshot>, ConversationCatalogProjectorError>,
-    > {
-        Box::pin(async move { self.goal_projection_snapshots(limit).await })
-    }
-
-    fn list_goal_evaluation_projection_snapshots(
-        &self,
-        limit: u16,
-    ) -> ApplicationFuture<
-        '_,
-        Result<Vec<CatalogGoalEvaluationProjectionSnapshot>, ConversationCatalogProjectorError>,
-    > {
-        Box::pin(async move { self.goal_evaluation_projection_snapshots(limit).await })
     }
 
     fn apply_catalog_fact(

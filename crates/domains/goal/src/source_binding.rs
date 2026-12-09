@@ -1,4 +1,7 @@
 //! Minimal source authority pins supplied by the host's source owner.
+//!
+//! Historical, read-only: Goal source bindings were retired with Goal on
+//! 2026-12-09 and remain only for decoding stored event-subscription records.
 use musteragent_identity::{AgentId, OwnerApplicationBindingId, PrincipalId, TenantId};
 use std::num::NonZeroU64;
 

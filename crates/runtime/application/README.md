@@ -32,8 +32,8 @@ durable admission receipt.
 
 Replay uses the original command fingerprint and immutable receipt, checks
 current conversation access and does not re-resolve the original snapshot.
-Changed command content conflicts. Branch/edit/retract, retry, standing-goal
-start and coordination use their existing transactional owners. Cancellation and
+Changed command content conflicts. Branch/edit/retract, retry and coordination
+use their existing transactional owners. Cancellation and
 interaction responses reuse `InteractionResponseApplication` from the session
 crate, preserving the single authority for those state transitions. Grants
 requiring durable proof lineage use `with_execution_grant_proof_encoder`.

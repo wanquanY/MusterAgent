@@ -16,12 +16,8 @@ use musteragent_runtime_privacy::*;
 use musteragent_tool::{BuiltinToolCatalog, ToolKey};
 use serde_json::{Value, json};
 
-#[path = "canonical_resources/goals.rs"]
-mod goals;
 #[path = "canonical_resources/memory.rs"]
 mod memory;
-#[path = "canonical_resources/source_tools.rs"]
-mod source_tools;
 #[path = "canonical_resources/tasks.rs"]
 mod tasks;
 #[path = "canonical_resources/tasks_owner.rs"]
@@ -35,16 +31,6 @@ const TOOLS: &[&str] = &[
     "tasks.amend@2",
     "tasks.handoff@1",
     "tasks.followup@1",
-    "goal.sources.catalog@1",
-    "goal.sources.resources@1",
-    "goal.sources.configure@1",
-    "goal.sources.list@1",
-    "goal.draft.save@1",
-    "goal.create@3",
-    "goal.get@3",
-    "goal.list@2",
-    "goal.update@3",
-    "goal.change_status@2",
     "user_memory.remember@2",
     "experience.propose@3",
     "experience.publish@1",

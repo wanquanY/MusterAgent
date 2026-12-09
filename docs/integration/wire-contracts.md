@@ -16,8 +16,8 @@ client generation. Rust clients use `musteragent_wire::wire`.
 
 The RPC surface includes execution and model/tool journals, context-plan
 lineage, conversation record/projection subscriptions, grants, WorkItems,
-goals (including standing goals), evolution, delegation admission and sandbox
-jobs. The usage projection service transports raw usage facts; billing
+historical decode-only Goal protocol fields (Goal was retired on 2026-12-09),
+evolution, delegation admission and sandbox jobs. The usage projection service transports raw usage facts; billing
 admission and commercial policy are excluded. Reserved field numbers, including
 DomainEvent field 77, must remain reserved. Multi-device home identity remains a
 kernel contract.
@@ -37,8 +37,8 @@ admissions write their accepted `MessageId`, while `MessageAccepted` remains
 conversation-scoped without a `run_id` or `run_seq` and `RunAdmitted` stays at
 `run_seq = 1`. User retries write the retried original `MessageId` alongside
 `retry_source_message_id` and `parent_run_id`; system coordination, delegated
-child, standing-goal continuation and maintenance admissions leave
-`input_message_id` unset, and historical records without field 7 decode with
+child and maintenance admissions (plus historical retired Goal continuation
+records) leave `input_message_id` unset, and historical records without field 7 decode with
 `None`. `ProductProjectionReducer` stores `input_message_id` on `ProjectedRun`
 (`rpc_runtime.proto` field 23) and sets `ProjectedMessage.source_run_id` for
 the exact user message on original admission, without allowing retries to

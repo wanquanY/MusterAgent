@@ -1,4 +1,5 @@
-//! Canonical source records. Decoding is not source authority or Goal admission.
+//! Historical read-only source record codecs. Goal event sources were retired
+//! on 2026-12-09; these functions remain only to decode stored outbox/receipt rows.
 use crate::{
     dialogue_codec::{DialogueCodecError, id, required},
     wire,
@@ -10,30 +11,6 @@ use std::collections::BTreeSet;
 
 type Error = DialogueCodecError;
 const BAD: Error = Error::Corrupt;
-
-pub fn desired(
-    source: &OwnerEventSubscription,
-    goal_revision: u64,
-    capture_requested: bool,
-    cursor: musteragent_runtime_session::AccountCursor,
-) -> Result<wire::OwnerEventSourceDesired, Error> {
-    source_guard::revision(goal_revision)?;
-    source_guard::revision(cursor.epoch)?;
-    if cursor.seq > i64::MAX as u64 {
-        return Err(BAD);
-    }
-    Ok(wire::OwnerEventSourceDesired {
-        subscription: Some(subscription(source)?),
-        goal_revision,
-        capture_requested,
-        account_sequence: cursor.seq,
-        account_epoch: cursor.epoch,
-        configuration_sha256: source.configuration.fingerprint().into_bytes().to_vec(),
-        account_space_id: Some(wire::OwnerSpaceId {
-            value: cursor.space_id.to_string(),
-        }),
-    })
-}
 
 pub fn input_receipt(
     value: &musteragent_runtime_session::owner_event_sources::OwnerSourceInputReceipt,

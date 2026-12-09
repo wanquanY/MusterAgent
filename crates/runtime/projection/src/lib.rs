@@ -24,8 +24,7 @@ pub use conversation_catalog::{
     CatalogRunProjectionContext, CatalogRunWaitReason, CatalogSourceClaim, CatalogSourceIdentity,
     CatalogSourceKey, CatalogSourceKind, CatalogStandingGoalStatus, ConversationCatalogProjection,
     ConversationReadReceipt, ExecutionOutcome, ExecutionOutcomeKind, adapt_activity_event,
-    adapt_artifact_event, adapt_conversation_event, adapt_goal_evaluation, adapt_goal_pursuit,
-    adapt_interaction_event, adapt_run_event, adapt_standing_goal,
+    adapt_artifact_event, adapt_conversation_event, adapt_interaction_event, adapt_run_event,
 };
 pub use conversation_catalog_api::{
     AcknowledgeConversationSeenThrough, CatalogWorkspaceFilter, ConversationActionSummaryV2,
@@ -43,7 +42,6 @@ pub use conversation_catalog_application::{
     ConversationCatalogV2PolicyError, SharedConversationCatalogV2Application,
 };
 pub use conversation_catalog_projector::{
-    CatalogGoalEvaluationProjectionSnapshot, CatalogGoalProjectionSnapshot,
     CatalogProjectionAuthority, CatalogProjectionDeferral, CatalogProjectionRecord,
     CatalogProjectionRecordPage, CatalogRunAuthority, CatalogRunCancellationAuthority,
     ConversationCatalogLedgerProjector, ConversationCatalogProjectionPass,

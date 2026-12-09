@@ -8,46 +8,7 @@ pub(crate) async fn run_cut(
     run: RunId,
     lock: bool,
 ) -> Result<Option<DialogueContextCut>, Error> {
-    // Derived work has a private task/session and retains the original Goal
-    // permission fence, but never claims the original pursuit's context slot.
-    if derived_goal(tx, run, lock).await? {
-        return Ok(None);
-    }
     authorized_cut(tx, run, lock, true).await
-}
-
-async fn derived_goal(tx: &mut PgConnection, run: RunId, lock: bool) -> Result<bool, Error> {
-    let row=sqlx::query("SELECT r.tenant_id,s.runtime_snapshot_id,s.content_hash,s.body_sha256,d.derived_snapshot_hash FROM runtime.derived_run_authorities d JOIN runtime.runs r ON r.run_id=d.run_id JOIN capability.runtime_snapshots s ON s.runtime_snapshot_id=r.runtime_snapshot_id WHERE d.run_id=$1")
-        .bind(run.into_uuid()).fetch_optional(&mut *tx).await.map_err(db)?;
-    let Some(row) = row else {
-        return Ok(false);
-    };
-    let tenant_id =
-        TenantId::from_uuid(row.try_get("tenant_id").map_err(db)?).map_err(|_| Error::Corrupt)?;
-    let reference = crate::sealed_snapshot_ref(tenant_id, &row, crate::SnapshotColumns::PLAIN)
-        .map_err(|_| Error::Corrupt)?;
-    if row
-        .try_get::<Vec<u8>, _>("derived_snapshot_hash")
-        .map_err(db)?
-        != reference.content_hash.into_bytes()
-    {
-        return Err(Error::Corrupt);
-    }
-    let sealed = crate::load_sealed_snapshot(
-        tx,
-        &musteragent_persistence_codec::ProtobufSnapshotCodec,
-        reference,
-    )
-    .await
-    .map_err(|error| match error {
-        crate::SnapshotStoreError::Database(error) => db(error),
-        _ => Error::Corrupt,
-    })?;
-    let Some(authority) = &sealed.content().owner_goal_authority else {
-        return Ok(false);
-    };
-    crate::standing_goal::owner_goal::run::validate_derived_authority(tx, authority, lock).await?;
-    Ok(true)
 }
 
 async fn authorized_cut(
@@ -80,14 +41,10 @@ async fn authorized_cut(
         sqlx::query("SELECT agent_id FROM agent.owned_agents WHERE agent_id=$1 AND status='active' FOR SHARE").bind(agent.into_uuid()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Unavailable)?;
     }
     let subject: &str = row.try_get("subject_kind").map_err(db)?;
-    let goal_authority = if subject == "goal" {
-        let authority =
-            crate::dialogue_execution::snapshot::goal_authority(tx, actor, agent, run).await?;
-        crate::standing_goal::owner_goal::run::validate_current(tx, run, &authority, lock).await?;
-        Some(authority)
-    } else {
-        None
-    };
+    // Goal execution is retired: a historical Goal Run has no current context.
+    if subject == "goal" {
+        return Err(Error::Unavailable);
+    }
     if require_current_task && matches!(subject, "work_item" | "work_item_report") {
         let current: bool =
             sqlx::query_scalar("SELECT collaboration.work_item_session_is_current($1)")
@@ -111,22 +68,9 @@ async fn authorized_cut(
     .await
     .map_err(db)?
     .ok_or(Error::Unavailable)?;
-    let frozen_permission = match &goal_authority {
-        Some(authority) => integer(authority.permission_revision)?,
-        None => row.try_get::<i64, _>("permission_revision").map_err(db)?,
-    };
+    let frozen_permission = row.try_get::<i64, _>("permission_revision").map_err(db)?;
     if permission != frozen_permission {
         return Err(Error::RevisionConflict);
-    }
-    if let Some(authority) = goal_authority {
-        let cut = authority.context_cut;
-        if load_cut(tx, actor, agent, dialogue, cut.through).await? != cut {
-            return Err(Error::RevisionConflict);
-        }
-        if row.try_get::<i16, _>("activity_kind").map_err(db)? == 6 {
-            return Ok(None);
-        }
-        return Ok(Some(cut));
     }
     let through = DialogueCursor {
         epoch: unsigned(row.try_get("context_epoch").map_err(db)?)?,

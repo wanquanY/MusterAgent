@@ -1,8 +1,7 @@
 //! Neutral source qualification for persistence admission. Prompts are host-owned;
 //! frozen source commitments and configured instruction references are kernel facts.
 use crate::{
-    AgentAdmissionIdentity, DialogueExecutionPreparation, OwnerGoalAdmissionPhase,
-    OwnerGoalExecutionPreparation, WorkItemExecutionPreparation,
+    AgentAdmissionIdentity, DialogueExecutionPreparation, WorkItemExecutionPreparation,
 };
 use musteragent_content_ref::{ContentRef, Sha256};
 use musteragent_definition::owned_agent::OwnedAgentConfiguration;
@@ -113,29 +112,4 @@ pub fn validate_work_item_snapshot_source(
             .source_sha256()
             .map_err(|_| ErrorCode::RuntimeSnapshotInvalid)?,
     )
-}
-/// A Goal has a typed sealed authority, independently checked against current state.
-pub fn validate_owner_goal_snapshot_source(
-    snapshot: &RuntimeSnapshotContent,
-    source: &OwnerGoalExecutionPreparation,
-) -> Result<(), ErrorCode> {
-    source
-        .validate()
-        .map_err(|_| ErrorCode::RuntimeSnapshotInvalid)?;
-    identity(snapshot, &source.assistant_identity, &source.configuration)?;
-    if snapshot.owner_goal_authority.as_ref() != Some(&source.snapshot_authority())
-        || snapshot.product_release.as_ref() != Some(&source.product_release)
-        || snapshot
-            .tools
-            .iter()
-            .any(|t| t.manifest.key.logical_key() == "tasks.handoff")
-    {
-        return Err(ErrorCode::RuntimeSnapshotInvalid);
-    }
-    if matches!(source.phase, OwnerGoalAdmissionPhase::Evaluation { .. })
-        && !snapshot.uses_closed_evaluation_profile()
-    {
-        return Err(ErrorCode::RuntimeSnapshotInvalid);
-    }
-    Ok(())
 }

@@ -177,6 +177,8 @@ pub enum AuxiliaryModelRole {
     Title = 4,
     Routing = 5,
     Evolution = 6,
+    /// Historical decode-only discriminant: Goal Judge route issuance was
+    /// retired on 2026-12-09. Do not reorder or reuse discriminant `7`.
     GoalJudge = 7,
     Decision = 8,
 }

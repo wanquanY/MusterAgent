@@ -39,10 +39,11 @@ pub enum CapabilityHandlerKind {
     FileEdit,
     FileQuery,
     Memory,
-    StandingGoal,
+    /// Retired Goal tools (`goal.*`) that historical Releases may still disclose.
+    /// The handler never executes them; every call fails with `goal_retired`.
+    RetiredGoal,
     AgentPartner,
     AgentSelfConfiguration,
-    OwnerGoal,
     OwnerSchedule,
     DialogueAgenda,
     AgentWorkItem,
@@ -186,20 +187,8 @@ fn classify(
             | "schedules.control"
     ) {
         CapabilityHandlerKind::OwnerSchedule
-    } else if matches!(
-        definition.key.as_str(),
-        "goal.create@3"
-            | "goal.draft.save@1"
-            | "goal.get@3"
-            | "goal.list@2"
-            | "goal.update@3"
-            | "goal.change_status@2"
-            | "goal.sources.catalog@1"
-            | "goal.sources.resources@1"
-            | "goal.sources.configure@1"
-            | "goal.sources.list@1"
-    ) {
-        CapabilityHandlerKind::OwnerGoal
+    } else if key.starts_with("goal.") {
+        CapabilityHandlerKind::RetiredGoal
     } else if key.starts_with("agenda.") {
         CapabilityHandlerKind::DialogueAgenda
     } else if matches!(key, "agents.self.inspect" | "agents.self.configure") {
@@ -273,8 +262,6 @@ fn classify(
         || key == "user_memory.remember"
     {
         CapabilityHandlerKind::Memory
-    } else if key.starts_with("goal.") {
-        CapabilityHandlerKind::StandingGoal
     } else if matches!(
         key,
         "device.resource.read"
@@ -375,6 +362,49 @@ mod tests {
             classify(&definition),
             Err(CapabilityAssemblyError::UnregisteredRuntimeCapability(_))
         ));
+    }
+
+    #[test]
+    fn active_catalogs_omit_retired_goal_tools_and_historical_goal_keys_map_to_retired_owner() {
+        for catalog in [
+            BuiltinToolCatalog::load_cloud().unwrap(),
+            BuiltinToolCatalog::load_device().unwrap(),
+        ] {
+            let plan = CapabilityAssemblyPlan::from_catalog(&catalog).unwrap();
+            for entry in plan.entries() {
+                assert!(
+                    !entry.definition.key.logical_key().starts_with("goal."),
+                    "active catalog must not disclose retired goal tool {}",
+                    entry.definition.key.as_str()
+                );
+                assert_ne!(entry.handler, CapabilityHandlerKind::RetiredGoal);
+            }
+        }
+
+        let catalog = BuiltinToolCatalog::load_cloud().unwrap();
+        let mut historical = catalog.by_wire_name("interaction_request").unwrap().clone();
+        for key in [
+            "goal.create@3",
+            "goal.get@3",
+            "goal.list@2",
+            "goal.update@3",
+            "goal.change_status@2",
+            "goal.report_progress@2",
+            "goal.draft.save@1",
+            "goal.sources.catalog@1",
+            "goal.sources.configure@1",
+            "goal.sources.list@1",
+            "goal.sources.resources@1",
+        ] {
+            historical.key = crate::ToolKey::from_versioned_key(
+                musteragent_identity::VersionedKey::new(key).unwrap(),
+            );
+            assert_eq!(
+                classify(&historical).unwrap(),
+                CapabilityHandlerKind::RetiredGoal,
+                "{key}"
+            );
+        }
     }
 
     #[test]

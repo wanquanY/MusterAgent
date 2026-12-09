@@ -160,28 +160,16 @@ impl PostgresContextMaterialSource {
                 } else {
                     None
                 };
-            let standing_goal_input =
-                if source.run_context.activity_kind == ActivityKind::Automation {
-                    if let Some(goal_input) = facts.standing_goal_input.take() {
-                        Some(goal_input)
-                    } else if !has_run_local_message {
-                        return Err(PostgresContextMaterialError::NoModelInput);
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-            let judge_input = if evaluation {
-                Some(
-                    facts
-                        .standing_goal_judge_input
-                        .take()
-                        .ok_or(PostgresContextMaterialError::NoModelInput)?,
-                )
-            } else {
-                None
-            };
+            if source.run_context.activity_kind == ActivityKind::Automation
+                && !has_run_local_message
+            {
+                return Err(PostgresContextMaterialError::NoModelInput);
+            }
+            if evaluation {
+                // The closed evaluation profile served only the retired Goal
+                // Judge; no evaluator input can be materialized any more.
+                return Err(PostgresContextMaterialError::NoModelInput);
+            }
             let (
                 (prompt_sections, disclosed_skills, memories, instincts, execution_plan),
                 (
@@ -191,8 +179,6 @@ impl PostgresContextMaterialSource {
                     dialogue_entries,
                     delegation_entry,
                     coordination_entry,
-                    goal_entry,
-                    judge_entry,
                     delegation_reports,
                 ),
                 usage_anchor,
@@ -254,24 +240,6 @@ impl PostgresContextMaterialSource {
                                         None => Ok(None),
                                     }
                                 },
-                                async {
-                                    match standing_goal_input {
-                                        Some(input) => self
-                                            .materialize_standing_goal_input(tenant_id, input)
-                                            .await
-                                            .map(Some),
-                                        None => Ok(None),
-                                    }
-                                },
-                                async {
-                                    match judge_input {
-                                        Some(input) => self
-                                            .materialize_standing_goal_judge_input(tenant_id, input)
-                                            .await
-                                            .map(Some),
-                                        None => Ok(None),
-                                    }
-                                },
                                 self.delegation_report_history(
                                     &source.run_context,
                                     source.ledger_cutoff,
@@ -308,8 +276,6 @@ impl PostgresContextMaterialSource {
             }
             hydrated.extend(delegation_entry);
             hydrated.extend(coordination_entry);
-            hydrated.extend(goal_entry);
-            hydrated.extend(judge_entry);
             let mut excluded_assistant_content = exchange_sources.assistant_content_ids.clone();
             excluded_assistant_content.extend(interrupted.assistant_content_ids);
             let outline = HistoryOutline::new(

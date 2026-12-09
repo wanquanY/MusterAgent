@@ -258,7 +258,6 @@ fn typed_string_field(field: &str, value: &str) -> bool {
             value,
             "agent_material" | "personalization" | "build_content"
         ),
-        "goal.admission.stage" => matches!(value, "prepare" | "grant" | "commit"),
         "task.handoff.stage" => matches!(
             value,
             "prepare"
@@ -1014,48 +1013,6 @@ mod tests {
     }
 
     #[test]
-    fn owner_goal_admission_logs_stage_and_identity_without_task_content() {
-        let capture = Capture::default();
-        let subscriber =
-            tracing_subscriber::registry().with(fmt_layer(test_resource(), capture.clone()));
-        let goal = uuid::Uuid::from_u128(2).to_string();
-        tracing::subscriber::with_default(subscriber, || {
-            for stage in ["prepare", "grant", "commit"] {
-                tracing::warn!(
-                    goal_id = goal.as_str(),
-                    goal.admission.stage = stage,
-                    error.code = "resource_revision_conflict",
-                    error = ?PanicOnDebug,
-                    "private task content"
-                );
-            }
-            tracing::warn!(
-                goal_id = "private title",
-                goal.admission.stage = "private objective"
-            );
-        });
-        let output = String::from_utf8(
-            capture
-                .0
-                .lock()
-                .expect("captured structured test log")
-                .clone(),
-        )
-        .expect("captured structured test log");
-        let records: Vec<Value> = output
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("captured structured test log"))
-            .collect();
-        assert_eq!(records.len(), 3);
-        for (record, stage) in records.iter().zip(["prepare", "grant", "commit"]) {
-            assert_eq!(record["goal_id"], goal);
-            assert_eq!(record["goal.admission.stage"], stage);
-            assert_eq!(record["error.code"], "resource_revision_conflict");
-        }
-        assert!(!output.contains("private"));
-    }
-
-    #[test]
     fn production_response_timing_survives_safe_formatter_once_per_invocation_stage() {
         use musteragent_identity::{InvocationId, RunId};
         use musteragent_telemetry::ModelResponseTiming;
@@ -1170,13 +1127,7 @@ mod tests {
 
     #[test]
     fn typed_string_fields_are_closed_vocabulary() {
-        for stage in ["prepare", "grant", "commit"] {
-            assert!(typed_string_field("goal.admission.stage", stage));
-        }
-        assert!(!typed_string_field(
-            "goal.admission.stage",
-            "private goal content"
-        ));
+        assert!(!typed_string_field("goal.admission.stage", "prepare"));
         assert!(typed_string_field("outcome.class", "success"));
         assert!(!typed_string_field("outcome.class", "customer supplied"));
         assert!(!typed_string_field("provider_stage", "Bearer top-secret"));

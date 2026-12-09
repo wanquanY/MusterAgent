@@ -16,16 +16,6 @@ pub enum DeviceResourceOperation {
     TaskSubmitResult,
     TaskHandoff,
     TaskFollowup,
-    GoalCreate,
-    GoalDraftSave,
-    GoalGet,
-    GoalList,
-    GoalUpdate,
-    GoalControl,
-    GoalSourcesCatalog,
-    GoalSourcesResources,
-    GoalSourcesConfigure,
-    GoalSourcesList,
 
     MemoryRemember,
     MemoryPropose,
@@ -70,16 +60,6 @@ impl DeviceResourceOperation {
             "tasks.submit_result@1" => Self::TaskSubmitResult,
             "tasks.handoff@1" => Self::TaskHandoff,
             "tasks.followup@1" => Self::TaskFollowup,
-            "goal.create@3" => Self::GoalCreate,
-            "goal.draft.save@1" => Self::GoalDraftSave,
-            "goal.get@3" => Self::GoalGet,
-            "goal.list@2" => Self::GoalList,
-            "goal.update@3" => Self::GoalUpdate,
-            "goal.change_status@2" => Self::GoalControl,
-            "goal.sources.catalog@1" => Self::GoalSourcesCatalog,
-            "goal.sources.resources@1" => Self::GoalSourcesResources,
-            "goal.sources.configure@1" => Self::GoalSourcesConfigure,
-            "goal.sources.list@1" => Self::GoalSourcesList,
 
             "user_memory.remember@2" => Self::MemoryRemember,
             "experience.propose@2" | "experience.propose@3" => Self::MemoryPropose,
@@ -132,16 +112,6 @@ impl DeviceResourceOperation {
             Self::TaskSubmitResult => "tasks.submit_result@1",
             Self::TaskHandoff => "tasks.handoff@1",
             Self::TaskFollowup => "tasks.followup@1",
-            Self::GoalCreate => "goal.create@3",
-            Self::GoalDraftSave => "goal.draft.save@1",
-            Self::GoalGet => "goal.get@3",
-            Self::GoalList => "goal.list@2",
-            Self::GoalUpdate => "goal.update@3",
-            Self::GoalControl => "goal.change_status@2",
-            Self::GoalSourcesCatalog => "goal.sources.catalog@1",
-            Self::GoalSourcesResources => "goal.sources.resources@1",
-            Self::GoalSourcesConfigure => "goal.sources.configure@1",
-            Self::GoalSourcesList => "goal.sources.list@1",
 
             Self::MemoryRemember => "user_memory.remember@2",
             Self::MemoryPropose => "experience.propose@2",
@@ -180,11 +150,6 @@ impl DeviceResourceOperation {
             self,
             Self::TaskList
                 | Self::TaskInspect
-                | Self::GoalGet
-                | Self::GoalList
-                | Self::GoalSourcesCatalog
-                | Self::GoalSourcesResources
-                | Self::GoalSourcesList
                 | Self::MemorySearch
                 | Self::MemoryList
                 | Self::MemoryGet
@@ -217,26 +182,6 @@ impl DeviceResourceOperation {
                 | Self::TaskHandoff
                 | Self::TaskFollowup
         )
-    }
-    pub const fn is_goal_source(self) -> bool {
-        matches!(
-            self,
-            Self::GoalSourcesCatalog
-                | Self::GoalSourcesResources
-                | Self::GoalSourcesConfigure
-                | Self::GoalSourcesList
-        )
-    }
-    pub const fn is_goal(self) -> bool {
-        matches!(
-            self,
-            Self::GoalCreate
-                | Self::GoalDraftSave
-                | Self::GoalGet
-                | Self::GoalList
-                | Self::GoalUpdate
-                | Self::GoalControl
-        ) || self.is_goal_source()
     }
     pub const fn is_memory(self) -> bool {
         matches!(

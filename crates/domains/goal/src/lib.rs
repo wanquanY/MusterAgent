@@ -1,20 +1,14 @@
-//! Goal and Schedule contracts shared by Device and Cloud deployments.
+//! Schedule contracts shared by Device and Cloud deployments.
+//!
+//! Note: The Standing Goal / Goal Pursuit mechanism was retired on 2026-12-09.
+//! The `Goal` / `ScheduleOccurrence` types here are local automation schedule
+//! definitions retained alongside `musteragent_schedule`; `event_subscription`
+//! and `source_binding` remain historical read-only contracts for stored records.
 //!
 //! UTC instants are persisted; cron expressions are evaluated in the declared
-//! IANA timezone. The shared schedule domain owns occurrence evaluation;
-//! compatibility exports below keep existing goal and automation callers intact.
+//! IANA timezone. The shared schedule domain owns occurrence evaluation.
 
 #![forbid(unsafe_code)]
-
-mod admission;
-mod input;
-mod processing_rules;
-mod standing;
-mod start;
-
-pub use input::*;
-pub use processing_rules::*;
-pub use standing::*;
 
 use musteragent_content_ref::ContentRef;
 use musteragent_identity::{

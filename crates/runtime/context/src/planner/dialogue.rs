@@ -361,6 +361,8 @@ pub(super) fn validate_primary_cut(
         .filter(|s| {
             matches!(
                 s.section_key.as_str(),
+                // `owner.goal-source` and `owner_goal_authority` are historical
+                // replay-only contracts for sealed pre-retirement Goal Snapshots.
                 "dialogue.source" | "agent.work-item-source" | "owner.goal-source"
             )
         })

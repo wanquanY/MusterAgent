@@ -39,12 +39,14 @@ their content-store port and deduplicate by outbox message ID. Outbox transport
 is at least once; occurrence admission is exactly once. Scheduled Runs and their
 descendants receive `ScheduledContextDenied` when managing schedules.
 
-Goal-authorized sources retain their exact frozen Goal authority and current
-Agent permission fence. The original Goal/Agent stores check revocation at
-derived admission and execution. Schedules do not create pursuits or replace
-the standing-goal judge. Product application catalogs are deliberately outside
-this integration: creation returns `ApplicationCatalogUnsupported`, exposed to
-tools as `schedule.application_catalog_source_unsupported`. Revoked Goal sources
+The Goal mechanism was retired on 2026-12-09. Schedules created under a
+historical Goal-authorized source Run unbind from retired Goal tables, validate
+only their OwnedAgent active status and frozen `permission_revision`, strip
+`owner_goal_authority`, `owner.goal-source` prompt sections and `goal.*`
+capabilities, and dispatch due occurrences as plain scheduled Automation Runs.
+Product application catalogs are deliberately outside this integration:
+creation returns `ApplicationCatalogUnsupported`, exposed to tools as
+`schedule.application_catalog_source_unsupported`. Revoked Agent sources
 return `SourceRevoked`. Dispatch failures remain explicit durable facts.
 
 ## Delegation
@@ -70,7 +72,7 @@ cloud web hosts. Its ceiling is the `@1` ceiling plus conversation delivery
 `tasks.feedback@1`, `tasks.followup@1`, `tasks.handoff@1`, `tasks.inspect@1`,
 `tasks.list@1`, `tasks.start@3`, `tasks.submit_result@1`, `tasks.verify@3`),
 all granted at the cloud location. Its bootstrap is the same as `@1`. `@1`
-stays frozen and rejects these keys with `InvalidDiscovery`; Goal and WorkItem
+stays frozen and rejects these keys with `InvalidDiscovery`; WorkItem
 subject ceilings still apply under `@2`. `cloud_orchestration_discovery_policy_for`
 returns `@1` for every catalog `@1` admits, so existing hosts seal unchanged
 snapshots, and `@2` only when the catalog includes one of these tools.
@@ -110,8 +112,7 @@ and hidden flag. `subagent_version_settings` exposes that immutable metadata to
 hosts, which omit hidden definitions from their end-user chooser. The version's
 persona/system prompt is used by the child. Its execution policy reference/hash
 must equal the parent's: an unproven policy replacement is denied. Its model must be one of the parent's
-authorized routes. Unavailable definitions or broader model selections fail
-explicitly. A Goal-bound child cannot switch its immutable Agent subject.
+authorized routes. Unavailable definitions or broader model selections fail explicitly.
 
 `WorkerExtensionConfig::subagent_agents` (deployment TOML
 `extension_subagent_agents`) is an allow-list for `spawn_subagent`; an empty

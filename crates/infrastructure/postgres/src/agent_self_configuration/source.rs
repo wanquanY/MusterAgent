@@ -53,16 +53,6 @@ pub(crate) async fn load_direct_user_tool_source(
     direct_user_tool_source(tx, invocation, tools, true).await
 }
 
-/// Resolve identity before acquiring command/account locks. This read is not
-/// authority: mutation callers must repeat the locking validation before commit.
-pub(crate) async fn inspect_direct_user_tool_source(
-    tx: &mut PgConnection,
-    invocation: DirectToolInvocation<'_>,
-    tools: &[&str],
-) -> Result<ConfigurationSource, Error> {
-    direct_user_tool_source(tx, invocation, tools, false).await
-}
-
 async fn direct_user_tool_source(
     tx: &mut PgConnection,
     DirectToolInvocation {

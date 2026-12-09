@@ -37,10 +37,8 @@ pub const TOOL_CONTRACT_RELEASE_SCHEMA_V1: &str = "musteragent.tool-contract-rel
 /// support Tool calling for the Runtime-private candidate submission protocol.
 pub const EVOLUTION_MAINTENANCE_GRANT_SCHEMA_V1: &str =
     "musteragent.execution-grant.evolution-maintenance.v1";
-/// System-Agent Evaluation grant for one Standing Goal cycle. It preserves the
-/// source Product identity and frozen Evaluation route, supports the private
-/// Inspection/Decision Tool protocol, and cannot authorize fallback,
-/// auxiliary or ordinary product Capability use.
+/// Historical verify-only schema: Standing Goal Evaluation was retired on
+/// 2026-12-09. Retained so pre-retirement grants can still be decoded/verified.
 pub const STANDING_GOAL_JUDGE_GRANT_SCHEMA_V1: &str =
     "musteragent.execution-grant.standing-goal-judge.v1";
 pub const EXECUTION_GRANT_PROTOBUF_PROOF_SCHEMA_V1: &str =

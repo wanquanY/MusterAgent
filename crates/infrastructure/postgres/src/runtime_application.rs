@@ -35,8 +35,8 @@ use musteragent_runtime_session::{
     EditAndResubmitAuthority, EditAndResubmitCommit, ForkContextAuthority, ForkContextCommit,
     RetractMessageAuthority, RetractMessageCommit, RunControlAuthority, RunControlCommit,
     RunDiscoveryQuery, RuntimeApplicationStore, SetConversationTitleAuthority,
-    SetConversationTitleCommit, StandingGoalAdmissionCommit, UnarchiveConversationAuthority,
-    UnarchiveConversationCommit, runtime_error,
+    SetConversationTitleCommit, UnarchiveConversationAuthority, UnarchiveConversationCommit,
+    runtime_error,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row as _};
@@ -240,7 +240,7 @@ impl PostgresRuntimeApplicationStore {
                 ErrorCode::ConversationSeqConflict,
                 correlation_id,
                 true,
-                "A foreground user turn preempted the autonomous Goal admission",
+                "A foreground user turn preempted the autonomous admission",
             ));
         }
         Ok(())
@@ -1588,29 +1588,6 @@ impl RuntimeApplicationStore for PostgresRuntimeApplicationStore {
         })
     }
 
-    fn admit_goal_start(
-        &self,
-        command_id: CommandId,
-        correlation_id: CorrelationId,
-        surface: musteragent_scheduler::AdmissionSurface,
-        commit: musteragent_runtime_session::GoalStartAdmissionCommit,
-    ) -> ApplicationFuture<'_, Result<AdmissionReceipt, RuntimeError>> {
-        Box::pin(async move {
-            if command_id != commit.admission.content_stage.command_id {
-                return Err(runtime_error(
-                    ErrorCode::ContentIntegrityFailed,
-                    correlation_id,
-                    false,
-                    "Goal start content stage belongs to another command",
-                ));
-            }
-            self.admission
-                .admit_goal_start(commit, surface)
-                .await
-                .map_err(|error| map_admission(error, correlation_id))
-        })
-    }
-
     fn admit_retry(
         &self,
         correlation_id: CorrelationId,
@@ -1640,45 +1617,6 @@ impl RuntimeApplicationStore for PostgresRuntimeApplicationStore {
             })?;
             self.admission
                 .admit_coordination_content(commit)
-                .await
-                .map_err(|error| map_admission(error, correlation_id))
-        })
-    }
-
-    fn admit_standing_goal(
-        &self,
-        correlation_id: CorrelationId,
-        commit: StandingGoalAdmissionCommit,
-    ) -> ApplicationFuture<'_, Result<musteragent_ledger::StandingGoalCommitOutcome, RuntimeError>>
-    {
-        Box::pin(async move {
-            let StandingGoalAdmissionCommit {
-                authority,
-                command_id,
-                goal_id,
-                pursuit_id,
-                batch,
-            } = commit;
-            if command_id.into_uuid() == uuid::Uuid::nil()
-                || goal_id != batch.goal_id
-                || pursuit_id != batch.pursuit_id
-                || authority.tenant_id != batch.append.tenant_id
-                || authority.conversation_id != batch.append.conversation_id
-                || authority.home_epoch != batch.append.expected_home_epoch
-                || authority.current_offset != batch.append.expected_offset
-                || authority.requested_by_participant_id
-                    != batch.activity.requested_by_participant_id
-                || authority.executor_participant_id != batch.run.context.executor_participant_id
-            {
-                return Err(runtime_error(
-                    ErrorCode::ContentIntegrityFailed,
-                    correlation_id,
-                    false,
-                    "Standing Goal admission authority does not match the durable batch",
-                ));
-            }
-            self.admission
-                .admit_standing_goal(batch)
                 .await
                 .map_err(|error| map_admission(error, correlation_id))
         })

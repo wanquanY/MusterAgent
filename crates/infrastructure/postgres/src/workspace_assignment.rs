@@ -139,15 +139,6 @@ impl PostgresWorkspaceAssignmentPreparationStore {
             if cancel || current_workspace.is_some() {
                 return Err(WorkspaceAssignmentError::IdentityConflict);
             }
-            // A standing Goal may need further Runs to finish. Do not arm a
-            // barrier that would starve its continuation while waiting for it.
-            let active_goal: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM runtime.standing_goals WHERE tenant_id=$1 AND conversation_id=$2 AND status IN (1,2,3))"
-            ).bind(request.actor.tenant_id.into_uuid()).bind(request.conversation_id.into_uuid())
-                .fetch_one(&mut *tx).await.map_err(unavailable)?;
-            if active_goal {
-                return Err(WorkspaceAssignmentError::WorkPending);
-            }
             let pending: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM conversation.workspace_assignment_preparations
                  WHERE tenant_id = $1 AND conversation_id = $2 AND phase = 1)",

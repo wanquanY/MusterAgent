@@ -56,6 +56,26 @@ impl DurableToolExecutor {
             });
         }
 
+        // Retired Goal Tools disclosed by historical Snapshots or frozen
+        // releases end before argument validation, authorization or dispatch.
+        if crate::retired_goal::is_retired_goal_tool(&material.tool.manifest) {
+            let outcome = crate::retired_goal::goal_retired_outcome()?;
+            durable = self
+                .journal
+                .complete(
+                    attempt,
+                    durable.invocation.invocation_id,
+                    outcome.clone(),
+                    self.clock.now(),
+                )
+                .await
+                .map_err(port_from_tool)?;
+            return self
+                .message_for_outcome(call, material, &durable, &outcome)
+                .await
+                .map(PreparedTool::Outcome);
+        }
+
         if let Some(failure) = call.planning_failure {
             let mut outcome = crate::schema_validation::planning_failure_outcome(failure)?;
             if let ToolTerminalOutcome::Failed {

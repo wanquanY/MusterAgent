@@ -58,9 +58,8 @@ fn derive_as(
     if !content.application_catalogs.is_empty() {
         return Err(Error::ApplicationCatalogUnsupported);
     }
-    // Goal authority is a frozen subject ceiling, not a new pursuit. Preserve
-    // it byte-for-byte; neither the schedule nor its occurrence advances the
-    // standing-goal state machine or manufactures a second goal.
+    // Goal was retired on 2026-12-09: derived Runs never inherit Goal authority.
+    content.owner_goal_authority = None;
     let grant_ref = CredentialGrantRef::new(format!("grant_derived_{}", run.run_id))
         .map_err(|_| Error::Invalid)?;
     content.model.credential_grant_ref = grant_ref.clone();
@@ -79,10 +78,14 @@ fn derive_as(
     if let Some(partition) = partition {
         // Refreshed partitions are validated as supplied without silent
         // rewriting; scheduled cloud Runs never admit physical device grants.
-        if partition
-            .capabilities
+        if partition.capabilities.iter().any(|c| {
+            c.location == musteragent_capability::CapabilityLocation::Device
+                || c.key.as_str().starts_with("goal.")
+        }) || partition
+            .prompt
+            .sections
             .iter()
-            .any(|c| c.location == musteragent_capability::CapabilityLocation::Device)
+            .any(|section| section.section_key.as_str() == "owner.goal-source")
         {
             return Err(Error::Invalid);
         }
@@ -110,6 +113,9 @@ fn derive_as(
             discovery
                 .initial_exposed_tool_keys
                 .retain(|key| content.tools.iter().any(|t| t.manifest.key == *key));
+            discovery
+                .bootstrap_tool_keys
+                .retain(|key| !key.as_str().starts_with("goal."));
             discovery.authorized_tool_catalog_hash =
                 authorized_tool_catalog(&content.tools, &content.capabilities)
                     .map_err(|_| Error::Corrupt)?
@@ -270,6 +276,7 @@ fn derived_capability_retained(
     browser_unreachable: bool,
 ) -> bool {
     location != musteragent_capability::CapabilityLocation::Device
+        && !key.starts_with("goal.")
         && !(browser_unreachable && musteragent_tool::requires_browser_execution(key))
 }
 
@@ -347,6 +354,23 @@ mod tests {
                 "workspace.file.read@1",
                 browser_unreachable
             ));
+            for retired in [
+                "goal.create@3",
+                "goal.get@1",
+                "goal.list@1",
+                "goal.report_progress@2",
+                "goal.draft.save@1",
+                "goal.sources.list@1",
+            ] {
+                assert!(
+                    !derived_capability_retained(
+                        CapabilityLocation::Cloud,
+                        retired,
+                        browser_unreachable
+                    ),
+                    "{retired}"
+                );
+            }
         }
     }
 }
