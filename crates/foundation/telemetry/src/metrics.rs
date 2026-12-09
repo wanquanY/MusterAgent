@@ -14,7 +14,6 @@ pub enum MetricOperation {
     AttemptLifecycle,
     Model,
     Tool,
-    ToolObservation,
     ToolMaterialization,
     Interaction,
     DataEdge,
@@ -34,7 +33,6 @@ impl MetricOperation {
             Self::AttemptLifecycle => "attempt_lifecycle",
             Self::Model => "model",
             Self::Tool => "tool",
-            Self::ToolObservation => "tool_observation",
             Self::ToolMaterialization => "tool_materialization",
             Self::Interaction => "interaction",
             Self::DataEdge => "data_edge",
@@ -54,7 +52,6 @@ impl MetricOperation {
             Self::AttemptLifecycle,
             Self::Model,
             Self::Tool,
-            Self::ToolObservation,
             Self::ToolMaterialization,
             Self::Interaction,
             Self::DataEdge,
@@ -324,7 +321,8 @@ impl ErrorClass {
             | ErrorCode::MemoryNotFound => Self::NotFound,
             ErrorCode::ModelNotEntitled
             | ErrorCode::PolicyDenied
-            | ErrorCode::NativePermissionReduced => Self::Policy,
+            | ErrorCode::NativePermissionReduced
+            | ErrorCode::AgentNoProgress => Self::Policy,
             ErrorCode::CreditsExhausted
             | ErrorCode::QuotaExceeded
             | ErrorCode::ModelPaymentRequired => Self::Quota,

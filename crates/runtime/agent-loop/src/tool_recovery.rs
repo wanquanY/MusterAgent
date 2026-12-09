@@ -25,6 +25,9 @@ pub enum ToolRecoveryStopReason {
     RepeatedOperationFailure,
     CapabilityUnavailable,
     CapabilityRecoveryExhausted,
+    /// Consecutive model steps repeated earlier calls with unchanged
+    /// outcomes (`tool_progress`).
+    RepeatedWithoutProgress,
 }
 
 /// Stops further automatic work, without rewriting any original Tool outcome.

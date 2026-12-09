@@ -20,7 +20,9 @@ impl ExecutionReactor {
         let stopped = control.stop(reason);
         tokio::pin!(stopped);
         let mut control_finished = false;
-        let mut confirmed = false;
+        // What the owner reported: proof, or that none can ever arrive. Both
+        // commit at once; only a pending owner waits for the cleanup window.
+        let mut settled: Option<Event> = None;
         loop {
             let ExecutionRecord::Checkpoint(checkpoint) = &self.record else {
                 return Err(LivenessError::InvalidPhase.into());
@@ -39,12 +41,8 @@ impl ExecutionReactor {
             };
             let now = self.clock.sample()?.monotonic;
             now.since(checkpoint.saved_at().monotonic)?;
-            if confirmed || now.elapsed >= cleanup_due.elapsed {
-                let mutation = if confirmed {
-                    Event::StopConfirmed
-                } else {
-                    Event::CheckDue
-                };
+            if settled.is_some() || now.elapsed >= cleanup_due.elapsed {
+                let mutation = settled.unwrap_or(Event::CheckDue);
                 let result = drain_during(
                     boundary,
                     tokio::time::timeout(
@@ -87,10 +85,24 @@ impl ExecutionReactor {
                 biased;
                 result = &mut stopped, if !control_finished => {
                     control_finished = true;
-                    if let Ok(proof) = result {
-                        if proof.binding != self.record.binding() { return Err(LivenessError::BindingMismatch.into()); }
-                        confirmed = true;
-                    }
+                    settled = match result {
+                        StopResult::Confirmed(proof) => {
+                            if proof.binding != self.record.binding() {
+                                return Err(LivenessError::BindingMismatch.into());
+                            }
+                            Some(Event::StopConfirmed)
+                        }
+                        StopResult::Quiesced => Some(Event::StopUnconfirmable),
+                        // No proof can come any more: only the window's end
+                        // closes the record, so the stop returns now and the
+                        // composition's set waits that window.
+                        StopResult::Pending => {
+                            if let Some(tasks) = &self.cleanup_tasks {
+                                return Ok(self.hand_off_pending(tasks, reason));
+                            }
+                            None
+                        }
+                    };
                 }
                 _ = boundary.drain() => {},
                 () = tokio::time::sleep(sleep) => {}
@@ -121,14 +133,16 @@ impl ExecutionReactor {
             // execution, create a new clock epoch, or manufacture closure.
             _ => window,
         };
-        drain_during(
+        match drain_during(
             boundary,
             tokio::time::timeout(remaining, self.control.stop(reason)),
         )
         .await
         .ok()?
-        .ok()
-        .filter(|proof| proof.binding == self.record.binding())
+        {
+            StopResult::Confirmed(proof) if proof.binding == self.record.binding() => Some(proof),
+            StopResult::Confirmed(_) | StopResult::Quiesced | StopResult::Pending => None,
+        }
     }
 }
 /// run() fuses the original future once, so a completed boundary cannot be

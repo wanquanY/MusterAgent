@@ -62,11 +62,12 @@ impl DurableToolExecutor {
             let outcome = crate::retired_goal::goal_retired_outcome()?;
             durable = self
                 .journal
-                .complete(
+                .complete_with_meta(
                     attempt,
                     durable.invocation.invocation_id,
                     outcome.clone(),
                     self.clock.now(),
+                    ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                 )
                 .await
                 .map_err(port_from_tool)?;
@@ -96,11 +97,12 @@ impl DurableToolExecutor {
             }
             durable = self
                 .journal
-                .complete(
+                .complete_with_meta(
                     attempt,
                     durable.invocation.invocation_id,
                     outcome.clone(),
                     self.clock.now(),
+                    ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                 )
                 .await
                 .map_err(port_from_tool)?;
@@ -164,11 +166,12 @@ impl DurableToolExecutor {
             }
             durable = self
                 .journal
-                .complete(
+                .complete_with_meta(
                     attempt,
                     durable.invocation.invocation_id,
                     outcome.clone(),
                     self.clock.now(),
+                    ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                 )
                 .await
                 .map_err(port_from_tool)?;
@@ -208,11 +211,12 @@ impl DurableToolExecutor {
                 let outcome = failed_outcome(ErrorCode::PolicyDenied, &reason)?;
                 durable = self
                     .journal
-                    .complete(
+                    .complete_with_meta(
                         attempt,
                         durable.invocation.invocation_id,
                         outcome.clone(),
                         self.clock.now(),
+                        ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                     )
                     .await
                     .map_err(port_from_tool)?;
@@ -301,11 +305,12 @@ impl DurableToolExecutor {
                 let outcome = failed_outcome(ErrorCode::PolicyDenied, reason)?;
                 durable = self
                     .journal
-                    .complete(
+                    .complete_with_meta(
                         attempt,
                         durable.invocation.invocation_id,
                         outcome.clone(),
                         self.clock.now(),
+                        ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                     )
                     .await
                     .map_err(port_from_tool)?;
@@ -322,11 +327,12 @@ impl DurableToolExecutor {
             let outcome = failed_outcome(ErrorCode::CapabilityUnavailable, reason)?;
             durable = self
                 .journal
-                .complete(
+                .complete_with_meta(
                     attempt,
                     durable.invocation.invocation_id,
                     outcome.clone(),
                     self.clock.now(),
+                    ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                 )
                 .await
                 .map_err(port_from_tool)?;
@@ -348,11 +354,12 @@ impl DurableToolExecutor {
                 )?;
                 durable = self
                     .journal
-                    .complete(
+                    .complete_with_meta(
                         attempt,
                         durable.invocation.invocation_id,
                         outcome.clone(),
                         self.clock.now(),
+                        ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                     )
                     .await
                     .map_err(port_from_tool)?;
@@ -396,11 +403,12 @@ impl DurableToolExecutor {
                     )?;
                     durable = self
                         .journal
-                        .complete(
+                        .complete_with_meta(
                             attempt,
                             durable.invocation.invocation_id,
                             outcome.clone(),
                             self.clock.now(),
+                            ToolTerminalMeta::new(ToolEndedBy::ToolOwner),
                         )
                         .await
                         .map_err(port_from_tool)?;

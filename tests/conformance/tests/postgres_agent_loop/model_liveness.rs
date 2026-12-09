@@ -993,26 +993,10 @@ async fn scenario(cancel: bool, restart: bool, handoff: Handoff) {
         "observation requires original fenced owner"
     );
     if cancel {
-        assert!(
-            journal
-                .acknowledge_cancellation(&owner, None)
-                .await
-                .is_err(),
-            "pending stop is not confirmation"
-        );
-        clock.set(support::clock(&initial, 70));
-        let confirmed = liveness
-            .mutate(
-                &owner,
-                scope,
-                stopped.revision(),
-                musteragent_execution_liveness::RecordMutation::Event(
-                    musteragent_execution_liveness::Event::StopConfirmed,
-                ),
-            )
-            .await
-            .expect("physical stop proof")
-            .next;
+        // The acknowledgement does not wait for the pending stop (§7.12):
+        // it commits the terminal while the record is Stopping and leaves
+        // the record to its own closure, which still needs a physical proof
+        // or the end of its cleanup window.
         let before_cancel = count(&pool).await;
         sqlx::query("CREATE TRIGGER fail_cancelled_model_terminal BEFORE UPDATE ON runtime.runs FOR EACH ROW EXECUTE FUNCTION fail_model_liveness()").execute(&pool).await.expect("fault");
         assert!(
@@ -1033,19 +1017,35 @@ async fn scenario(cancel: bool, restart: bool, handoff: Handoff) {
         let result = journal
             .acknowledge_cancellation(&owner, None)
             .await
-            .expect("proven model cancellation");
+            .expect("acknowledged while the stop is pending");
         assert_eq!(result.phase, LoopPhase::Cancelled);
-        let encoded: Vec<u8> = sqlx::query_scalar(
-            "SELECT encoded_record FROM runtime.execution_liveness WHERE scope_invocation_id = $1",
-        )
-        .bind(second.invocation_id.into_uuid())
-        .fetch_one(&pool)
-        .await
-        .expect("retained scope");
+        let stored = || async {
+            let encoded: Vec<u8> = sqlx::query_scalar(
+                "SELECT encoded_record FROM runtime.execution_liveness WHERE scope_invocation_id = $1",
+            )
+            .bind(second.invocation_id.into_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("retained scope");
+            musteragent_wire::decode_execution_liveness_record(&encoded).expect("scope")
+        };
         assert_eq!(
-            musteragent_wire::decode_execution_liveness_record(&encoded).expect("scope"),
-            confirmed
+            stored().await,
+            stopped,
+            "the acknowledgement leaves a Stopping record unchanged"
         );
+        clock.set(support::clock(&initial, 70));
+        let confirmed = liveness
+            .close_after_terminal(
+                &stopped,
+                musteragent_execution_liveness::TerminalCleanup::StopConfirmed,
+            )
+            .await
+            .expect("physical stop proof after the terminal")
+            .expect("closed");
+        assert!(matches!(&confirmed, ExecutionRecord::Checkpoint(c)
+            if matches!(c.state().phase(), Phase::Closed(Closure::StopConfirmed(_)))));
+        assert_eq!(stored().await, confirmed);
         return;
     }
     let unknown_commit = musteragent_loop::ModelFailureCommit {

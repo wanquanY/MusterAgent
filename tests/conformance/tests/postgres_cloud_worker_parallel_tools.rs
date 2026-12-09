@@ -751,13 +751,7 @@ impl musteragent_execution_liveness::ExecutionStopControl for PartialStop {
     fn stop(
         &self,
         _reason: musteragent_execution_liveness::StopReason,
-    ) -> ApplicationFuture<
-        '_,
-        Result<
-            musteragent_execution_liveness::ExecutionStopConfirmation,
-            musteragent_execution_liveness::ExecutionStopError,
-        >,
-    > {
+    ) -> ApplicationFuture<'_, musteragent_execution_liveness::StopResult> {
         self.stopped.store(true, Ordering::SeqCst);
         if let Some(waker) = lock(&self.waker).take() {
             waker.wake();
@@ -770,7 +764,9 @@ impl musteragent_execution_liveness::ExecutionStopControl for PartialStop {
             if !self.closed.load(Ordering::SeqCst) {
                 released.await;
             }
-            Ok(musteragent_execution_liveness::ExecutionStopConfirmation { binding })
+            musteragent_execution_liveness::StopResult::Confirmed(
+                musteragent_execution_liveness::ExecutionStopConfirmation { binding },
+            )
         })
     }
 }

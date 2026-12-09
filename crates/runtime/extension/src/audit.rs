@@ -1,5 +1,5 @@
 //! Typed append-only extension facts and a Ledger/Outbox adapter.
-use crate::{ExtensionContext, ExtensionError, Hook, HookFailure, LoopDetection};
+use crate::{ExtensionContext, ExtensionError, Hook, HookFailure};
 use musteragent_content_ref::Sha256;
 use musteragent_event_envelope::{LedgerRecordKind, Producer};
 use musteragent_identity::{
@@ -64,11 +64,6 @@ pub enum ExtensionFact {
         call_id: String,
         /// Explicit safe denial code and explanation.
         reason: crate::HookError,
-    },
-    /// Warning or terminal loop decision.
-    LoopDetected {
-        /// Pattern, level, count and triggering call.
-        detection: LoopDetection,
     },
     /// Ordered lifecycle notification was accepted by an extension.
     Lifecycle {
@@ -140,10 +135,6 @@ pub enum FactQuery {
     Key(String),
     /// Interventions associated with one tool call, in registration order.
     Call(String),
-    /// Bounded batch of call identities, for the detector's history view.
-    Calls(Vec<String>),
-    /// The latest three warnings and any terminal decision.
-    LoopState,
 }
 
 /// Persistence port. Implementations must atomically append, reject conflicting

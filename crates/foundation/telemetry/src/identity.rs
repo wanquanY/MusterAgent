@@ -1,9 +1,10 @@
 use musteragent_identity::{
     ActivityId, AttemptId, AttemptNumber, CommandId, ConversationId, CorrelationId, FencingToken,
-    InvocationId, RunId, TenantId,
+    InvocationId, LedgerRecordId, RunId, TenantId,
 };
-use musteragent_runtime_contract::CommandMetadata;
-use musteragent_runtime_contract::TraceContext;
+use musteragent_runtime_contract::{
+    CommandMetadata, ToolEndedBy, ToolUnknownCause, TraceContext,
+};
 
 /// Canonical command identity recorded on ingress spans and logs.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -163,7 +164,6 @@ pub enum TelemetryOperation {
     AttemptExecute,
     Model,
     Tool,
-    ToolObservation,
     ToolMaterialization,
     Interaction,
     DataEdge,
@@ -247,7 +247,6 @@ impl TelemetryOperation {
             Self::AttemptExecute => "attempt.execute",
             Self::Model => "model",
             Self::Tool => "tool",
-            Self::ToolObservation => "tool.observation",
             Self::ToolMaterialization => "tool.materialization",
             Self::Interaction => "interaction",
             Self::DataEdge => "data_edge",
@@ -278,7 +277,6 @@ impl TelemetryOperation {
             Self::AttemptExecute,
             Self::Model,
             Self::Tool,
-            Self::ToolObservation,
             Self::ToolMaterialization,
             Self::Interaction,
             Self::DataEdge,
@@ -348,6 +346,7 @@ pub enum TelemetryOutcome {
     FenceRejected,
     Dropped,
     ExternalOutcomeUnknown,
+    Resolved,
 }
 
 impl TelemetryOutcome {
@@ -363,6 +362,7 @@ impl TelemetryOutcome {
             Self::FenceRejected => "fence_rejected",
             Self::Dropped => "dropped",
             Self::ExternalOutcomeUnknown => "external_outcome_unknown",
+            Self::Resolved => "resolved",
         }
     }
 
@@ -378,10 +378,30 @@ impl TelemetryOutcome {
             Self::FenceRejected,
             Self::Dropped,
             Self::ExternalOutcomeUnknown,
+            Self::Resolved,
         ]
         .into_iter()
         .find(|outcome| outcome.as_str() == value)
     }
+}
+
+/// Canonical projected Tool terminal telemetry identity (derived from durable Ledger/Outbox).
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ProjectedToolTerminalContext {
+    pub tenant_id: TenantId,
+    pub conversation_id: ConversationId,
+    pub activity_id: Option<ActivityId>,
+    pub run_id: RunId,
+    pub attempt_id: Option<AttemptId>,
+    pub invocation_id: InvocationId,
+    pub correlation_id: CorrelationId,
+    pub tool_key: String,
+    pub effect: String,
+    pub ended_by: ToolEndedBy,
+    pub unknown_cause: Option<ToolUnknownCause>,
+    pub resolved_outcome: Option<TelemetryOutcome>,
+    pub duration_ms: u64,
+    pub observation_id: LedgerRecordId,
 }
 
 #[cfg(test)]

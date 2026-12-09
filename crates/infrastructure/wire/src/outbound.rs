@@ -163,6 +163,7 @@ fn error_code(value: ErrorCode) -> i32 {
         ErrorCode::ModelRouteUnavailable => wire::ErrorCode::ModelRouteUnavailable,
         ErrorCode::ModelResponseInvalid => wire::ErrorCode::ModelResponseInvalid,
         ErrorCode::PublicDeliveryMissing => wire::ErrorCode::PublicDeliveryMissing,
+        ErrorCode::AgentNoProgress => wire::ErrorCode::AgentNoProgress,
         ErrorCode::ModelRequestRejected => wire::ErrorCode::ModelRequestRejected,
         ErrorCode::CapabilityUnavailable => wire::ErrorCode::CapabilityUnavailable,
         ErrorCode::RunNotFound => wire::ErrorCode::RunNotFound,

@@ -19,23 +19,15 @@ struct AttemptIndex {
     records: Vec<ExtensionFactRecord>,
     keys: BTreeMap<String, usize>,
     calls: BTreeMap<String, Vec<usize>>,
-    warnings: Vec<usize>,
-    terminal: Option<usize>,
 }
 impl AttemptIndex {
     fn insert(&mut self, record: ExtensionFactRecord) {
         let n = self.records.len();
         self.keys.insert(record.key.clone(), n);
-        match &record.fact {
-            ExtensionFact::ArgumentsRewritten { call_id, .. }
-            | ExtensionFact::ToolDenied { call_id, .. } => {
-                self.calls.entry(call_id.clone()).or_default().push(n);
-            }
-            ExtensionFact::LoopDetected { detection } if detection.level == LoopLevel::Warning => {
-                self.warnings.push(n)
-            }
-            ExtensionFact::LoopDetected { .. } => self.terminal = Some(n),
-            _ => {}
+        if let ExtensionFact::ArgumentsRewritten { call_id, .. }
+        | ExtensionFact::ToolDenied { call_id, .. } = &record.fact
+        {
+            self.calls.entry(call_id.clone()).or_default().push(n);
         }
         self.records.push(record);
     }
@@ -44,18 +36,6 @@ impl AttemptIndex {
             FactQuery::All => return self.records.clone(),
             FactQuery::Key(key) => self.keys.get(&key).copied().into_iter().collect(),
             FactQuery::Call(call) => self.calls.get(&call).cloned().unwrap_or_default(),
-            FactQuery::Calls(calls) => calls
-                .into_iter()
-                .flat_map(|call| self.calls.get(&call).cloned().unwrap_or_default())
-                .collect(),
-            FactQuery::LoopState => self
-                .warnings
-                .iter()
-                .rev()
-                .take(3)
-                .copied()
-                .chain(self.terminal)
-                .collect(),
         };
         let mut indices: Vec<usize> = indices;
         indices.sort_unstable();

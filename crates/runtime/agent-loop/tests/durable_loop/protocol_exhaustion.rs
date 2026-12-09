@@ -68,11 +68,11 @@ impl LoopPolicy for TerminalGatePolicy {
         Box::pin(async { unreachable!("terminal gate must run before context planning") })
     }
 
-    fn before_tool(
-        &self,
-        _call: &PlannedToolCall,
-        _context: &StepContext,
-    ) -> ApplicationFuture<'_, Result<ToolGate, LoopPortError>> {
+    fn before_tools<'a>(
+        &'a self,
+        _calls: &'a [PlannedToolCall],
+        _context: &'a StepContext,
+    ) -> ApplicationFuture<'a, Result<Vec<ToolGate>, LoopPortError>> {
         Box::pin(async { unreachable!("terminal gate must run before Tool policy") })
     }
 

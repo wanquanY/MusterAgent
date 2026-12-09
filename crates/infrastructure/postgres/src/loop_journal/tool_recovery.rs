@@ -2,7 +2,10 @@
 use futures_util::TryStreamExt as _;
 use musteragent_content_ref::Sha256;
 use musteragent_identity::{RunId, TenantId};
-use musteragent_loop::{ToolRecoveryHistory, ToolRecoveryOutcome, ToolRecoveryStop};
+use musteragent_loop::{
+    PROGRESS_WINDOW_CALLS, ToolObservation, ToolProgressHistory, ToolRecoveryHistory,
+    ToolRecoveryOutcome, ToolRecoveryStop,
+};
 use musteragent_runtime_contract::ErrorCode;
 use sqlx::Row as _;
 
@@ -68,7 +71,7 @@ pub(super) async fn read_stop(
     )
     .bind(tenant.into_uuid())
     .bind(run.into_uuid())
-    .fetch(connection);
+    .fetch(&mut *connection);
     while let Some(row) = rows.try_next().await? {
         let tool: String = row.try_get("tool_ref")?;
         let hash = Sha256::from_bytes(row.try_get::<Vec<u8>, _>("request_hash")?)
@@ -103,5 +106,74 @@ pub(super) async fn read_stop(
             return Ok(Some(stop));
         }
     }
-    Ok(None)
+    drop(rows);
+    read_progress_stop(connection, tenant, run).await
+}
+
+/// The no-progress fuse over the latest committed calls of this Run, grouped
+/// by the model step that requested them (`ToolProgressHistory`).
+async fn read_progress_stop(
+    connection: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    run: RunId,
+) -> Result<Option<ToolRecoveryStop>, PostgresAgentLoopJournalError> {
+    let rows = sqlx::query(
+        "SELECT model.invocation_id AS step, tool.tool_ref, tool.request_hash, tool.status,
+                tool.terminal_error, result.result_hash
+         FROM tool.tool_invocations AS tool
+         JOIN runtime.pending_tool_calls AS pending
+           ON pending.run_id=tool.run_id AND pending.tool_call_id=tool.tool_call_id
+         JOIN runtime.model_invocations AS model
+           ON model.invocation_id=pending.invocation_id AND model.run_id=tool.run_id
+          AND model.tenant_id=tool.tenant_id
+         LEFT JOIN tool.tool_results AS result ON result.invocation_id=tool.invocation_id
+         WHERE tool.tenant_id=$1 AND tool.run_id=$2 AND pending.completed_at_ms IS NOT NULL
+         ORDER BY model.started_conversation_seq DESC, pending.ordinal DESC
+         LIMIT $3",
+    )
+    .bind(tenant.into_uuid())
+    .bind(run.into_uuid())
+    .bind(i64::from(PROGRESS_WINDOW_CALLS))
+    .fetch_all(connection)
+    .await?;
+    let mut history = ToolProgressHistory::default();
+    let mut current_step = None;
+    for row in rows.iter().rev() {
+        let step: uuid::Uuid = row.try_get("step")?;
+        if current_step.is_some_and(|current| current != step) {
+            history.end_step();
+        }
+        current_step = Some(step);
+        let tool: String = row.try_get("tool_ref")?;
+        let request_hash = Sha256::from_bytes(row.try_get::<Vec<u8>, _>("request_hash")?)
+            .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?;
+        let observation = match row.try_get::<i16, _>("status")? {
+            4 => match row.try_get::<Option<Vec<u8>>, _>("result_hash")? {
+                Some(hash) => ToolObservation::Result(
+                    Sha256::from_bytes(hash)
+                        .map_err(|_| PostgresAgentLoopJournalError::CorruptState)?,
+                ),
+                None => ToolObservation::Unsettled,
+            },
+            5 => match row.try_get::<Option<Vec<u8>>, _>("terminal_error")? {
+                Some(code) => ToolObservation::Failed(
+                    std::str::from_utf8(&code)
+                        .ok()
+                        .and_then(ErrorCode::from_safe_code)
+                        .ok_or(PostgresAgentLoopJournalError::CorruptState)?,
+                ),
+                None => ToolObservation::Unsettled,
+            },
+            _ => ToolObservation::Unsettled,
+        };
+        history.observe(&tool, request_hash, observation);
+    }
+    let stop = history.stop();
+    if let Some(stop) = stop {
+        tracing::warn!(
+            steps = stop.observed_failures,
+            "Agent repeated unchanged Tool steps; pausing the Run before model admission"
+        );
+    }
+    Ok(stop)
 }

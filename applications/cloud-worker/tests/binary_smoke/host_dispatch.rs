@@ -801,7 +801,6 @@ async fn host_dispatcher_executes_discovered_dynamic_tool_in_root_and_derived_ru
                     state_root: smoke.dir.join("comp-state"),
                     workspace_root: smoke.dir.join("comp-workspaces"),
                     subagent_agents: vec![],
-                    loop_detection: musteragent_extension::LoopDetectionConfig::default(),
                 },
                 observer: None,
                 liveness_clock: Arc::new(

@@ -2,7 +2,7 @@
 use super::*;
 use musteragent_execution_liveness::{
     ExecutionActivitySink, ExecutionOperation, ExecutionStopConfirmation, ExecutionStopControl,
-    ExecutionStopError,
+    StopResult,
 };
 use musteragent_tool_executor::DispatchedCapabilityOutcome;
 
@@ -84,11 +84,8 @@ impl ExecutionStopControl for NeverDispatched {
     fn binding(&self) -> ExecutionBinding {
         self.0
     }
-    fn stop(
-        &self,
-        _: musteragent_execution_liveness::StopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
-        Box::pin(async { Ok(ExecutionStopConfirmation { binding: self.0 }) })
+    fn stop(&self, _: musteragent_execution_liveness::StopReason) -> ApplicationFuture<'_, StopResult> {
+        Box::pin(async { StopResult::Confirmed(ExecutionStopConfirmation { binding: self.0 }) })
     }
 }
 impl<'a> ExecutionOperation<'a, Result<DispatchedCapabilityOutcome, LoopPortError>>

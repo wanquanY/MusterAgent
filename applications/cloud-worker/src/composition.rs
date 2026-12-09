@@ -91,6 +91,9 @@ pub struct CloudWorkerComposition {
         Arc<dyn musteragent_runtime_content::ModelImageRenditions>,
         musteragent_runtime_content::ModelImageRenditionBackfillWorker,
     )>,
+    liveness: Arc<PostgresFencedExecutionLivenessJournal>,
+    liveness_clock: Arc<dyn musteragent_execution_liveness::LivenessHomeClock>,
+    cleanup_tasks: musteragent_loop::CleanupTasks,
 }
 impl CloudWorkerComposition {
     /// Verify the kernel schema and compose all durable owners before starting claims.
@@ -123,11 +126,13 @@ impl CloudWorkerComposition {
             )
             .with_execution_liveness(Arc::new(ProtobufSnapshotCodec), live_clock.clone()),
         );
+        let cleanup_tasks = musteragent_loop::CleanupTasks::new();
         let supervision = journal
             .execution_supervision(Arc::new(
                 musteragent_execution_liveness_io::HomeExecutionActivityFactory,
             ))
-            .ok_or("execution supervision unavailable")?;
+            .ok_or("execution supervision unavailable")?
+            .with_cleanup_tasks(cleanup_tasks.clone());
         let tool_journal = Arc::new(
             PostgresFencedToolInvocationJournal::new(
                 host.database.clone(),
@@ -142,8 +147,9 @@ impl CloudWorkerComposition {
             Arc::new(ProtobufSnapshotCodec),
             codec.clone(),
             codec.clone(),
-            live_clock,
+            live_clock.clone(),
         ));
+        let liveness = compaction_liveness.clone();
         let compactor = Arc::new(
             PersistedContextCompactor::new(
                 host.model.clone(),
@@ -203,14 +209,10 @@ impl CloudWorkerComposition {
             Arc::new(PostgresExtensionJournal::new(host.database.clone())),
             musteragent_extension::RuntimePorts {
                 content: host.content.clone(),
-                history: Arc::new(PostgresExtensionToolHistory::new(
-                    host.database.clone(),
-                    host.content.clone(),
-                )),
+                history: Arc::new(PostgresExtensionToolHistory::new(host.database.clone())),
                 state_root: host.extensions.state_root,
                 subagents: Some(delegation.restricted_spawner(host.extensions.subagent_agents)),
             },
-            host.extensions.loop_detection,
         )?;
         let maintenance = Arc::new(PostgresEvolutionMaintenanceStore::new(
             host.database.clone(),
@@ -305,6 +307,9 @@ impl CloudWorkerComposition {
             extensions,
             extension_workspace,
             image_rendition_backfill,
+            liveness,
+            liveness_clock: live_clock,
+            cleanup_tasks,
         })
     }
 
@@ -424,7 +429,44 @@ impl CloudWorkerComposition {
                 worker.run_until(renditions, generation.cancelled()).await;
             }
         };
-        let (scheduled, executed, listened, occurred, repaired, learned, (), ()) = tokio::join!(
+        let liveness_due_cleanup = async {
+            let limit = std::num::NonZeroU16::new(64).expect("non-zero cleanup page");
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = generation.cancelled() => return,
+                    _ = interval.tick() => {
+                        match musteragent_loop::close_due_after_terminal(
+                            self.liveness.as_ref(),
+                            self.liveness_clock.as_ref(),
+                            limit,
+                        )
+                        .await
+                        {
+                            Ok(pass) => {
+                                for (record, error) in &pass.left {
+                                    tracing::warn!(
+                                        run_id = %record.binding().run_id,
+                                        error_code = ?error.code,
+                                        "a Stopping record of a terminal Run is left for a later pass"
+                                    );
+                                }
+                            }
+                            Err(musteragent_loop::DueCleanupError::Clock(error)) => {
+                                tracing::warn!(?error, "the liveness due pass has no Home clock sample");
+                            }
+                            Err(musteragent_loop::DueCleanupError::Due(error)) => {
+                                tracing::warn!(
+                                    error_code = ?error.code,
+                                    "the liveness due pass could not read Stopping records of terminal Runs"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let (scheduled, executed, listened, occurred, repaired, learned, (), (), ()) = tokio::join!(
             scheduler,
             runner,
             listener,
@@ -435,7 +477,9 @@ impl CloudWorkerComposition {
                 tokio::select! { _ = generation.cancelled() => {}, _ = lineages => {} }
             },
             rendition_backfill,
+            liveness_due_cleanup,
         );
+        self.cleanup_tasks.join().await;
         scheduled?;
         executed?;
         listened?;

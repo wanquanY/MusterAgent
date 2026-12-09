@@ -161,6 +161,41 @@ fn insert_identity(envelope: &mut Map<String, Value>, identity: &MachineEventIde
             insert_attempt(envelope, &context.attempt);
             insert_uuid(envelope, "invocation_id", context.invocation_id);
         }
+        MachineEventIdentity::ProjectedToolTerminal(context) => {
+            insert_uuid(envelope, "tenant_id", context.tenant_id);
+            insert_uuid(envelope, "conversation_id", context.conversation_id);
+            if let Some(activity_id) = context.activity_id {
+                insert_uuid(envelope, "activity_id", activity_id);
+            }
+            insert_uuid(envelope, "run_id", context.run_id);
+            if let Some(attempt_id) = context.attempt_id {
+                insert_uuid(envelope, "attempt_id", attempt_id);
+            }
+            insert_uuid(envelope, "invocation_id", context.invocation_id);
+            insert_uuid(envelope, "correlation_id", context.correlation_id);
+            envelope.insert("tool.key".to_owned(), Value::String(context.tool_key.clone()));
+            envelope.insert(
+                "tool.effect".to_owned(),
+                Value::String(context.effect.clone()),
+            );
+            envelope.insert(
+                "ended_by".to_owned(),
+                Value::String(context.ended_by.as_str().to_owned()),
+            );
+            if let Some(cause) = context.unknown_cause {
+                envelope.insert(
+                    "unknown_cause".to_owned(),
+                    Value::String(cause.as_str().to_owned()),
+                );
+            }
+            if let Some(resolved) = context.resolved_outcome {
+                envelope.insert(
+                    "resolved_outcome".to_owned(),
+                    Value::String(resolved.as_str().to_owned()),
+                );
+            }
+            envelope.insert("duration_ms".to_owned(), Value::Number(context.duration_ms.into()));
+        }
         MachineEventIdentity::DataEdge(context) => {
             insert_uuid(envelope, "tenant_id", context.tenant_id);
             insert_uuid(envelope, "conversation_id", context.conversation_id);

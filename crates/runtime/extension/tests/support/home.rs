@@ -194,7 +194,7 @@ impl ExecutionStopControl for LocalControl {
     fn stop(
         &self,
         _: musteragent_execution_liveness::StopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
-        Box::pin(async { Ok(ExecutionStopConfirmation { binding: self.0 }) })
+    ) -> ApplicationFuture<'_, StopResult> {
+        Box::pin(async { StopResult::Confirmed(ExecutionStopConfirmation { binding: self.0 }) })
     }
 }

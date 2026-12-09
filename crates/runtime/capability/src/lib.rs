@@ -6,6 +6,8 @@
 pub mod approval_prompt;
 mod browser_provider;
 mod builtin_time;
+pub mod call_feedback;
+pub use call_feedback::{CallFeedback, CallOutcome};
 mod consent;
 mod input_provenance;
 pub use consent::{

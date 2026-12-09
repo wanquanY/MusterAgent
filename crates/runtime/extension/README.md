@@ -10,7 +10,7 @@ It cannot grant authority beyond the pinned kernel policy.
 1. Register extension instances and typed JSON configuration with
    `ExtensionRegistry`. Register tools, commands, services and gateway methods
    with their registered owner. Freeze the registry with `ExtensionHost::new`.
-2. Supply an `ExtensionJournal`, `RuntimePorts`, and `LoopDetectionConfig`.
+2. Supply an `ExtensionJournal` and `RuntimePorts`.
    `ExtensionContext` carries admitted run/attempt identity, an absolute workspace,
    session key, channel and sandbox status. These come from the host, never model
    arguments. Bind one composition to an attempt.
@@ -157,41 +157,11 @@ observers and services can be redelivered after loss and must be idempotent.
 
 ## Tool loop detection
 
-`ExtensionLoopPolicy` detects:
-
-- `GenericRepeat`: same tool plus canonical structural JSON arguments within the
-  recent history window; object key order is irrelevant.
-- `KnownPollNoProgress`: explicitly configured polling tools, same tool/arguments,
-  identical original result streak. Changed results or missing earlier results
-  break the streak. Out-of-order completions are reevaluated when facts arrive.
-- `PingPong`: two distinct tool/argument identities alternating A/B/A/B without a
-  third identity; both distinct arguments and distinct tool names can form A/B.
-
-Defaults are history **30**, warning **10**, critical **20**, circuit breaker **30**
-for each pattern. Poll tool names must be explicitly classified. Thresholds are
-validated against bounded history (maximum 10,000). `None` explicitly disables a
-level; with default critical enabled, a fresh attempt stops at 20 and cannot reach
-30. The breaker still protects recovered histories; hosts can disable critical
-to select a warning + breaker policy. Tests exercise each pattern at all three
-levels with small thresholds.
-
-Warnings append typed facts and inject a context note into subsequent requests.
-Critical and breaker append pattern/level/count/call identity and terminate the
-attempt with `PolicyDenied`, without automatic retry. Generic/alternation stops
-occur before physical dispatch. Poll detection occurs after the original result
-commit, preserving completed effects. `RuntimePorts.history` reads the original
-kernel invocation/result projection in durable order, bounded by the configured
-window and isolated by attempt. PostgreSQL reuses `pending_tool_calls` and its
-model invocation provenance. Only explicitly configured polling tools need result
-bytes from the content owner; argument-only detection performs no result reads.
-Only executor-requested or completed calls and the current candidate participate;
-future calls in a parallel model batch cannot trigger premature detection.
-Recorded rewrites form an effective-argument view over those original records.
-Fresh hosts reconstruct all three patterns without extension admission facts.
-Preparation and executor entry share a lane for the same tenant/attempt/call ID.
-The lane remains held until the original executor returns, closing the gap before
-its request record exists without adding a shadow admission receipt. Different
-calls overlap, including their asynchronous history and content reads.
+Run-wide no-progress detection is owned by the kernel agent loop
+(`musteragent_loop::ToolProgressHistory`) over committed tool facts, rather than
+by an attempt-local extension decorator. `RuntimePorts.history` retains only the
+indexed `requested` check so `ExtensionLoopPolicy` reuses recorded before-tool
+admissions and argument rewrites across retries without shadow receipts.
 
 ## Samples and evidence
 

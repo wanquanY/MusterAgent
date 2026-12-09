@@ -1,7 +1,7 @@
 use super::*;
 use musteragent_execution_liveness::{
-    Closure, ExecutionStopConfirmation, ExecutionStopControl, ExecutionStopError,
-    LivenessHomeClock, Phase, StopReason as ExecutionStopReason,
+    Closure, ExecutionStopConfirmation, ExecutionStopControl, LivenessHomeClock, Phase,
+    StopReason as ExecutionStopReason, StopResult,
 };
 use musteragent_execution_liveness_io::HomeExecutionActivityFactory;
 use musteragent_loop::CancellationCause;
@@ -74,10 +74,7 @@ impl ExecutionStopControl for Control {
     fn binding(&self) -> ExecutionBinding {
         self.binding
     }
-    fn stop(
-        &self,
-        reason: ExecutionStopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
+    fn stop(&self, reason: ExecutionStopReason) -> ApplicationFuture<'_, StopResult> {
         Box::pin(async move {
             assert!(
                 matches!(self.home.phase(), Phase::Stopping { .. } | Phase::Closed(_))
@@ -94,14 +91,11 @@ impl ExecutionStopControl for Control {
                 notified.await;
             }
             if self.provable || self.terminal.load(Ordering::SeqCst) {
-                Ok(ExecutionStopConfirmation {
+                StopResult::Confirmed(ExecutionStopConfirmation {
                     binding: self.binding,
                 })
             } else {
-                Err(ExecutionStopError {
-                    code: ErrorCode::DependencyUnavailable,
-                    rejection: None,
-                })
+                StopResult::Quiesced
             }
         })
     }

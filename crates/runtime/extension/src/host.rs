@@ -18,7 +18,6 @@ pub struct ExtensionHost {
     pub(crate) registry: ExtensionRegistry,
     pub(crate) journal: Arc<dyn ExtensionJournal>,
     pub(crate) ports: RuntimePorts,
-    pub(crate) detection: LoopDetectionConfig,
     pub(crate) calls: crate::history::CallLanes,
     services: Mutex<BTreeMap<(TenantId, String), BTreeSet<String>>>,
 }
@@ -28,19 +27,16 @@ impl ExtensionHost {
         !self.registry.extensions.is_empty()
     }
 
-    /// Freeze registration and validate loop thresholds before any execution.
+    /// Freeze registration before any execution.
     pub fn new(
         registry: ExtensionRegistry,
         journal: Arc<dyn ExtensionJournal>,
         ports: RuntimePorts,
-        detection: LoopDetectionConfig,
     ) -> Result<Arc<Self>, ExtensionError> {
-        detection.validate()?;
         Ok(Arc::new(Self {
             registry,
             journal,
             ports,
-            detection,
             calls: Default::default(),
             services: Mutex::new(BTreeMap::new()),
         }))
@@ -582,12 +578,6 @@ impl ExtensionHost {
         prepend.append(&mut request.instructions);
         prepend.append(&mut append);
         request.instructions = prepend;
-        let facts = self.journal.select(context, FactQuery::LoopState).await?;
-        for record in facts.iter().rev().filter(|f|matches!(&f.fact,ExtensionFact::LoopDetected { detection } if detection.level==LoopLevel::Warning)).take(3).collect::<Vec<_>>().into_iter().rev() {
-            if let ExtensionFact::LoopDetected { detection }=&record.fact {
-                request.instructions.push(ModelText::new(format!("Tool loop warning: {:?} reached {} calls. Change strategy or explain why progress is blocked.",detection.pattern,detection.count)).map_err(|e|ExtensionError::Config(e.to_string()))?);
-            }
-        }
         // Opaque provider state may contain the unprojected view. A fresh request
         // must carry the complete projected input instead of reusing that state.
         request.continuation_ref = None;

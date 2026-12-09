@@ -9,7 +9,6 @@ async fn real_loop_and_durable_tool_executor_smoke() {
             tool_events("one", "probe", serde_json::json!({})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     let report = fixture.run().await;
@@ -25,8 +24,6 @@ async fn real_loop_and_durable_tool_executor_smoke() {
 mod hooks;
 #[path = "composition/lifecycle.rs"]
 mod lifecycle;
-#[path = "composition/loops.rs"]
-mod loops;
 #[path = "composition/registration.rs"]
 mod registration;
 #[path = "composition/slim.rs"]

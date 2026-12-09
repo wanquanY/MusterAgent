@@ -14,7 +14,6 @@ pub struct WorkerExtensionConfig {
     pub workspace_root: PathBuf,
     /// Published agent keys extensions may spawn. Empty denies all.
     pub subagent_agents: Vec<String>,
-    pub loop_detection: LoopDetectionConfig,
 }
 
 pub(crate) struct ExtendedWorkerExecutor {

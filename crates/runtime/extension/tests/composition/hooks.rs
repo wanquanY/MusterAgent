@@ -96,7 +96,6 @@ async fn prompt_contributions_are_ordered_and_rebuilt_before_every_model_call() 
             tool_events("one", "probe", serde_json::json!({"chain":[]})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     assert!(matches!(
@@ -150,7 +149,6 @@ async fn argument_rewrites_compose_and_are_recorded_before_real_execution() {
             tool_events("one", "probe", serde_json::json!({"chain":[]})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     let ledger = fixture.ledger.clone();
@@ -218,7 +216,6 @@ async fn deny_wins_over_later_allow_and_records_typed_reason_without_dispatch() 
     let fixture = Fixture::new(
         registry,
         vec![tool_events("one", "probe", serde_json::json!({"chain":[]}))],
-        Default::default(),
         "Hello",
     );
     assert!(matches!(
@@ -252,7 +249,6 @@ async fn tool_result_view_composes_while_original_ledger_and_content_stay_unchan
             tool_events("one", "probe", serde_json::json!({"chain":[]})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     assert!(matches!(
@@ -396,7 +392,7 @@ async fn model_wrapper_observes_projected_inputs_usage_and_outbound_annotations(
     registry
         .register_extension(billing.clone(), serde_json::json!({}))
         .expect("valid fixture and successful tested operation");
-    let fixture = Fixture::new(registry, vec![assistant()], Default::default(), "Hello");
+    let fixture = Fixture::new(registry, vec![assistant()], "Hello");
     assert!(matches!(
         fixture.run().await.exit,
         AgentLoopExit::Completed { .. }
@@ -464,7 +460,6 @@ async fn invocation_policy_denial_dominates_allow_inside_durable_executor() {
             tool_events("one", "probe", serde_json::json!({})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     assert!(matches!(
@@ -503,7 +498,6 @@ async fn invocation_policy_panic_is_typed_and_committed_by_original_tool_owner()
             tool_events("one", "probe", serde_json::json!({})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     assert!(matches!(
@@ -529,7 +523,6 @@ async fn conflicting_audit_write_fails_closed_before_tool_dispatch() {
     let fixture = Fixture::new(
         registry,
         vec![tool_events("one", "probe", serde_json::json!({"chain":[]}))],
-        Default::default(),
         "Hello",
     );
     fixture
@@ -582,7 +575,6 @@ async fn invalid_rewritten_arguments_have_a_typed_fact_and_never_dispatch() {
     let fixture = Fixture::new(
         registry,
         vec![tool_events("one", "probe", serde_json::json!({}))],
-        Default::default(),
         "Hello",
     );
     assert!(matches!(

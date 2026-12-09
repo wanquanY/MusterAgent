@@ -3,7 +3,7 @@
 use crate::OperationContext;
 use musteragent_execution_liveness::{
     Closure, ExecutionAcceptance, ExecutionActivitySink, ExecutionStopConfirmation,
-    ExecutionStopControl, ExecutionStopError, LivenessError, StopReason,
+    ExecutionStopControl, LivenessError, StopReason, StopResult,
 };
 use musteragent_runtime_contract::execution_liveness::{ActivitySource, ExecutionBinding};
 use musteragent_runtime_contract::{ApplicationFuture, ErrorCode};
@@ -72,11 +72,8 @@ impl ExecutionStopControl for NeverDispatched {
     fn binding(&self) -> ExecutionBinding {
         self.0
     }
-    fn stop(
-        &self,
-        _: StopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
-        Box::pin(async { Ok(ExecutionStopConfirmation { binding: self.0 }) })
+    fn stop(&self, _: StopReason) -> ApplicationFuture<'_, StopResult> {
+        Box::pin(async { StopResult::Confirmed(ExecutionStopConfirmation { binding: self.0 }) })
     }
 }
 pub(crate) fn stopped_code(closure: Closure) -> ErrorCode {

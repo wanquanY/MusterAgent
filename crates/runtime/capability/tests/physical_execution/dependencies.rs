@@ -87,7 +87,7 @@ pub(super) fn verify(unknown: bool) {
         .stop(StopReason::ExecutionFailed)
         .now_or_never()
         .expect("settled owner");
-    assert_eq!(confirmation.is_ok(), !unknown);
+    assert_eq!(confirmation.confirmation().is_some(), !unknown);
     assert_eq!(sink.ends.load(Ordering::SeqCst), usize::from(!unknown));
     assert_eq!(sink.progress.load(Ordering::SeqCst), 2);
 }
@@ -151,7 +151,49 @@ fn read_stage_cancellation_releases_the_read_before_confirming_stop() {
         result,
         Err(musteragent_runtime_contract::ErrorCode::RunTransitionInvalid)
     );
-    assert!(stopped.is_ok());
+    assert!(stopped.confirmation().is_some());
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(sink.progress(), 1, "cancellation is not work evidence");
+}
+
+#[test]
+fn a_dropped_remote_call_quiesces_but_an_unconfirmed_dependency_keeps_the_window() {
+    for (dependency_unknown, expected) in [
+        (false, musteragent_execution_liveness::StopResult::Quiesced),
+        (true, musteragent_execution_liveness::StopResult::Pending),
+    ] {
+        let (_, _, binding) = fixture();
+        let sink = Sink::new(binding);
+        let operation = Box::new(CooperativeExecution::new(
+            binding,
+            || false,
+            move |context| {
+                Box::pin(async move {
+                    let dependency = context.dependency();
+                    if !dependency_unknown {
+                        let mut dependency = dependency;
+                        dependency.confirm_stopped();
+                    }
+                    // The adapter dropped its remote call's transport and
+                    // returns without quiescing: nothing more can be learned.
+                    context.remote_unknowable();
+                    false
+                })
+            },
+        ));
+        let control = operation.stop_control();
+        assert_eq!(operation.execute(sink.clone()).now_or_never(), Some(false));
+        assert_eq!(
+            control
+                .stop(StopReason::UserCancelled)
+                .now_or_never()
+                .expect("local work ended"),
+            expected
+        );
+        assert_eq!(
+            sink.ends.load(Ordering::SeqCst),
+            0,
+            "no native end is invented"
+        );
+    }
 }

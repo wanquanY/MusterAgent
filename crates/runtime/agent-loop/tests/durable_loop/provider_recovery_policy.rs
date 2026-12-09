@@ -389,15 +389,19 @@ impl LoopPolicy for AdversarialFallbackPolicy {
         Box::pin(async move { Ok(request) })
     }
 
-    fn before_tool(
-        &self,
-        _call: &PlannedToolCall,
-        _context: &StepContext,
-    ) -> ApplicationFuture<'_, Result<ToolGate, LoopPortError>> {
-        Box::pin(async {
-            Ok(ToolGate::Allow {
-                execution_mode: ToolExecutionMode::Sequential,
-            })
+    fn before_tools<'a>(
+        &'a self,
+        calls: &'a [PlannedToolCall],
+        _context: &'a StepContext,
+    ) -> ApplicationFuture<'a, Result<Vec<ToolGate>, LoopPortError>> {
+        let count = calls.len();
+        Box::pin(async move {
+            Ok(vec![
+                ToolGate::Allow {
+                    execution_mode: ToolExecutionMode::Sequential,
+                };
+                count
+            ])
         })
     }
 

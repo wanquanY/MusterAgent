@@ -173,7 +173,6 @@ async fn registered_tool_receives_typed_context_config_state_and_wrapped_memory(
             tool_events("one", "memory", serde_json::json!({})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     *lock(&probe.content) = Some(fixture.tools.content.clone());
@@ -245,7 +244,7 @@ async fn plan_command_and_profile_samples_change_the_real_model_input() {
             serde_json::json!({}),
         )
         .expect("valid fixture and successful tested operation");
-    let fixture = Fixture::new(registry, vec![assistant()], Default::default(), "/plan on");
+    let fixture = Fixture::new(registry, vec![assistant()], "/plan on");
     assert!(matches!(
         fixture.run().await.exit,
         AgentLoopExit::Completed { .. }
@@ -316,7 +315,7 @@ async fn context_engine_slot_is_exclusive_and_selected_by_real_loop() {
     assert!(
         matches!(registry.register_context_engine("registered",engine.clone()),Err(ExtensionError::Duplicate(slot)) if slot=="context_engine")
     );
-    let fixture = Fixture::new(registry, vec![assistant()], Default::default(), "Hello");
+    let fixture = Fixture::new(registry, vec![assistant()], "Hello");
     *lock(&engine.planner) = Some(Arc::new(Planner {
         context: fixture.context.clone(),
         journal: fixture.journal.clone(),
@@ -407,7 +406,7 @@ async fn typed_host_method_registry_works_without_transport_and_rejects_bad_requ
         registry.register_gateway_method("method-caller", "increment", Method),
         Err(ExtensionError::Duplicate(_))
     ));
-    let fixture = Fixture::new(registry, vec![assistant()], Default::default(), "Hello");
+    let fixture = Fixture::new(registry, vec![assistant()], "Hello");
     let response = fixture
         .host
         .gateway(
@@ -456,7 +455,6 @@ async fn historical_slash_text_never_executes_without_current_ingress() {
     let fixture = Fixture::with_ports(
         registry,
         vec![assistant()],
-        Default::default(),
         "/plan on",
         context(),
         None,
@@ -485,7 +483,6 @@ async fn unknown_current_command_fails_before_model_and_receipts_reject_reused_i
     let fixture = Fixture::new(
         ExtensionRegistry::default(),
         vec![assistant()],
-        Default::default(),
         "/unknown",
     );
     assert!(matches!(
@@ -504,7 +501,7 @@ async fn unknown_current_command_fails_before_model_and_receipts_reject_reused_i
     registry
         .register_command("plan", "plan", plan)
         .expect("valid fixture and successful tested operation");
-    let fixture = Fixture::new(registry, vec![assistant()], Default::default(), "/plan on");
+    let fixture = Fixture::new(registry, vec![assistant()], "/plan on");
     assert!(matches!(
         fixture.run().await.exit,
         AgentLoopExit::Completed { .. }
@@ -554,7 +551,6 @@ async fn registered_tool_panic_is_recorded_through_durable_executor() {
             tool_events("one", "probe", serde_json::json!({})),
             assistant(),
         ],
-        Default::default(),
         "Hello",
     );
     fixture.run().await;

@@ -3,8 +3,7 @@
 use super::activity_model::home;
 use super::*;
 use musteragent_execution_liveness::{
-    ExecutionStopConfirmation, ExecutionStopControl, ExecutionStopError,
-    StopReason as ExecutionStopReason,
+    ExecutionStopConfirmation, ExecutionStopControl, StopReason as ExecutionStopReason, StopResult,
 };
 use musteragent_runtime_contract::execution_liveness::{
     ExecutionBinding, ExecutionLivenessWindows,
@@ -123,16 +122,16 @@ impl LoopPolicy for Policy {
     }
     forward!(context_compaction_policy_ref(attempt: &AttemptContext) -> Result<Option<VersionedKey>, LoopPortError>);
     forward!(gate(context: &StepContext) -> Result<GateVerdict, LoopPortError>);
-    fn before_tool(
-        &self,
-        call: &PlannedToolCall,
-        context: &StepContext,
-    ) -> ApplicationFuture<'_, Result<ToolGate, LoopPortError>> {
-        if self
-            .hook_fault
-            .as_ref()
-            .is_some_and(|(id, after)| id == &call.call_id && !after)
-        {
+    fn before_tools<'a>(
+        &'a self,
+        calls: &'a [PlannedToolCall],
+        context: &'a StepContext,
+    ) -> ApplicationFuture<'a, Result<Vec<ToolGate>, LoopPortError>> {
+        if calls.iter().any(|call| {
+            self.hook_fault
+                .as_ref()
+                .is_some_and(|(id, after)| id == &call.call_id && !after)
+        }) {
             return Box::pin(async {
                 Err(LoopPortError {
                     code: ErrorCode::DependencyUnavailable,
@@ -140,7 +139,7 @@ impl LoopPolicy for Policy {
                 })
             });
         }
-        self.inner.before_tool(call, context)
+        self.inner.before_tools(calls, context)
     }
     forward!(execute_tool(attempt: &AttemptContext, telemetry: &AttemptTelemetryContext, call: PlannedToolCall) -> Result<ToolExecutionOutcome, LoopPortError>);
     forward!(request_tool_approval(attempt: &AttemptContext, request: musteragent_approval::ApprovalRequest) -> Result<InteractionId, LoopPortError>);
@@ -216,10 +215,7 @@ impl ExecutionStopControl for Control {
     fn binding(&self) -> ExecutionBinding {
         self.binding
     }
-    fn stop(
-        &self,
-        _: ExecutionStopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
+    fn stop(&self, _: ExecutionStopReason) -> ApplicationFuture<'_, StopResult> {
         Box::pin(async move {
             self.cancelled.cancel();
             loop {
@@ -229,7 +225,7 @@ impl ExecutionStopControl for Control {
                 }
                 changed.await;
             }
-            Ok(ExecutionStopConfirmation {
+            StopResult::Confirmed(ExecutionStopConfirmation {
                 binding: self.binding,
             })
         })

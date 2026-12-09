@@ -156,9 +156,6 @@ pub enum ExtensionError {
     /// Hook denied or failed before dispatch.
     #[error(transparent)]
     Hook(#[from] HookFailure),
-    /// Invalid loop-detection policy.
-    #[error("invalid loop detector configuration: {0}")]
-    LoopConfig(String),
     /// State directory could not be resolved.
     #[error("extension state directory: {0}")]
     StateDirectory(String),

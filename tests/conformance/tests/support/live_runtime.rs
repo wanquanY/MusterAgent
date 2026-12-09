@@ -135,7 +135,7 @@ pub fn supervision(pool: &sqlx::PgPool) -> musteragent_loop::ExecutionSupervisio
 // --- Physical operation adapter for invoke-only test dispatchers ---
 use musteragent_execution_liveness::{
     ExecutionActivitySink, ExecutionOperation, ExecutionStopConfirmation, ExecutionStopControl,
-    ExecutionStopError, StopReason,
+    StopReason, StopResult,
 };
 use musteragent_loop::LoopPortError;
 use musteragent_runtime_contract::{ApplicationFuture, execution_liveness::ExecutionBinding};
@@ -150,12 +150,9 @@ impl ExecutionStopControl for ConfirmingStop {
         self.0
     }
 
-    fn stop(
-        &self,
-        _: StopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
+    fn stop(&self, _: StopReason) -> ApplicationFuture<'_, StopResult> {
         let binding = self.0;
-        Box::pin(async move { Ok(ExecutionStopConfirmation { binding }) })
+        Box::pin(async move { StopResult::Confirmed(ExecutionStopConfirmation { binding }) })
     }
 }
 
@@ -204,16 +201,8 @@ impl ExecutionStopControl for UnconfirmableStop {
         self.0
     }
 
-    fn stop(
-        &self,
-        _: StopReason,
-    ) -> ApplicationFuture<'_, Result<ExecutionStopConfirmation, ExecutionStopError>> {
-        Box::pin(async {
-            Err(ExecutionStopError {
-                code: musteragent_runtime_contract::ErrorCode::DependencyUnavailable,
-                rejection: None,
-            })
-        })
+    fn stop(&self, _: StopReason) -> ApplicationFuture<'_, StopResult> {
+        Box::pin(async { StopResult::Quiesced })
     }
 }
 

@@ -219,6 +219,33 @@ impl PostgresAgentLoopJournal {
             .require_unconfirmed_model_stop(tx, &live, attempt, invocation)
             .await?)
     }
+    pub(super) async fn stage_model_stop_acknowledgement_liveness(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        state: &JournalState,
+        attempt: &AttemptContext,
+        invocation: InvocationId,
+        append: &mut AppendRequest,
+    ) -> Result<Option<LifecycleChange>, PostgresAgentLoopJournalError> {
+        let Some(journal) = self.model_liveness(state)? else {
+            return Ok(None);
+        };
+        let live = crate::commit_lane::CommitLaneState {
+            tenant_id: state.tenant_id,
+            conversation_id: state.conversation_id,
+            activity_id: state.activity_id,
+            home_epoch: state.home_epoch,
+            last_run_sequence: state.last_run_sequence,
+            conversation_offset: state.conversation_offset,
+        };
+        let change = journal
+            .prepare_model_stop_acknowledgement(tx, &live, attempt, invocation)
+            .await?;
+        if let Some(change) = &change {
+            change.append_to(append, self.encoder.as_ref())?;
+        }
+        Ok(change)
+    }
     pub(super) async fn stage_model_terminal_liveness(
         &self,
         tx: &mut sqlx::PgConnection,

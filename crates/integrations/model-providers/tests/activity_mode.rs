@@ -3,7 +3,7 @@ mod keepalive;
 mod support;
 use futures_util::StreamExt as _;
 use musteragent_content_ref::Sha256;
-use musteragent_execution_liveness::StopReason;
+use musteragent_execution_liveness::{StopReason, StopResult};
 use musteragent_identity::VersionedKey;
 use musteragent_model::ApiFormat;
 use musteragent_runtime_contract::execution_liveness::{
@@ -69,7 +69,10 @@ async fn cancelling_preflight_releases_preparation_and_permanently_prevents_disp
         preparation.expect_err("cancelled preparation").safe_code,
         ProviderErrorCode::Cancelled
     );
-    assert_eq!(stopped.expect("not dispatched").binding, binding);
+    assert_eq!(
+        stopped.confirmation().expect("not dispatched").binding,
+        binding
+    );
     assert!(endpoint.released.load(Ordering::SeqCst));
     let events = operation.into_stream().collect::<Vec<_>>().await;
     assert!(
@@ -183,6 +186,7 @@ async fn activity_operation_preparation_and_stop_before_dispatch_never_connect()
         control
             .stop(StopReason::UserCancelled)
             .await
+            .confirmation()
             .expect("no dispatch")
             .binding,
         binding
@@ -195,6 +199,7 @@ async fn activity_operation_preparation_and_stop_before_dispatch_never_connect()
         control
             .stop(StopReason::UserCancelled)
             .await
+            .confirmation()
             .expect("idempotent stop")
             .binding,
         binding
@@ -241,6 +246,7 @@ async fn activity_operation_requires_preflight_and_rejects_cross_scope_bindings(
         control
             .stop(StopReason::SystemShutdown)
             .await
+            .confirmation()
             .expect("no effect")
             .binding,
         binding
@@ -276,6 +282,7 @@ async fn activity_operation_terminal_response_supplies_exact_stop_proof() {
         control
             .stop(StopReason::SystemShutdown)
             .await
+            .confirmation()
             .expect("provider terminal")
             .binding,
         binding
@@ -309,14 +316,18 @@ async fn activity_operation_local_cancellation_closes_transport_without_remote_s
     })
     .await
     .expect("bounded local cleanup");
-    assert!(
-        proof.is_err(),
-        "closing HTTP does not prove remote model termination"
+    assert_eq!(
+        proof,
+        StopResult::Quiesced,
+        "closing HTTP releases the local socket without proving remote model termination"
     );
     assert!(
         matches!(remaining.as_slice(), [Err(error)] if error.safe_code == ProviderErrorCode::Cancelled)
     );
-    assert!(control.stop(StopReason::IdleExpired).await.is_err());
+    assert_eq!(
+        control.stop(StopReason::IdleExpired).await,
+        StopResult::Quiesced
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         while server.closed_stream_count() == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -352,7 +363,10 @@ async fn activity_operation_early_eof_and_future_drop_retain_unknown_remote_outc
                 matches!(events.last(), Some(Err(error)) if error.safe_code == ProviderErrorCode::TransportFailed)
             );
         }
-        assert!(control.stop(StopReason::SystemShutdown).await.is_err());
+        assert_eq!(
+            control.stop(StopReason::SystemShutdown).await,
+            StopResult::Quiesced
+        );
         assert_eq!(server.captured_requests().await.len(), 1);
         server.shutdown().await.expect("shutdown");
     }

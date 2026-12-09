@@ -9,6 +9,7 @@ pub struct ExecutionSupervision {
     clock: Arc<dyn LivenessHomeClock>,
     activities: Arc<dyn ExecutionActivityFactory>,
     host_fence: Option<Arc<dyn HostExecutionFence>>,
+    cleanup_tasks: Option<CleanupTasks>,
 }
 impl ExecutionSupervision {
     /// Close lost observation using the same durable recovery protocol used by
@@ -99,7 +100,16 @@ impl ExecutionSupervision {
             clock,
             activities,
             host_fence: None,
+            cleanup_tasks: None,
         }
+    }
+
+    /// The composition's detached cleanup: a pending owner's stop returns
+    /// at once and its record closes from `tasks` when its window ends.
+    #[must_use]
+    pub fn with_cleanup_tasks(mut self, tasks: CleanupTasks) -> Self {
+        self.cleanup_tasks = Some(tasks);
+        self
     }
 
     /// Native composition supplies its original membership/physical effect
@@ -196,7 +206,9 @@ impl ExecutionSupervision {
             control,
         )?;
         Ok((
-            reactor.with_host_fence(self.host_fence.clone()),
+            reactor
+                .with_host_fence(self.host_fence.clone())
+                .with_cleanup_tasks(self.cleanup_tasks.clone()),
             channel.sink,
         ))
     }

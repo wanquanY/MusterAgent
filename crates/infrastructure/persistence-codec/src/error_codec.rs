@@ -40,6 +40,7 @@ pub const fn error_code(value: ErrorCode) -> wire::ErrorCode {
         ErrorCode::ModelRouteUnavailable => wire::ErrorCode::ModelRouteUnavailable,
         ErrorCode::ModelResponseInvalid => wire::ErrorCode::ModelResponseInvalid,
         ErrorCode::PublicDeliveryMissing => wire::ErrorCode::PublicDeliveryMissing,
+        ErrorCode::AgentNoProgress => wire::ErrorCode::AgentNoProgress,
         ErrorCode::ModelRequestRejected => wire::ErrorCode::ModelRequestRejected,
         ErrorCode::CapabilityUnavailable => wire::ErrorCode::CapabilityUnavailable,
         ErrorCode::RunNotFound => wire::ErrorCode::RunNotFound,
@@ -150,6 +151,7 @@ pub fn decode_error_code(value: i32) -> Result<ErrorCode, WireContractError> {
         Ok(wire::ErrorCode::ModelRouteUnavailable) => ErrorCode::ModelRouteUnavailable,
         Ok(wire::ErrorCode::ModelResponseInvalid) => ErrorCode::ModelResponseInvalid,
         Ok(wire::ErrorCode::PublicDeliveryMissing) => ErrorCode::PublicDeliveryMissing,
+        Ok(wire::ErrorCode::AgentNoProgress) => ErrorCode::AgentNoProgress,
         Ok(wire::ErrorCode::ModelRequestRejected) => ErrorCode::ModelRequestRejected,
         Ok(wire::ErrorCode::CapabilityUnavailable) => ErrorCode::CapabilityUnavailable,
         Ok(wire::ErrorCode::RunNotFound) => ErrorCode::RunNotFound,
@@ -206,6 +208,7 @@ mod memory_tests {
             ErrorCode::MemoryEvaluationPending,
             ErrorCode::MemoryNotPublishable,
             ErrorCode::PublicDeliveryMissing,
+            ErrorCode::AgentNoProgress,
         ] {
             let info = ErrorInfo {
                 code,
