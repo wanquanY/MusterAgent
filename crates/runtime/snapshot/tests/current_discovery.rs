@@ -77,3 +77,61 @@ fn source_keys_preserve_retirement_version_and_unknown_tool_boundaries() {
         }
     }
 }
+
+#[test]
+fn task_and_work_item_child_roles_expose_only_read_only_memory_tools() {
+    let read_only = [
+        "memory.get@1",
+        "memory.list@1",
+        "memory.search@1",
+        "experience.search@1",
+        "experience.inspect@1",
+    ];
+    let writes_and_unreviewed = [
+        "user_memory.remember@2",
+        "experience.propose@3",
+        "experience.publish@1",
+        "memory.get@2",
+        "memory.unknown@1",
+        "experience.unknown@1",
+        "user_memory.remember@999",
+    ];
+
+    for key in read_only {
+        assert!(memory_read_only_tool(key), "{key}");
+        assert!(child_run_memory_tool_allowed(key), "{key}");
+        for policy in [
+            DIALOGUE_TASK_RESULT_DISCOVERY_POLICY,
+            DIALOGUE_DEVICE_TASK_RESULT_DISCOVERY_POLICY,
+            DIALOGUE_REPORT_DISCOVERY_POLICY,
+        ] {
+            assert!(
+                capability_available_for_dialogue_policy(policy, key),
+                "{policy} {key}"
+            );
+        }
+        assert!(
+            agent_work_item_capability_available(CLOUD_ORCHESTRATION_DISCOVERY_POLICY_V2, key),
+            "{key}"
+        );
+    }
+
+    for key in writes_and_unreviewed {
+        assert!(!memory_read_only_tool(key), "{key}");
+        assert!(!child_run_memory_tool_allowed(key), "{key}");
+        for policy in [
+            DIALOGUE_TASK_RESULT_DISCOVERY_POLICY,
+            DIALOGUE_DEVICE_TASK_RESULT_DISCOVERY_POLICY,
+            DIALOGUE_REPORT_DISCOVERY_POLICY,
+        ] {
+            assert!(
+                !capability_available_for_dialogue_policy(policy, key),
+                "{policy} {key}"
+            );
+        }
+        assert!(
+            !agent_work_item_capability_available(CLOUD_ORCHESTRATION_DISCOVERY_POLICY_V2, key),
+            "{key}"
+        );
+    }
+}

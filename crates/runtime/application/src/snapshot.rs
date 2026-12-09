@@ -104,5 +104,9 @@ pub(crate) use musteragent_runtime_session::rebind_retry_discovery;
 
 mod builder;
 pub use builder::KernelSnapshotBuilder;
+pub use musteragent_runtime_snapshot::{
+    AssembledUserProfileSection, USER_PROFILE_PROMPT_SECTION, UserProfileSectionRequest,
+    UserProfileSectionSource,
+};
 
 mod discovery;

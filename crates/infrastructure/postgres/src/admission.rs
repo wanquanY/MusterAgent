@@ -741,6 +741,17 @@ fn validate_snapshot_grant_projection_ref(
                     && admission.agent_work_item.is_none()
                     && entitlement.location == musteragent_capability::CapabilityLocation::Device
                     && musteragent_tool::origin_device_tool(entitlement.key.as_str());
+                let delegated_child = admission.agent_work_item.is_none()
+                    && (admission.run.context.delegation_id.is_some()
+                        || admission.run.context.activity_kind
+                            == musteragent_activity::ActivityKind::Delegation);
+                if delegated_child
+                    && !musteragent_runtime_snapshot::child_run_memory_tool_allowed(
+                        entitlement.key.as_str(),
+                    )
+                {
+                    return false;
+                }
                 capability_projection::allowed(
                     grant.product_release.as_ref(),
                     entitlement.key.as_str(),

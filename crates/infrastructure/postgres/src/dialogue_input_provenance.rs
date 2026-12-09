@@ -3,7 +3,10 @@
 use musteragent_content_ref::ContentRef;
 use musteragent_conversation::ConversationPurpose;
 use musteragent_identity::{Actor, AgentId, InvocationId, RunId, UserIntentId};
-use musteragent_runtime_capability::{TaskProvenanceSourceKind, dialogue_input_provenance};
+use musteragent_runtime_capability::{
+    TaskProvenanceRecord, TaskProvenanceSourceKind, ToolConsentAuthority,
+    dialogue_input_provenance, direct_conversation_consent_authority,
+};
 use musteragent_runtime_session::DialogueStoreError as Error;
 use sqlx::{PgConnection, Row};
 
@@ -132,7 +135,7 @@ pub(crate) async fn require_user_invocation(
     conn: &mut PgConnection,
     actor: Actor,
     invocation: InvocationId,
-) -> Result<(), Error> {
+) -> Result<Vec<TaskProvenanceRecord>, Error> {
     let run: uuid::Uuid = sqlx::query_scalar(
         "SELECT run_id FROM tool.tool_invocations WHERE tenant_id=$1 AND invocation_id=$2",
     )
@@ -143,11 +146,31 @@ pub(crate) async fn require_user_invocation(
     .map_err(|_| Error::Infrastructure)?
     .ok_or(Error::Unavailable)?;
     let run = RunId::from_uuid(run).map_err(|_| Error::Corrupt)?;
-    if resolve_run(conn, actor, run)
-        .await?
+    let dialogue_source = resolve_run(conn, actor, run).await?;
+    if dialogue_source
+        .as_ref()
         .is_some_and(|source| !source.kind.is_user_input_authority())
     {
         return Err(Error::Unavailable);
     }
-    Ok(())
+    let provenance = crate::run_task_records::load_run_task_provenance_wire(
+        conn,
+        actor.tenant_id,
+        run,
+        dialogue_source.as_ref(),
+    )
+    .await
+    .map_err(crate::run_task_records::RunTaskRecordsError::into_dialogue_error)?;
+    if dialogue_source.is_none()
+        && direct_conversation_consent_authority(
+            provenance.activity_kind,
+            provenance.delegated,
+            actor,
+            provenance.requested_by_principal,
+            &provenance.source_records,
+        ) != ToolConsentAuthority::AccountUserInput
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(provenance.source_records)
 }

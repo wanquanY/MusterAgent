@@ -33,6 +33,7 @@ pub(super) fn work_item_capability_for_target(policy: &str, key: &str) -> bool {
         && !logical.starts_with("schedules.")
         && !logical.starts_with("goal.draft.")
         && !logical.starts_with("goal.sources.")
+        && (!crate::is_memory_family(logical) || crate::memory_read_only_tool(key))
         && crate::capability_available_for_dialogue_policy(policy, key)
 }
 

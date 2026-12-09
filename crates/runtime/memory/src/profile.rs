@@ -2,11 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
+use musteragent_content_ref::MediaType;
 use musteragent_identity::{
-    AgentId, MemoryId, MemoryVersionId, PrincipalId, TenantId, UtcTimestamp, WorkspaceId,
+    AgentId, DottedKey, MemoryId, MemoryVersionId, PrincipalId, TenantId, UtcTimestamp, WorkspaceId,
 };
 use musteragent_memory::{MemoryKind, MemoryScope, MemorySource};
-use musteragent_runtime_content::{ContentStore, verify_content};
+use musteragent_runtime_content::{ContentStore, ContentStoreError, PutContent, verify_content};
+use musteragent_runtime_contract::{ApplicationFuture, ErrorCode};
+use musteragent_runtime_snapshot::{
+    AssembledUserProfileSection, PromptSectionSnapshot, USER_PROFILE_PROMPT_SECTION,
+    UserProfileSectionRequest, UserProfileSectionSource,
+};
 use serde::{Serialize, Serializer};
 use thiserror::Error;
 
@@ -217,6 +223,134 @@ where
             bytes,
             source_versions,
         }))
+    }
+}
+
+/// Public admission component that assembles the current published user profile,
+/// persists its rendered bytes in the Content Store, and returns a `user.profile`
+/// [`PromptSectionSnapshot`].
+///
+/// Hosts that use `KernelSnapshotBuilder` can wire this in via
+/// `KernelSnapshotBuilder::with_user_profile`; hosts that construct their own
+/// `RuntimeSnapshotContent` can call [`Self::assemble_prompt_section`] or
+/// [`Self::assemble_section_with_bytes`] directly.
+pub struct PublishedUserProfileSectionAssembler<M>
+where
+    M: MemoryStore,
+{
+    assembler: PublishedUserProfileAssembler<M>,
+}
+
+impl<M> Clone for PublishedUserProfileSectionAssembler<M>
+where
+    M: MemoryStore,
+{
+    fn clone(&self) -> Self {
+        Self {
+            assembler: self.assembler.clone(),
+        }
+    }
+}
+
+impl<M> PublishedUserProfileSectionAssembler<M>
+where
+    M: MemoryStore,
+{
+    #[must_use]
+    pub fn new(memory: Arc<M>, content: Arc<dyn ContentStore>) -> Self {
+        Self {
+            assembler: PublishedUserProfileAssembler::new(memory, content),
+        }
+    }
+
+    #[must_use]
+    pub fn from_assembler(assembler: PublishedUserProfileAssembler<M>) -> Self {
+        Self { assembler }
+    }
+
+    /// Assembles the current user profile, stores it in the Content Store, and
+    /// returns both the `user.profile` [`PromptSectionSnapshot`] and the stored bytes.
+    pub async fn assemble_section_with_bytes(
+        &self,
+        request: UserProfilePromptRequest,
+    ) -> Result<Option<AssembledUserProfileSection>, UserProfilePromptError> {
+        let tenant_id = request.tenant_id;
+        let Some(profile) = self.assembler.assemble_current(request).await? else {
+            return Ok(None);
+        };
+        let media_type = MediaType::new("text/plain;charset=utf-8")
+            .map_err(|_| UserProfilePromptError::InvalidContent)?;
+        let content_ref = self
+            .assembler
+            .content
+            .put(PutContent {
+                tenant_id,
+                media_type,
+                bytes: profile.bytes.clone(),
+            })
+            .await
+            .map_err(|error| match error {
+                ContentStoreError::Unavailable => UserProfilePromptError::ContentStore,
+                ContentStoreError::LengthMismatch
+                | ContentStoreError::HashMismatch
+                | ContentStoreError::IdentityConflict => UserProfilePromptError::ContentIntegrity,
+                _ => UserProfilePromptError::InvalidContent,
+            })?;
+        let section_key = DottedKey::new(USER_PROFILE_PROMPT_SECTION)
+            .map_err(|_| UserProfilePromptError::InvalidContent)?;
+        Ok(Some(AssembledUserProfileSection {
+            section: PromptSectionSnapshot {
+                section_key,
+                content_ref,
+            },
+            bytes: profile.bytes,
+        }))
+    }
+
+    /// Assembles the current user profile, stores it in the Content Store, and
+    /// returns the `user.profile` [`PromptSectionSnapshot`].
+    pub async fn assemble_prompt_section(
+        &self,
+        request: UserProfilePromptRequest,
+    ) -> Result<Option<PromptSectionSnapshot>, UserProfilePromptError> {
+        Ok(self
+            .assemble_section_with_bytes(request)
+            .await?
+            .map(|assembled| assembled.section))
+    }
+}
+
+impl<M> UserProfileSectionSource for PublishedUserProfileSectionAssembler<M>
+where
+    M: MemoryStore + 'static,
+{
+    fn resolve_user_profile_section(
+        &self,
+        request: UserProfileSectionRequest,
+    ) -> ApplicationFuture<'_, Result<Option<AssembledUserProfileSection>, ErrorCode>> {
+        Box::pin(async move {
+            self.assemble_section_with_bytes(UserProfilePromptRequest {
+                tenant_id: request.tenant_id,
+                principal_id: request.principal_id,
+                workspace_ids: request.workspace_ids,
+                agent_id: request.agent_id,
+                now: request.now,
+            })
+            .await
+            .map_err(profile_error_code)
+        })
+    }
+}
+
+const fn profile_error_code(error: UserProfilePromptError) -> ErrorCode {
+    match error {
+        UserProfilePromptError::Store | UserProfilePromptError::ContentStore => {
+            ErrorCode::DependencyUnavailable
+        }
+        UserProfilePromptError::ContentIntegrity => ErrorCode::ContentIntegrityFailed,
+        UserProfilePromptError::InvalidContent | UserProfilePromptError::BudgetExceeded => {
+            ErrorCode::RuntimeSnapshotInvalid
+        }
     }
 }
 

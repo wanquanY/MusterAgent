@@ -85,8 +85,13 @@ its worker slot, so a single-slot worker can run its children. A child failure
 has an explicit terminal report; it cannot silently complete the parent.
 
 Child capability grants, model routes, permission mode and execution policy are
-bounded by the frozen parent. Device capabilities are removed. Task arguments
-cannot supply authority. `max_delegation_depth` and
+bounded by the frozen parent. Device capabilities are removed, and across the
+memory families (`user_memory.*`, `experience.*`, `memory.*`) delegated and task
+child Runs expose only the five read-only tools (`memory.get@1`,
+`memory.list@1`, `memory.search@1`, `experience.search@1`,
+`experience.inspect@1`). Under `PermissionMode::ServiceManaged`, business
+consent prompts only on a direct user message; any other tool invocation that
+requires approval is denied. Task arguments cannot supply authority. `max_delegation_depth` and
 `max_active_delegated_children` in `RunExecutionPolicySnapshot` are host-configured
 ceilings and return `delegation.depth_limit` / `delegation.concurrency_limit` to
 the model. Explicit unsupported Device placement returns

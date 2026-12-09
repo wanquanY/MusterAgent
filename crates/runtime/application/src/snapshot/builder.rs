@@ -19,6 +19,7 @@ use std::{
 pub struct KernelSnapshotBuilder {
     content: Arc<dyn ContentStore>,
     execution_policy: RunExecutionPolicySnapshot,
+    user_profile: Option<Arc<dyn UserProfileSectionSource>>,
 }
 impl KernelSnapshotBuilder {
     /// Supply the immutable content owner and deployment execution limits.
@@ -29,7 +30,26 @@ impl KernelSnapshotBuilder {
         Self {
             content,
             execution_policy,
+            user_profile: None,
         }
+    }
+
+    /// Attach an optional user-profile prompt section assembler so admitted
+    /// Runs include `user.profile` when user-confirmed profile facts exist.
+    #[must_use]
+    pub fn with_user_profile(mut self, source: Arc<dyn UserProfileSectionSource>) -> Self {
+        self.user_profile = Some(source);
+        self
+    }
+
+    /// Attach or omit a user-profile prompt section assembler dynamically.
+    #[must_use]
+    pub fn with_optional_user_profile(
+        mut self,
+        source: Option<Arc<dyn UserProfileSectionSource>>,
+    ) -> Self {
+        self.user_profile = source;
+        self
     }
     /// Build complete material without selecting a model, principal, Agent or permission.
     pub async fn build_content(
@@ -119,12 +139,17 @@ impl KernelSnapshotBuilder {
             "plan.update",
         ];
         let permission = grant.permission_mode.ok_or(ErrorCode::PolicyDenied)?;
+        let delegated_child = request.run_context.delegation_id.is_some()
+            || request.run_context.activity_kind == musteragent_activity::ActivityKind::Delegation;
         let mut grants = BTreeMap::new();
         let mut tools = Vec::new();
         for d in catalog.definitions().iter().filter(|d| {
-            grant.capability_entitlements.iter().any(|e| {
-                e.key.as_str() == d.capability_key.as_str() && e.grant_snapshot().is_some()
-            })
+            (!delegated_child
+                || (child_run_memory_tool_allowed(d.key.as_str())
+                    && child_run_memory_tool_allowed(d.capability_key.as_str())))
+                && grant.capability_entitlements.iter().any(|e| {
+                    e.key.as_str() == d.capability_key.as_str() && e.grant_snapshot().is_some()
+                })
         }) {
             let entitlement = grant
                 .capability_entitlements
@@ -243,6 +268,60 @@ impl KernelSnapshotBuilder {
         }
         musteragent_discovery::ExposureState::from_initial(&authorized_tools, &initial_tools)
             .map_err(|_| ErrorCode::RuntimeSnapshotInvalid)?;
+        let mut prompt_sections = vec![
+            PromptSectionSnapshot {
+                section_key: DottedKey::new("platform.safety")?,
+                content_ref: material.policy_content_ref.clone(),
+            },
+            PromptSectionSnapshot {
+                section_key: DottedKey::new("musteragent.assistant")?,
+                content_ref: agent.1.persona_content_ref.clone(),
+            },
+        ];
+        if !delegated_child
+            && !matches!(
+                request.run_context.execution_scope,
+                musteragent_event_envelope::ExecutionScope::HostedProject { .. }
+            )
+            && actor.principal_kind == PrincipalKind::User
+            && let Some(profile_source) = &self.user_profile
+        {
+            let workspace_ids = match &request.run_context.execution_scope {
+                musteragent_event_envelope::ExecutionScope::Workspace { workspace_id }
+                | musteragent_event_envelope::ExecutionScope::DevicePrivate {
+                    workspace_id: Some(workspace_id),
+                    ..
+                } => BTreeSet::from([*workspace_id]),
+                musteragent_event_envelope::ExecutionScope::Tenant { .. }
+                | musteragent_event_envelope::ExecutionScope::DevicePrivate {
+                    workspace_id: None,
+                    ..
+                }
+                | musteragent_event_envelope::ExecutionScope::HostedProject { .. } => {
+                    BTreeSet::new()
+                }
+            };
+            if let Some(profile) = profile_source
+                .resolve_user_profile_section(UserProfileSectionRequest {
+                    tenant_id: actor.tenant_id,
+                    principal_id: actor.principal_id,
+                    workspace_ids,
+                    agent_id: agent.0.agent_id,
+                    now: request.now,
+                })
+                .await?
+            {
+                if profile.section.section_key.as_str() != USER_PROFILE_PROMPT_SECTION {
+                    return Err(ErrorCode::RuntimeSnapshotInvalid.into());
+                }
+                musteragent_runtime_content::verify_content(
+                    &profile.section.content_ref,
+                    &profile.bytes,
+                )?;
+                prompt_bytes.extend_from_slice(&profile.bytes);
+                prompt_sections.push(profile.section);
+            }
+        }
         let snapshot = RuntimeSnapshotContent {
             schema_version: DottedKey::new(SNAPSHOT_SCHEMA_VERSION)?,
             product_release: Some(release.clone()),
@@ -250,16 +329,7 @@ impl KernelSnapshotBuilder {
             application_catalogs: vec![],
             agent: AgentVersionSnapshot::from_resolved(agent.0, agent.1)?,
             prompt: PromptAssemblySnapshot {
-                sections: vec![
-                    PromptSectionSnapshot {
-                        section_key: DottedKey::new("platform.safety")?,
-                        content_ref: material.policy_content_ref.clone(),
-                    },
-                    PromptSectionSnapshot {
-                        section_key: DottedKey::new("musteragent.assistant")?,
-                        content_ref: agent.1.persona_content_ref.clone(),
-                    },
-                ],
+                sections: prompt_sections,
                 assembled_hash: Sha256::digest(prompt_bytes),
             },
             model: ModelRouteSnapshot {

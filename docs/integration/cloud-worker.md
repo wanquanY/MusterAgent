@@ -229,6 +229,65 @@ Optional embeddings use `[embeddings]` with `endpoint`, `model_key`, `model_revi
 embedding space. The worker wires the provider into memory retrieval and the
 leased resource indexing worker.
 
+Optional evolution learning uses `[learning]`. When `[learning]` is omitted from
+the worker configuration file, the learning loops are disabled (only the
+hourly `dream_output_repair` sweep runs). When `[learning]` is present, the
+worker runs `LearningWorker` alongside `dream_output_repair` to drive
+`EvolutionLearningService` across three durable stages — terminal-Run signal
+extraction, automatic Dream job scheduling, and Dream induction — with
+independent per-stage exponential retry/backoff (`LearningWorkerRetryState`):
+
+```toml
+[learning]
+poll_interval_ms = 1000
+terminal_lease_ms = 30000
+terminal_retry_delay_ms = 5000
+model_timeout_ms = 300000
+dream_lease_ms = 360000
+max_signals_per_job = 24
+# Optional explicit non-nil UUID for evidence-manifest proposals; derived deterministically when omitted:
+# proposer_principal_id = "01982f80-0000-7000-8000-000000000999"
+# extractor_version_ref = "musteragent.learning.rule-extractor@1"
+# policy_version_ref = "musteragent.dream.policy@2"
+```
+
+All fields under `[learning]` have defaults (`[learning]` alone enables the
+default cadence), `dream_lease_ms` must be greater than or equal to
+`model_timeout_ms`, `max_signals_per_job` is bounded to `1..=24`, and unknown
+fields fail configuration validation. Library hosts composing
+`CloudWorkerComposition::build` directly can enable the same loop via
+`CloudWorkerComposition::with_learning` or `with_optional_learning`.
+
+### `PermissionMode::ServiceManaged` approval and user memory
+
+For Runs admitted under `PermissionMode::ServiceManaged`:
+
+- **Business consent from a direct user message prompts for approval**: Tools
+  that require explicit business consent (`user_memory.remember@2`,
+  `experience.publish@1`, and external application-write consent tools) create an
+  approval interaction (`Decision::RequireApproval`) when the Run is a direct
+  user-authored request — including a plain `ConversationPurpose::Standard`
+  conversation running undelegated `ActivityKind::Chat` requested by the acting
+  user principal whose canonical task provenance (`policy_basis.source_records`)
+  contains a single user-input-authority message and no other source kind
+  (covering both the initial Run and `RetryRun`). Once the acting user approves
+  the interaction (`InteractionResponseAuthority::HostUserInput`), commit
+  re-verifies the originating task message and publishes the memory.
+- **Everything else that requires approval is denied**: Under `ServiceManaged`,
+  business consent tools invoked from scheduled, delegated, imported,
+  capability-continuation, or multi-source Runs — and any non-business tool
+  whose policy or signed capability decision still requires interactive approval
+  — are denied (`Decision::Deny`, surfaced to the model as a failed tool result
+  rather than terminating the Attempt). Ordinary environmental `ByPolicy`
+  manifest prompts do not apply on a `ServiceManaged` surface.
+
+Hosts that want admitted snapshots to carry the user's confirmed profile facts
+in a `user.profile` prompt section can construct
+`PublishedUserProfileSectionAssembler` (`musteragent-runtime-memory`) and either
+attach it to `KernelSnapshotBuilder::with_user_profile` or call
+`assemble_section_with_bytes` / `assemble_prompt_section` directly when building
+custom `RuntimeSnapshotContent`.
+
 Extensions wrap the original loop, tool dispatcher and invocation policy.
 Their append-only PostgreSQL facts and outbox observations share the conversation
 commit lane and exact attempt fence. State roots are host-owned absolute paths.

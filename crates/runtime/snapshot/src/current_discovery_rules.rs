@@ -18,9 +18,13 @@ pub(super) fn allows(role: Role, key: &str, ceiling: bool) -> bool {
     if logical == "device.workspace.video.render" || device && super::video::retired(logical) {
         return false;
     }
-    // A report may retain signed delegated authority that its model cannot use.
-    // Apply this execution restriction before the shared capability ceiling.
+    // A report or task child may retain signed delegated authority that its
+    // model cannot execute directly. Memory writes always require a direct user
+    // request, so child Runs only see the five read-only memory tools.
     if report && !ceiling && !report_execution_allowed(logical, key) {
+        return false;
+    }
+    if task && !ceiling && is_memory_family(logical) && !memory_read_only_tool(key) {
         return false;
     }
     match logical {
@@ -105,15 +109,45 @@ fn closed_family(logical: &str) -> bool {
     .any(|prefix| logical.starts_with(prefix))
 }
 
+/// The memory families: account memory (`user_memory.*`) and Agent memory
+/// (`experience.*`, `memory.*`).
+#[must_use]
+pub fn is_memory_family(logical: &str) -> bool {
+    logical.starts_with("experience.")
+        || logical.starts_with("user_memory.")
+        || logical.starts_with("memory.")
+}
+
+/// The exact read-only memory Tools retained when a Run's input is not the
+/// user's own direct request (a task child, delegated child, or task report).
+#[must_use]
+pub fn memory_read_only_tool(key: &str) -> bool {
+    matches!(
+        key,
+        "experience.search@1"
+            | "experience.inspect@1"
+            | "memory.search@1"
+            | "memory.get@1"
+            | "memory.list@1"
+    )
+}
+
+/// Whether a delegated or task child Run may expose a tool or capability `key`
+/// with respect to the memory families.
+#[must_use]
+pub fn child_run_memory_tool_allowed(key: &str) -> bool {
+    let Some((logical, _)) = key.rsplit_once('@') else {
+        return false;
+    };
+    !is_memory_family(logical) || memory_read_only_tool(key)
+}
+
 fn report_execution_allowed(logical: &str, key: &str) -> bool {
     if logical.starts_with("delegation.") || logical.starts_with("environments.") {
         return false;
     }
-    if logical.starts_with("experience.") {
-        return matches!(key, "experience.inspect@1" | "experience.search@1");
-    }
-    if logical.starts_with("memory.") {
-        return matches!(key, "memory.get@1" | "memory.list@1" | "memory.search@1");
+    if is_memory_family(logical) {
+        return memory_read_only_tool(key);
     }
     if logical.starts_with("agenda.") {
         return matches!(
@@ -121,9 +155,8 @@ fn report_execution_allowed(logical: &str, key: &str) -> bool {
             "agenda.list@1" | "agenda.list@2" | "agenda.list@3" | "agenda.get@1" | "agenda.get@2"
         );
     }
-    logical != "user_memory.remember"
-        && !matches!(
-            key,
-            "sources.attachments.import@1" | "tasks.handoff@1" | "tasks.start@3"
-        )
+    !matches!(
+        key,
+        "sources.attachments.import@1" | "tasks.handoff@1" | "tasks.start@3"
+    )
 }
