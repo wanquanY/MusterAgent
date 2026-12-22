@@ -120,6 +120,12 @@ guaranteed. Use it if it helps you; fork it if you need different guarantees.
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Third-party
-licenses are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
-Contributions are accepted under the same license; see [CONTRIBUTING.md](CONTRIBUTING.md).
+The [source-available license](LICENSE) excludes only **Anthropic, PBC and
+the companies it directly or indirectly controls**. Everyone else may use,
+modify and redistribute the work, including commercially, under Sections 1–9.
+Using Claude or integrating the Anthropic API does not trigger the exclusion.
+Earlier grants under Apache-2.0 remain in effect.
+
+See [NOTICE](NOTICE) for attribution and [CONTRIBUTING.md](CONTRIBUTING.md)
+for contribution terms. [Third-party materials](THIRD_PARTY_LICENSES.md)
+retain their own licenses.

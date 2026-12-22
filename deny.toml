@@ -15,6 +15,7 @@ allow = [
   "BSD-3-Clause",
   "CDLA-Permissive-2.0",
   "ISC",
+  "LicenseRef-Source-Available-No-Anthropic-1.0", # Workspace license, defined in LICENSE
   "MIT",
   "MIT-0",
   "Unicode-3.0",

@@ -1,7 +1,8 @@
 musteragent
 Copyright 2026 MusterAgent contributors
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Original project code is covered by the Source Available License with
+Anthropic Group Exclusion, Version 1.0 (see LICENSE).
 
 This product includes third-party software. Their licenses and notices are
 listed in THIRD_PARTY_LICENSES.md. In particular:
