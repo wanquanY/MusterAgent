@@ -11,10 +11,10 @@ between versions. See the "Support" section of README.md.
 
 ## Licensing of contributions
 
-musteragent is licensed under [Apache-2.0](LICENSE). Contributions are
-submitted under that license. There is no separate CLA or mandatory DCO
-sign-off. Retain third-party notices and verify that you have the right to
-redistribute any code or data you add.
+Submit original contributions under the [project license](LICENSE), which
+excludes Anthropic, PBC and the companies it directly or indirectly controls.
+There is no separate CLA or mandatory DCO sign-off. Retain third-party notices
+and verify that you have the right to redistribute any code or data you add.
 
 ## Pull request workflow
 
