@@ -1,5 +1,11 @@
 # musteragent
 
+> **This repository is frozen as of 2026-12-09.** Development has moved to a
+> private repository and no further updates, releases or fixes will be
+> published here. The last published state is branch
+> [`feat/kernel-sync-20261209`](https://github.com/wanquanY/MusterAgent/tree/feat/kernel-sync-20261209)
+> (commit `4e928ae`). Issues and pull requests are not monitored.
+
 A durable execution kernel for tool-using AI agents, written in Rust.
 
 musteragent runs agent work as **durable, fenced, replayable executions**: every
